@@ -3,6 +3,7 @@
 Hosted disposable Windows runners and documentation prefixes only. Every case is
 reported before the job fails, because the point is to learn how Windows behaves.
 """
+import contextlib
 import http.client
 import json
 import os
@@ -107,6 +108,7 @@ def explore(app, client, guard, token):
                     seen = [(c["metadata"].get("inboundName"), c["metadata"].get("type"),
                              c["metadata"]["sourceIP"], c["chains"], c.get("rule")) for c in connections(token)]
             proc.kill()
+        drain()
         after = received()
         seen = seen, {name: after[name] - before[name] for name in after}
         print("DIAG", how, "->", where, seen, flush=True)
@@ -120,7 +122,41 @@ def explore(app, client, guard, token):
     return found, exact
 
 
-def core(token):
+def prepare_v6(shared=None):
+    # Hosted runners have no IPv6 uplink, so the shared test prefix is added by hand.
+    shared = shared or index("LabMain")
+    shell(f"if (-not (Get-NetRoute -InterfaceIndex {shared} -DestinationPrefix '2001:db8:42::/64' "
+          f"-ErrorAction SilentlyContinue)) {{ New-NetRoute -InterfaceIndex {shared} -DestinationPrefix "
+          "'2001:db8:42::/64' -PolicyStore ActiveStore | Out-Null }")
+
+
+def drain(seconds=1.5):
+    """The core retries a refused upstream. Absorb what belongs to an earlier probe."""
+    quiet = time.monotonic() + seconds
+    while time.monotonic() < quiet:
+        for sock in select.select([Plain.server, Plain.other], [], [], 0.3)[0]:
+            sock.accept()[0].close()
+
+
+@contextlib.contextmanager
+def upstreams():
+    with (socket.create_server(Plain.UP) as Plain.server, socket.create_server(("127.0.0.1", 38658)) as Plain.other,
+          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as Plain.relay,
+          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as Plain.other_udp):
+        Plain.relay.bind(Plain.UP)
+        Plain.other_udp.bind(Plain.other.getsockname())
+        for item in (Plain.server, Plain.other, Plain.relay, Plain.other_udp):
+            item.settimeout(4)
+        yield
+
+
+def finish():
+    print("\n".join(f"SUMMARY {name}: {state}" for name, state in results), flush=True)
+    if not results or any(state != "ok" for _, state in results):
+        raise SystemExit(1)
+
+
+def core(token, device="LabGuard", program="GuardLabCore.exe"):
     Path("config.yaml").write_text(f"""mixed-port: 38650
 allow-lan: false
 external-controller: 127.0.0.1:38653
@@ -145,7 +181,7 @@ proxies:
 listeners:
   - name: GuardEntry
     type: tun
-    device: LabGuard
+    device: {device}
     stack: gvisor
     proxy: LabNode
     auto-route: false
@@ -155,7 +191,7 @@ listeners:
 rules:
   - MATCH,OtherNode
 """, encoding="ascii")
-    return subprocess.Popen([str(ROOT / "GuardLabCore.exe"), "-d", str(ROOT)])
+    return subprocess.Popen([str(ROOT / program), "-d", str(ROOT)])
 
 
 def main():
@@ -185,10 +221,7 @@ def main():
     try:
         guard = index("LabGuard")
         shared = index("LabMain")
-        # Hosted runners have no IPv6 uplink, so the shared test prefix is added by hand.
-        shell(f"if (-not (Get-NetRoute -InterfaceIndex {shared} -DestinationPrefix '2001:db8:42::/64' "
-              f"-ErrorAction SilentlyContinue)) {{ New-NetRoute -InterfaceIndex {shared} -DestinationPrefix "
-              "'2001:db8:42::/64' -PolicyStore ActiveStore | Out-Null }")
+        prepare_v6(shared)
         for name in (rel[0], "Control.exe"):
             case(f"before steering {name} uses shared path", Plain.check, name, "4", "tcp", ordinary=True)
         choice = explore(app, rel[0], guard, token)
@@ -232,17 +265,9 @@ if __name__ == "__main__":
     if os.environ.get("GUARD_STEER_LAB") != "1":
         raise SystemExit("Only for disposable CI")
     prepare()
-    with (socket.create_server(Plain.UP) as Plain.server, socket.create_server(("127.0.0.1", 38658)) as Plain.other,
-          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as Plain.relay,
-          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as Plain.other_udp):
-        Plain.relay.bind(Plain.UP)
-        Plain.other_udp.bind(Plain.other.getsockname())
-        for item in (Plain.server, Plain.other, Plain.relay, Plain.other_udp):
-            item.settimeout(4)
+    with upstreams():
         try:
             main()
         finally:
             steer("cleanup", "-", 0)
-    print("\n".join(f"SUMMARY {name}: {state}" for name, state in results), flush=True)
-    if any(state != "ok" for _, state in results):
-        raise SystemExit(1)
+    finish()

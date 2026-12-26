@@ -76,6 +76,25 @@ int wmain(int argc,wchar_t **argv) {
             FwpmEngineClose0(engine);
             return 0;
         }
+        if(kind==L"drop-product" || kind==L"expect-none") {
+            // Independent check of the product's own objects, by provider key.
+            const GUID provider={0x6d1c1f0a,0x53a7,0x4c0e,{0x8b,0x5e,0x21,0xd7,0x90,0x4e,0x3c,0x01}};
+            int count=0;
+            HANDLE cursor=nullptr;
+            FWPM_FILTER0 **rows=nullptr;
+            UINT32 n=0;
+            check(FwpmFilterCreateEnumHandle0(engine,nullptr,&cursor),"enumerate");
+            check(FwpmFilterEnum0(engine,cursor,100000,&rows,&n),"enumerate");
+            for(UINT32 i=0;i<n;++i) if(rows[i]->providerKey && *rows[i]->providerKey==provider) {
+                ++count;
+                if(kind==L"drop-product" && count%2) check(FwpmFilterDeleteByKey0(engine,&rows[i]->filterKey),"drop");
+            }
+            FwpmFreeMemory0(reinterpret_cast<void**>(&rows));
+            FwpmFilterDestroyEnumHandle0(engine,cursor);
+            FwpmEngineClose0(engine);
+            std::cout << "product filters " << count << std::endl;
+            return kind==L"expect-none"?(count?1:0):(count?0:1);
+        }
         Range app(argv[2]);
         NET_LUID luid={};
         if(_wtoi(argv[3])) check(ConvertInterfaceIndexToLuid(_wtoi(argv[3]),&luid),"interface");

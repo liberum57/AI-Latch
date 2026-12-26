@@ -155,6 +155,12 @@ class Client {
                 }
             }
         }
+        if(args[0]=="reach") {
+            using(var s=new TcpClient(AddressFamily.InterNetwork)) {
+                try { s.Connect(IPAddress.Loopback,int.Parse(args[1])); return 0; }
+                catch(SocketException e) { return e.SocketErrorCode==SocketError.AccessDenied ? 1 : 2; }
+            }
+        }
         if(args[0]=="stream") return StreamProbe(args[1]);
         if(args.Length==2 && args[0]=="tun") return Probe(int.Parse(args[1]));
         if(args[0]=="ingress") {
