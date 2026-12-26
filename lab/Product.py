@@ -124,10 +124,10 @@ def main():
     core = Steer.core(token, "AI-Guard", "mihomo.exe")
     try:
         case("entry appears", until, lambda: status().get("state") == "protected", "core start to protected", 40)
-        Steer.prepare_v6()
         flows("rule mode")
         case("ordinary program keeps the shared path", Plain.check, "Control.exe", "4", "tcp", ordinary=True)
         case("ordinary datagrams keep the shared path", Plain.check, "Control.exe", "4", "udp", ordinary=True)
+        case("ordinary program cannot use the entry", Plain.denied, "Control.exe", "tcp-entry")
         case("ordinary proxy port closed to the application", loopback, CLIENT, 38650, False)
         case("ordinary proxy port open to others", loopback, ROOT / "Control.exe", 38650, True)
         LATER.parent.mkdir(parents=True)

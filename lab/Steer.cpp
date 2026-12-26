@@ -137,23 +137,32 @@ int wmain(int argc,wchar_t **argv) {
                 context.flags=FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT;
                 context.type=FWPM_NETWORK_CONNECTION_POLICY_CONTEXT;
                 context.networkConnectionPolicy=&all;
-                FWPM_FILTER_CONDITION0 c[2]={};
+                FWPM_FILTER_CONDITION0 c[3]={};
                 app.set(c[0]);
                 if(exact) {
                     c[0].matchType=FWP_MATCH_EQUAL;
                     c[0].conditionValue.type=FWP_BYTE_BLOB_TYPE;
                     c[0].conditionValue.byteBlob=exact;
                 }
-                FWP_V4_ADDR_AND_MASK loop={0x7f000000,0xff000000};
-                FWP_BYTE_ARRAY16 loop6={{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}};
                 UINT32 count=1;
                 if(has(L'f')) { notLoopback(c[1]); count=2; }
+                FWP_RANGE0 part[2]={};
                 if(has(L'a')) {
-                    c[1].fieldKey=FWPM_CONDITION_IP_REMOTE_ADDRESS;
-                    c[1].matchType=FWP_MATCH_NOT_EQUAL;
-                    if(v6) { c[1].conditionValue.type=FWP_BYTE_ARRAY16_TYPE; c[1].conditionValue.byteArray16=&loop6; }
-                    else { c[1].conditionValue.type=FWP_V4_ADDR_MASK; c[1].conditionValue.v4AddrMask=&loop; }
-                    count=2;
+                    static FWP_BYTE_ARRAY16 first6={{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2}},last6;
+                    memset(&last6,0xff,sizeof last6);
+                    for(int k=0;k<2;++k) {
+                        c[1+k].fieldKey=FWPM_CONDITION_IP_REMOTE_ADDRESS;
+                        c[1+k].matchType=FWP_MATCH_RANGE;
+                        c[1+k].conditionValue.type=FWP_RANGE_TYPE;
+                        c[1+k].conditionValue.rangeValue=&part[k];
+                        part[k].valueLow.type=part[k].valueHigh.type=v6?FWP_BYTE_ARRAY16_TYPE:FWP_UINT32;
+                    }
+                    if(v6) { part[0].valueLow.byteArray16=&first6; part[0].valueHigh.byteArray16=&last6; }
+                    else {
+                        part[0].valueHigh.uint32=0x7effffff;
+                        part[1].valueLow.uint32=0x80000000; part[1].valueHigh.uint32=0xffffffff;
+                    }
+                    count=v6?2:3;
                 }
                 if(has(L'r')) {
                     if(v6) continue;

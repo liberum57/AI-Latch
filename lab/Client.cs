@@ -142,6 +142,7 @@ class Client {
                 s.ReceiveTimeout=s.SendTimeout=5000;
                 try {
                     if(args[1].EndsWith("-bound")) s.Bind(new IPEndPoint(Physical(),0));
+                    if(args[1].EndsWith("-entry")) s.Bind(new IPEndPoint(IPAddress.Parse("172.19.0.1"),0));
                     if(to) s.SendTo(new byte[]{71},new IPEndPoint(ip,38659));
                     else {
                         s.Connect(ip,38659);

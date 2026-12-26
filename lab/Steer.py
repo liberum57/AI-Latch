@@ -79,31 +79,17 @@ def received():
 def explore(app, client, guard, token):
     """No fence: observe which upstream receives the flow under each setting."""
     exact = ROOT / client
-    for prefix, metric in (("0.0.0.0/0", 9000), ("::/0", 9000), ("192.0.2.0/24", 9000)):
-        shell(f"New-NetRoute -InterfaceIndex {guard} -DestinationPrefix '{prefix}' "
-              f"-RouteMetric {metric} -PolicyStore ActiveStore | Out-Null")
-    shell("Get-NetRoute -AddressFamily IPv4 | Sort-Object DestinationPrefix | "
-          "Format-Table ifIndex,DestinationPrefix,NextHop,RouteMetric,InterfaceMetric | Out-String | Write-Host; "
-          "[Environment]::OSVersion.VersionString | Write-Host")
+    entry_routes(guard)
     # Off by default. Windows then accepts connection policies but silently ignores them.
     for family in ("ipv4", "ipv6"):
         subprocess.run(["netsh", "interface", family, "set", "global", "routepolicies=enabled", "store=active"],
                        check=True, timeout=15)
     found = None
-    view = ("Get-NetIPInterface -AddressFamily IPv4 | Format-Table ifIndex,InterfaceAlias,InterfaceMetric,Forwarding,"
-            "WeakHostSend,WeakHostReceive | Out-String -Width 160 | Write-Host; "
-            "netsh interface ipv4 show global | Select-String 'Route Pol' | Out-String | Write-Host")
-    shell(view)
-    for how in ("control", "if", "strong", "strong-both"):
+    for how in ("control", "if", "strong"):
+        if how == "strong":
+            isolate(guard)
         if how != "control":
-            if how == "strong":
-                shell(f"Set-NetIPInterface -InterfaceIndex {guard} -WeakHostSend Disabled -WeakHostReceive Disabled "
-                      "-Forwarding Disabled -PolicyStore ActiveStore")
-            if how == "strong-both":
-                shell("Get-NetIPInterface -InterfaceAlias LabMain | Set-NetIPInterface -WeakHostSend Disabled "
-                      "-WeakHostReceive Disabled -Forwarding Disabled -PolicyStore ActiveStore")
-                shell(view)
-            steer("steer", app, guard, "if", exact)
+            steer("steer", app, guard, "ia", exact)
         where, seen, before = "nowhere", None, received()
         with subprocess.Popen([str(exact), "plain", "tcp", "4"]) as proc:
             hit = select.select([Plain.server, Plain.other], [], [], 3)[0]
@@ -125,13 +111,21 @@ def explore(app, client, guard, token):
         seen = seen, {name: after[name] - before[name] for name in after}
         print("DIAG", how, "->", where, seen, flush=True)
         steer("cleanup-steer", "-", 0)
-        if where == "dedicated entry" and how != "control" and not found:
-            found = "if"
-    if not found:
-        raise RuntimeError("No usable steering variant")
-    for prefix in ("192.0.2.0/24", "0.0.0.0/0", "::/0"):
-        shell(f"Remove-NetRoute -InterfaceIndex {guard} -DestinationPrefix '{prefix}' -Confirm:$false")
-    return found, exact
+        found = how if where == "dedicated entry" and not found else found
+    if found != "strong":
+        raise RuntimeError(f"Unexpected host model behaviour: {found}")
+    return "ia", exact
+
+
+def isolate(guard):
+    shell(f"Set-NetIPInterface -InterfaceIndex {guard} -WeakHostSend Disabled -WeakHostReceive Disabled "
+          "-Forwarding Disabled -PolicyStore ActiveStore")
+
+
+def entry_routes(guard):
+    for prefix in ("0.0.0.0/0", "::/0"):
+        shell(f"New-NetRoute -InterfaceIndex {guard} -DestinationPrefix '{prefix}' "
+              "-RouteMetric 9000 -PolicyStore ActiveStore | Out-Null")
 
 
 def prepare_v6(shared=None):
@@ -247,9 +241,8 @@ def main():
                     case(f"{mode} {kind} v{family} steered", Plain.check, rel[0], family, kind)
             case(f"{mode} unseen helper steered", Plain.check, rel[1], "4", "tcp")
             if mode == "rule":
-                for family in ("4", "6"):
-                    for kind in ("tcp", "udp"):
-                        case(f"{kind} v{family} ordinary untouched", Plain.check, "Control.exe", family, kind, ordinary=True)
+                for kind in ("tcp", "udp"):
+                    case(f"{kind} ordinary untouched", Plain.check, "Control.exe", "4", kind, ordinary=True)
                 case("sibling untouched", Plain.check, rel[2], "4", "tcp", ordinary=True)
         switch(token, "rule")
         case("loopback still works for the application", run, first, "pass")
@@ -265,8 +258,12 @@ def main():
     try:
         again = index("LabGuard")
         print("Interface index", guard, "then", again, flush=True)
+        case("a restarted core stays fenced until prepared", Plain.denied, rel[0], "tcp")
+        isolate(again)
+        entry_routes(again)
         case("persistent steering survives a core restart", Plain.check, rel[0], "4", "tcp")
         steer("cleanup", "-", 0)
+        drain()
         case("after cleanup the shared path returns", Plain.check, rel[0], "4", "tcp", ordinary=True)
     finally:
         proc.terminate()

@@ -66,7 +66,10 @@ struct Change { int added=0,removed=0,total=0; };
 
 class Engine {
     HANDLE handle=nullptr;
-    struct Rule { GUID layer; const catalog::Span *span; UINT16 port; };
+    // Fence: everything except the entry and loopback. Allow and Reserve together keep
+    // other programs, the core included, from using or looping through the entry.
+    enum Kind { Fence, Port, Allow, Reserve };
+    struct Rule { GUID layer; const catalog::Span *span; Kind kind; UINT16 port; };
 
     struct Transaction {
         HANDLE engine;
@@ -100,8 +103,7 @@ class Engine {
                     break;
                 }
                 for(UINT32 n=0;n<count;++n)
-                    out[rows[n]->filterKey]=rows[n]->action.type==FWP_ACTION_BLOCK &&
-                        rows[n]->subLayerKey==Sublayer && rows[n]->numFilterConditions>=2 &&
+                    out[rows[n]->filterKey]=rows[n]->subLayerKey==Sublayer &&
                         (rows[n]->flags&FWPM_FILTER_FLAG_PERSISTENT) && !(rows[n]->flags&FWPM_FILTER_FLAG_DISABLED);
                 FwpmFreeMemory0(reinterpret_cast<void**>(&rows));
             }
@@ -110,22 +112,25 @@ class Engine {
         return out;
     }
     void insert(const GUID &key,const Rule &rule,UINT64 luid) {
-        Image image(*rule.span);
+        const catalog::Span none{};
+        Image image(rule.span?*rule.span:none);
         FWPM_FILTER_CONDITION0 c[4]={};
         UINT32 n=0;
-        image.set(c[n++]);
-        c[n].fieldKey=FWPM_CONDITION_FLAGS;
-        c[n].conditionValue.type=FWP_UINT32;
-        c[n].conditionValue.uint32=FWP_CONDITION_FLAG_IS_LOOPBACK;
-        c[n++].matchType=rule.port?FWP_MATCH_FLAGS_ALL_SET:FWP_MATCH_FLAGS_NONE_SET;
-        if(rule.port) {
+        if(rule.span) image.set(c[n++]);
+        if(rule.kind==Fence || rule.kind==Port) {
+            c[n].fieldKey=FWPM_CONDITION_FLAGS;
+            c[n].matchType=rule.kind==Port?FWP_MATCH_FLAGS_ALL_SET:FWP_MATCH_FLAGS_NONE_SET;
+            c[n].conditionValue.type=FWP_UINT32;
+            c[n++].conditionValue.uint32=FWP_CONDITION_FLAG_IS_LOOPBACK;
+        }
+        if(rule.kind==Port) {
             c[n].fieldKey=FWPM_CONDITION_IP_REMOTE_PORT;
             c[n].matchType=FWP_MATCH_EQUAL;
             c[n].conditionValue.type=FWP_UINT16;
             c[n++].conditionValue.uint16=rule.port;
         } else if(luid) {
             c[n].fieldKey=FWPM_CONDITION_IP_LOCAL_INTERFACE;
-            c[n].matchType=FWP_MATCH_NOT_EQUAL;
+            c[n].matchType=rule.kind==Fence?FWP_MATCH_NOT_EQUAL:FWP_MATCH_EQUAL;
             c[n].conditionValue.type=FWP_UINT64;
             c[n++].conditionValue.uint64=&luid;
         }
@@ -137,9 +142,10 @@ class Engine {
         f.layerKey=rule.layer;
         f.subLayerKey=Sublayer;
         // A hard block: no permit from another product can override it.
-        f.flags=FWPM_FILTER_FLAG_PERSISTENT|FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT;
-        f.action.type=FWP_ACTION_BLOCK;
-        f.weight.type=FWP_EMPTY;
+        f.flags=FWPM_FILTER_FLAG_PERSISTENT|(rule.kind==Allow?0:FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT);
+        f.action.type=rule.kind==Allow?FWP_ACTION_PERMIT:FWP_ACTION_BLOCK;
+        f.weight.type=FWP_UINT8;
+        f.weight.uint8=static_cast<UINT8>(rule.kind==Reserve?1:rule.kind==Allow?4:8);
         f.numFilterConditions=n;
         f.filterCondition=c;
         require(FwpmFilterAdd0(handle,&f,nullptr,nullptr),"add filter");
@@ -181,10 +187,14 @@ public:
         std::map<GUID,Rule,Less> wanted;
         for(const auto &span:spans) for(int i=0;i<4;++i) {
             std::wstring base=std::to_wstring(i)+L"|"+span.low+L"|";
-            wanted[identity(base+std::to_wstring(luid))]={layers()[i],&span,0};
+            wanted[identity(base+std::to_wstring(luid))]={layers()[i],&span,Fence,0};
+            if(i<2 && luid)
+                wanted[identity(base+L"allow "+std::to_wstring(luid))]={layers()[i],&span,Allow,0};
             if(i<2) for(UINT16 port:proxies)
-                wanted[identity(base+L"port "+std::to_wstring(port))]={layers()[i],&span,port};
+                wanted[identity(base+L"port "+std::to_wstring(port))]={layers()[i],&span,Port,port};
         }
+        if(luid) for(int i=0;i<2;++i)
+            wanted[identity(L"reserve "+std::to_wstring(i)+L"|"+std::to_wstring(luid))]={layers()[i],nullptr,Reserve,0};
         Transaction transaction(handle);
         owner();
         auto present=existing();
@@ -233,12 +243,26 @@ public:
         try {
             for(const auto &span:spans) for(int v6=0;v6<2;++v6) {
                 Image image(span);
-                FWPM_FILTER_CONDITION0 c[2]={};
+                // Everything but loopback. The loopback flag is not evaluated at this layer,
+                // so use address ranges. Conditions on the same field are alternatives.
+                FWPM_FILTER_CONDITION0 c[3]={};
                 image.set(c[0]);
-                c[1].fieldKey=FWPM_CONDITION_FLAGS;
-                c[1].matchType=FWP_MATCH_FLAGS_NONE_SET;
-                c[1].conditionValue.type=FWP_UINT32;
-                c[1].conditionValue.uint32=FWP_CONDITION_FLAG_IS_LOOPBACK;
+                FWP_RANGE0 part[2]={};
+                FWP_BYTE_ARRAY16 first6={},last6={};
+                first6.byteArray16[15]=2;
+                memset(&last6,0xff,sizeof last6);
+                for(int k=0;k<2;++k) {
+                    c[1+k].fieldKey=FWPM_CONDITION_IP_REMOTE_ADDRESS;
+                    c[1+k].matchType=FWP_MATCH_RANGE;
+                    c[1+k].conditionValue.type=FWP_RANGE_TYPE;
+                    c[1+k].conditionValue.rangeValue=&part[k];
+                    part[k].valueLow.type=part[k].valueHigh.type=v6?FWP_BYTE_ARRAY16_TYPE:FWP_UINT32;
+                }
+                if(v6) { part[0].valueLow.byteArray16=&first6; part[0].valueHigh.byteArray16=&last6; }
+                else {
+                    part[0].valueLow.uint32=0; part[0].valueHigh.uint32=0x7effffff;
+                    part[1].valueLow.uint32=0x80000000; part[1].valueHigh.uint32=0xffffffff;
+                }
                 FWPM_NETWORK_CONNECTION_POLICY_SETTING0 hop={};
                 hop.type=FWP_NETWORK_CONNECTION_POLICY_NEXT_HOP_INTERFACE;
                 hop.value.type=FWP_UINT64;
@@ -252,7 +276,7 @@ public:
                 context.type=FWPM_NETWORK_CONNECTION_POLICY_CONTEXT;
                 context.networkConnectionPolicy=&settings;
                 require(FwpmConnectionPolicyAdd0(handle,&context,v6?FWP_IP_VERSION_V6:FWP_IP_VERSION_V4,
-                                                 0x10000000,2,c,nullptr),"steer");
+                                                 0x10000000,v6?2:3,c,nullptr),"steer");
             }
         } catch(...) { stop(); throw; }
     }
