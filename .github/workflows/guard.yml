@@ -90,3 +90,17 @@ jobs:
         env:
           GUARD_PLAIN_LAB: '1'
         run: ./lab/Run.ps1
+
+  service-lab:
+    if: github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check service crash recovery, repair and removal on disposable host
+        shell: powershell
+        env:
+          GUARD_SERVICE_LAB: '1'
+        run: ./lab/Run.ps1

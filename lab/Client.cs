@@ -96,6 +96,23 @@ class Client {
         }
     }
     static int Main(string[] args) {
+        if(args[0]=="server") {
+            var listener=new TcpListener(IPAddress.Loopback,38654);
+            listener.Server.ExclusiveAddressUse=true;
+            listener.Start();
+            for(;;) using(var peer=listener.AcceptTcpClient()) {
+                try {peer.GetStream().WriteByte(71);} catch(System.IO.IOException) {}
+            }
+        }
+        if(args[0]=="probe") {
+            using(var s=new TcpClient(AddressFamily.InterNetwork)) {
+                s.ReceiveTimeout=1500;
+                try {
+                    s.Connect(IPAddress.Loopback,int.Parse(args[1]));
+                    return s.GetStream().ReadByte()==71 ? 0:3;
+                } catch(SocketException e) {return e.SocketErrorCode==SocketError.AccessDenied ? 1:2;}
+            }
+        }
         if(args[0]=="plain") {
             bool udp=args[1]=="udp";
             var ip=IPAddress.Parse(args[2]=="6"?"2001:db8:42::42":"192.0.2.42");

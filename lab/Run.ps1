@@ -14,6 +14,12 @@ try {
     & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /out:GuardTestClient.exe "$PSScriptRoot\Client.cs"
     if ($LASTEXITCODE) { throw 'Client build failed' }
     Copy-Item GuardTestClient.exe Control.exe
+    if ($env:GUARD_SERVICE_LAB -eq '1') {
+        & cmd.exe /d /c "call ""$dev"" -arch=amd64 -no_logo && cl /nologo /O2 /EHsc /W4 /WX /std:c++17 /DGUARD_LAB /Fe:GuardService.exe ""$PSScriptRoot\..\src\service\Guard.cpp"""
+        if ($LASTEXITCODE) { throw 'Service build failed' }
+        & "$PSScriptRoot\Service.ps1"
+        return
+    }
     if ($env:GUARD_PLAIN_LAB -eq '1') {
         & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /out:Paths.exe "$PSScriptRoot\Paths.cs" "$PSScriptRoot\..\src\preview\PathRules.cs"
         if ($LASTEXITCODE) { throw 'Path planner build failed' }
