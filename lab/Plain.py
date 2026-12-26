@@ -2,6 +2,7 @@
 import ipaddress
 import select
 import subprocess
+import time
 
 from Core import ROOT
 
@@ -55,10 +56,16 @@ def denied(client, kind):
     with subprocess.Popen([str(ROOT/client), "plain", kind, "4"],
                           stderr=subprocess.DEVNULL) as proc:
         try:
-            hit = select.select([server, relay], [], [], 6)[0]
-            if hit:
-                raise RuntimeError("Unexpectedly reached the upstream")
-            if proc.wait(timeout=8) == 0:
+            end = time.monotonic() + 8
+            while True:
+                left = proc.poll() is not None  # one more second of silence after the client gave up
+                if select.select([server, relay], [], [], 1 if left else 0.1)[0]:
+                    raise RuntimeError("Unexpectedly reached the upstream")
+                if left:
+                    break
+                if time.monotonic() > end:
+                    raise RuntimeError("The client is still waiting")
+            if proc.returncode == 0:
                 raise RuntimeError("Unexpected success")
         finally:
             if proc.poll() is None:

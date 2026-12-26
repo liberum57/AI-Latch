@@ -3,6 +3,7 @@ observer on the physical adapter. Hosted disposable Windows machines and documen
 prefixes only. Every case is reported before the job fails.
 """
 import contextlib
+import os
 import select
 import socket
 import subprocess
@@ -54,25 +55,33 @@ class Wire:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.connect(("168.63.129.16", 53))
             self.address = probe.getsockname()[0]
-        self.count = 0
-        self.open()
+        self.count, self.sock = 0, self.open()
         threading.Thread(target=self.loop, daemon=True).start()
 
     def open(self):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_IP)
-        self.sock.bind((self.address, 0))
-        self.sock.ioctl(socket.SIO_RCVALL, socket.RCVALL_ON)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_IP)
+        try:
+            sock.bind((self.address, 0))
+            sock.ioctl(socket.SIO_RCVALL, socket.RCVALL_ON)
+            sock.settimeout(0.2)
+        except OSError:
+            sock.close()
+            raise
+        return sock
 
     def loop(self):
-        target = socket.inet_aton(ADDRESS)
+        target, opened = socket.inet_aton(ADDRESS), time.monotonic()
         while True:
-            try:
+            with contextlib.suppress(OSError):
                 self.count += self.sock.recv(65535)[16:20] == target
-            except OSError:  # the adapter was restarted
-                time.sleep(0.2)
+            # A restarted adapter leaves the socket silent instead of failing, so renew it.
+            if time.monotonic() - opened > 1:
                 with contextlib.suppress(OSError):
-                    self.sock.close()
-                    self.open()
+                    old, self.sock, opened = self.sock, self.open(), time.monotonic()
+                    with contextlib.suppress(OSError), old:  # both see the overlap; count what is still unread
+                        old.setblocking(False)
+                        while time.monotonic() - opened < 0.5:
+                            self.count += old.recv(65535)[16:20] == target
 
     def expect(self, exe, seen, kind="tcp"):
         """Does this program reach the physical adapter? The positive runs keep the observer honest."""
@@ -113,6 +122,7 @@ def watched(name, wire, command):
     print(f"LEAK {name}: attempts {len(tries)}, physical packets {wire.count - before}", flush=True)
     if wire.count != before or not tries:
         raise RuntimeError("Protected traffic escaped")
+    wire.expect(ROOT / "Control.exe", True, "tcp-bound")  # zero only counts if the observer can see
 
 
 def drain(seconds=1.5):
@@ -168,11 +178,6 @@ proxies:
 rules:
   - MATCH,LabNode
 """, encoding="ascii")
-    return subprocess.Popen([str(ROOT / "mihomo.exe"), "-d", str(ROOT)])
-
-
-def prepare_v6():
-    # Hosted runners have no IPv6 uplink, so the test prefix may have to be added by hand.
-    shell(f"if (-not (Get-NetRoute -InterfaceAlias {ADAPTER} -DestinationPrefix '2001:db8:42::/64' "
-          f"-ErrorAction SilentlyContinue)) {{ New-NetRoute -InterfaceAlias {ADAPTER} -DestinationPrefix "
-          "'2001:db8:42::/64' -PolicyStore ActiveStore | Out-Null }")
+    # Hosted machines have no public IPv6, and the core would then leave it out.
+    return subprocess.Popen([str(ROOT / "mihomo.exe"), "-d", str(ROOT)],
+                            env={**os.environ, "SKIP_SYSTEM_IPV6_CHECK": "1"})

@@ -14,7 +14,7 @@ import time
 
 import Common
 import Plain
-from Common import ADAPTER, Wire, case, denied, drain, expect, finish, prepare_v6, results, rules, shell, upstreams, watched
+from Common import ADAPTER, Wire, case, denied, drain, expect, finish, results, rules, shell, upstreams, watched
 from Core import ROOT, prepare, switch
 
 INSTALLED = Path(os.environ["ProgramFiles"]) / "AITunGuard"
@@ -67,6 +67,19 @@ def sample(label):
                                                      text=True, timeout=40).strip(), flush=True)
 
 
+def refused_v6():
+    """Without public IPv6 there is nothing to capture, so compare what Windows answers."""
+    nic = shell("(Get-NetAdapter -Physical | Where-Object Status -eq Up | Select-Object -First 1).ifIndex")
+    shell(f"New-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::/64 -PolicyStore ActiveStore | Out-Null")
+    try:
+        for exe, refused in ((CLIENT, True), (CONTROL, False)):
+            out = subprocess.run([str(exe), "plain", "udp", "6"], capture_output=True, text=True, timeout=30).stdout.strip()
+            print("IPV6", exe.name, out, flush=True)
+            expect("AccessDenied" in out, refused)
+    finally:
+        shell(f"Remove-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::/64 -Confirm:$false")
+
+
 def flows(name, exe):
     for family in ("4", "6"):
         for kind in ("tcp", "udp", "udpto"):
@@ -88,6 +101,7 @@ def main():
     for label, exe in (("application", CLIENT), ("later version with a new name", LATER)):
         for kind in ("tcp", "udp", "udpto"):
             case(f"no proxy: {label} stays offline, {kind}", denied, wire, exe, kind)
+    case("no proxy: a working IPv6 route is refused to the application only", refused_v6)
     case("no proxy: application loopback works", subprocess.run, [str(CLIENT), "pass"], check=True, timeout=15)
     case("no proxy: ordinary program connects directly", wire.expect, CONTROL, True)
     case("no proxy: similar folder name is not restricted", wire.expect, SIBLING, True)
@@ -99,7 +113,6 @@ def main():
             raise RuntimeError("The adapter never became ready")  # everything below depends on it
         # The core creates the adapter about two seconds before it accepts traffic.
         case("first connection after the core start", retry, CLIENT)
-        prepare_v6()
         flows("application", CLIENT)
         flows("ordinary program", CONTROL)
         case("later version with a new name", Plain.check, LATER, "4", "tcp")

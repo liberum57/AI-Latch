@@ -197,7 +197,6 @@ def main():
 
         breaking("network adapter restart", wire, lambda: shell(
             "Get-NetAdapter -Physical | Where-Object Status -eq Up | Restart-NetAdapter; Start-Sleep 6"))
-        case("control: the observer works after the adapter restart", wire.expect, CONTROL, True, "tcp-bound")
         case("after adapter restart: proxy", once, CLIENT, NAME, AI, node, NAME)
         case("after adapter restart: ordinary direct access", online)
 
