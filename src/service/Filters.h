@@ -235,7 +235,7 @@ class Steering {
     HANDLE handle=nullptr;
 public:
     ~Steering() { stop(); }
-    bool active() const { return handle!=nullptr; }
+    void swap(Steering &other) { std::swap(handle,other.handle); }
     void stop() {
         if(handle) FwpmEngineClose0(handle);
         handle=nullptr;

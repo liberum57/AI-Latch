@@ -2,8 +2,10 @@
 #include "Filters.h"
 #include "Entry.h"
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <memory>
+#pragma comment(lib,"Advapi32.lib")
 
 namespace {
 constexpr wchar_t Service[]=L"AITunGuard";
@@ -110,22 +112,24 @@ public:
             }
             const UINT64 luid=entry::find();
             const auto ports=entry::proxyPorts();
-            if(luid!=steered || rescanned) {
+            if(luid!=steered) {
                 steering.stop();
                 steered=0;
                 settled=false;
             }
             auto change=engine->apply(spans,steered,ports);
             if(luid) filters::require(entry::isolate(luid),"isolate entry");
-            if(luid && !steered) {
+            if(luid && (!steered || rescanned)) {
                 routePolicies(true);
-                steering.start(spans,luid);
-                auto opened=engine->apply(spans,luid,ports);
+                // A newly found location joins without interrupting open connections.
+                filters::Steering next;
+                next.start(spans,luid);
+                steering.swap(next);
+                if(!steered) change.total=engine->apply(spans,luid,ports).total;
                 steered=luid;
-                change.total=opened.total;
             }
             // Anything we had to restore after a settled pass was changed by someone else.
-            if(settled && ports==known && change.added) ++report.repairs;
+            if(settled && !rescanned && ports==known && change.added) ++report.repairs;
             known=ports;
             settled=true;
             report.filters=change.total;
@@ -146,6 +150,8 @@ public:
         publish(report);
     }
     bool healthy() const { return report.problem.empty(); }
+    // A report must never outlive the process it describes.
+    void mark(const char *state) { report.state=state; report.changed=static_cast<long long>(time(nullptr)); publish(report); }
 };
 
 void report(DWORD state,DWORD error=NO_ERROR) {
@@ -176,6 +182,7 @@ void WINAPI run(DWORD,LPWSTR*) {
     NotifyIpInterfaceChange(AF_UNSPEC,networkChanged,nullptr,FALSE,&network);
     {
         Worker worker;
+        worker.mark("starting");
         worker.pass();
         report(SERVICE_RUNNING);
         SetProcessWorkingSetSize(GetCurrentProcess(),static_cast<SIZE_T>(-1),static_cast<SIZE_T>(-1));
@@ -187,6 +194,7 @@ void WINAPI run(DWORD,LPWSTR*) {
         }
         report(SERVICE_STOP_PENDING);
         // Stopping is not a request for direct access. The filters remain.
+        worker.mark("stopped");
     }
     if(network) CancelMibChangeNotify2(network);
     report(SERVICE_STOPPED);
@@ -198,48 +206,52 @@ struct Handle {
     ~Handle() { if(h) CloseServiceHandle(h); }
     operator SC_HANDLE() const { return h; }
 };
-std::wstring target() {
-    wchar_t dir[MAX_PATH]={};
-    if(!GetEnvironmentVariableW(L"ProgramW6432",dir,MAX_PATH)) throw filters::Failure("Program Files",GetLastError());
-    return std::wstring(dir)+L"\\AITunGuard\\";
+void last(bool ok,const char *what) { if(!ok) throw filters::Failure(what,GetLastError()); }
+constexpr wchar_t Windows[]=L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
+// Not from the environment: a user can change that before an elevated start.
+std::wstring setting(const std::wstring &key,const wchar_t *name) {
+    wchar_t value[MAX_PATH]={};
+    DWORD size=sizeof value;
+    filters::require(static_cast<DWORD>(RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),name,RRF_RT_REG_SZ|RRF_SUBKEY_WOW6464KEY,
+                                                     nullptr,value,&size)),"system folder");
+    return value;
 }
+std::wstring target() { return setting(Windows,L"ProgramFilesDir")+L"\\AITunGuard\\"; }
+
 void halt(SC_HANDLE service) {
     SERVICE_STATUS s={};
-    ControlService(service,SERVICE_CONTROL_STOP,&s);
-    for(int i=0;i<100 && QueryServiceStatus(service,&s) && s.dwCurrentState!=SERVICE_STOPPED;++i) Sleep(100);
-    if(s.dwCurrentState!=SERVICE_STOPPED) throw filters::Failure("stop service",ERROR_SERVICE_REQUEST_TIMEOUT);
-}
-void last(bool ok,const char *what) { if(!ok) throw filters::Failure(what,GetLastError()); }
-
-// Also the upgrade and repair path. The filters stay active while files are replaced.
-void install() {
-    const std::wstring dir=target(),exe=dir+L"AITunGuard.exe",source=self();
-    Handle manager(OpenSCManagerW(nullptr,nullptr,SC_MANAGER_ALL_ACCESS));
-    last(manager.h!=nullptr,"service manager");
-    if(!CreateDirectoryW(dir.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) last(false,"create folder");
-    DWORD attributes=GetFileAttributesW(dir.c_str());
-    if(attributes==INVALID_FILE_ATTRIBUTES || (attributes&FILE_ATTRIBUTE_REPARSE_POINT))
-        throw filters::Failure("folder is redirected",ERROR_INVALID_DATA);
-    Handle service(OpenServiceW(manager,Service,SERVICE_ALL_ACCESS));
-    if(service.h) halt(service);
-    if(_wcsicmp(source.c_str(),exe.c_str())) {
-        const std::wstring fresh=exe+L".new",previous=exe+L".previous";
-        last(CopyFileW(source.c_str(),fresh.c_str(),FALSE)!=0,"copy program");
-        bool upgrade=MoveFileExW(exe.c_str(),previous.c_str(),MOVEFILE_REPLACE_EXISTING)!=0;
-        if(!MoveFileExW(fresh.c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
-            DWORD code=GetLastError();
-            if(upgrade) MoveFileExW(previous.c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING);
-            throw filters::Failure("replace program",code);
-        }
+    // A service that is still starting refuses the request, so keep asking.
+    for(int i=0;i<250;++i) {
+        last(QueryServiceStatus(service,&s)!=0,"query service");
+        if(s.dwCurrentState==SERVICE_STOPPED) return;
+        if(s.dwCurrentState!=SERVICE_STOP_PENDING) ControlService(service,SERVICE_CONTROL_STOP,&s);
+        Sleep(100);
     }
-    const std::wstring command=L"\""+exe+L"\"";
-    if(!service.h) {
-        // Starts before anyone signs in, right after the filtering engine it needs.
-        service.h=CreateServiceW(manager,Service,Title,SERVICE_ALL_ACCESS,SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_AUTO_START,SERVICE_ERROR_NORMAL,command.c_str(),nullptr,nullptr,L"BFE\0nsi\0",nullptr,nullptr);
-        last(service.h!=nullptr,"create service");
-    } else last(ChangeServiceConfigW(service,SERVICE_NO_CHANGE,SERVICE_AUTO_START,SERVICE_NO_CHANGE,command.c_str(),
-                                     nullptr,nullptr,nullptr,nullptr,nullptr,nullptr)!=0,"update service");
+    throw filters::Failure("stop service",ERROR_SERVICE_REQUEST_TIMEOUT);
+}
+// Running is not enough. The new program must report a completed first pass.
+bool begin(SC_HANDLE service,const std::wstring &dir) {
+    DeleteFileW((dir+L"status.json").c_str());
+    if(!StartServiceW(service,0,nullptr) && GetLastError()!=ERROR_SERVICE_ALREADY_RUNNING) return false;
+    for(int i=0;i<200;++i) {
+        char body[640]={};
+        DWORD size=0;
+        HANDLE h=CreateFileW((dir+L"status.json").c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                             nullptr,OPEN_EXISTING,0,nullptr);
+        if(h!=INVALID_HANDLE_VALUE) {
+            if(!ReadFile(h,body,sizeof body-1,&size,nullptr)) size=0;
+            CloseHandle(h);
+            if(strstr(body,"\"state\":\"protected\"") || strstr(body,"\"state\":\"waiting\"")) return true;
+        }
+        SERVICE_STATUS s={};
+        if(!QueryServiceStatus(service,&s) || s.dwCurrentState==SERVICE_STOPPED) return false;
+        Sleep(100);
+    }
+    return false;
+}
+void configure(SC_HANDLE service,const std::wstring &command) {
+    last(ChangeServiceConfigW(service,SERVICE_WIN32_OWN_PROCESS,SERVICE_AUTO_START,SERVICE_ERROR_NORMAL,command.c_str(),
+                              nullptr,nullptr,L"BFE\0nsi\0",L"LocalSystem",nullptr,nullptr)!=0,"update service");
     wchar_t about[]=L"Keeps selected AI applications offline unless they use the dedicated proxy entry.";
     SERVICE_DESCRIPTIONW description={about};
     ChangeServiceConfig2W(service,SERVICE_CONFIG_DESCRIPTION,&description);
@@ -251,7 +263,30 @@ void install() {
     last(ChangeServiceConfig2W(service,SERVICE_CONFIG_FAILURE_ACTIONS,&recovery)!=0,"recovery actions");
     SERVICE_FAILURE_ACTIONS_FLAG always={TRUE};
     ChangeServiceConfig2W(service,SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,&always);
-    last(StartServiceW(service,0,nullptr)!=0,"start service");
+}
+// A program in use cannot be deleted, only moved. Deleting the original name after
+// the next restart would also destroy a copy that was reinstalled in between.
+void discard(const std::wstring &file) {
+    if(DeleteFileW(file.c_str()) || GetLastError()==ERROR_FILE_NOT_FOUND) return;
+    wchar_t root[MAX_PATH]={},away[MAX_PATH]={};
+    GetSystemWindowsDirectoryW(root,MAX_PATH);
+    if(!GetTempFileNameW((std::wstring(root)+L"\\Temp").c_str(),L"atg",0,away)) return;
+    if(MoveFileExW(file.c_str(),away,MOVEFILE_REPLACE_EXISTING)) MoveFileExW(away,nullptr,MOVEFILE_DELAY_UNTIL_REBOOT);
+}
+void clear(const std::wstring &dir) {
+    WIN32_FIND_DATAW item;
+    HANDLE search=FindFirstFileW((dir+L"*").c_str(),&item);
+    if(search==INVALID_HANDLE_VALUE) return;
+    do {
+        const std::wstring name=item.cFileName;
+        if(name==L"." || name==L"..") continue;
+        const bool link=(item.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)!=0;
+        if(!(item.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)) discard(dir+name);
+        else if(link) RemoveDirectoryW((dir+name).c_str());
+        else clear(dir+name+L"\\");
+    } while(FindNextFileW(search,&item));
+    FindClose(search);
+    RemoveDirectoryW(dir.c_str());
 }
 // Works offline and with a missing or broken service.
 void uninstall() {
@@ -261,12 +296,55 @@ void uninstall() {
     if(service.h) { halt(service); last(DeleteService(service)!=0,"delete service"); }
     filters::Engine().remove();
     routePolicies(false);
-    const std::wstring dir=target();
-    for(const wchar_t *file:{L"status.json",L"status.json.new",L"AITunGuard.exe.previous",L"AITunGuard.exe.new",
-                             L"AITunGuard.exe"})
-        if(!DeleteFileW((dir+file).c_str()) && GetLastError()==ERROR_ACCESS_DENIED)
-            MoveFileExW((dir+file).c_str(),nullptr,MOVEFILE_DELAY_UNTIL_REBOOT);
-    if(!RemoveDirectoryW(dir.c_str())) MoveFileExW(dir.c_str(),nullptr,MOVEFILE_DELAY_UNTIL_REBOOT);
+    RegDeleteKeyExW(HKEY_LOCAL_MACHINE,(std::wstring(Windows)+L"\\Uninstall\\AITunGuard").c_str(),KEY_WOW64_64KEY,0);
+    DeleteFileW((setting(std::wstring(Windows)+L"\\Explorer\\Shell Folders",L"Common Programs")+L"\\AI-TUN-Guard.lnk").c_str());
+    clear(target());
+}
+
+// Also the upgrade and repair path. The filters stay active while files are replaced.
+// A version that cannot protect is withdrawn: the previous one returns, or nothing stays.
+void install() {
+    const std::wstring dir=target(),exe=dir+L"AITunGuard.exe",previous=exe+L".previous",source=self();
+    wchar_t build[16]={};
+    DWORD size=sizeof build;
+    if(RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",L"CurrentBuildNumber",
+                    RRF_RT_REG_SZ,nullptr,build,&size) || _wtoi(build)<26100)
+        throw filters::Failure("Windows 11 24H2 or later is required",ERROR_OLD_WIN_VERSION);
+    Handle manager(OpenSCManagerW(nullptr,nullptr,SC_MANAGER_ALL_ACCESS));
+    last(manager.h!=nullptr,"service manager");
+    if(!CreateDirectoryW(dir.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) last(false,"create folder");
+    DWORD attributes=GetFileAttributesW(dir.c_str());
+    if(attributes==INVALID_FILE_ATTRIBUTES || (attributes&FILE_ATTRIBUTE_REPARSE_POINT))
+        throw filters::Failure("folder is redirected",ERROR_INVALID_DATA);
+    Handle service(OpenServiceW(manager,Service,SERVICE_ALL_ACCESS));
+    const bool fresh=!service.h;
+    bool replaced=false;
+    try {
+        if(!fresh) halt(service);
+        if(_wcsicmp(source.c_str(),exe.c_str())) {
+            last(CopyFileW(source.c_str(),(exe+L".new").c_str(),FALSE)!=0,"copy program");
+            replaced=MoveFileExW(exe.c_str(),previous.c_str(),MOVEFILE_REPLACE_EXISTING)!=0;
+            last(MoveFileExW((exe+L".new").c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0,"replace program");
+        }
+        const std::wstring command=L"\""+exe+L"\"";
+        if(fresh) {
+            // Starts before anyone signs in, right after the filtering engine it needs.
+            service.h=CreateServiceW(manager,Service,Title,SERVICE_ALL_ACCESS,SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,SERVICE_ERROR_NORMAL,command.c_str(),nullptr,nullptr,L"BFE\0nsi\0",nullptr,nullptr);
+            last(service.h!=nullptr,"create service");
+        }
+        configure(service,command);
+        if(!begin(service,dir)) throw filters::Failure("new version did not become ready",ERROR_SERVICE_NOT_ACTIVE);
+    } catch(const filters::Failure&) {
+        if(replaced) {
+            halt(service);
+            MoveFileExW(previous.c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+        }
+        if(!fresh) begin(service,dir);
+        else { if(service.h) CloseServiceHandle(service.h); service.h=nullptr; uninstall(); }
+        throw;
+    }
+    discard(previous);
 }
 // Read only. Counts per application, and whether one given program is covered.
 int plan(const wchar_t *program) {

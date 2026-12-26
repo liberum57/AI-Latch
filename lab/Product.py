@@ -65,7 +65,7 @@ class Leak:
     """Keeps opening protected connections. Anything on the shared upstream is a leak."""
     def __enter__(self):
         self.stop, self.hits, self.tries = threading.Event(), 0, 0
-        self.threads = [threading.Thread(target=self.push), threading.Thread(target=self.watch)]
+        self.threads = [threading.Thread(target=target) for target in (self.push, self.push, self.push, self.watch)]
         for thread in self.threads:
             thread.start()
         return self
@@ -126,6 +126,8 @@ def main():
         case("entry appears", until, lambda: status().get("state") == "protected", "core start to protected", 40)
         if results[-1][1] != "ok":
             raise RuntimeError("Entry never became ready")  # everything below depends on it
+        # The core creates the adapter about two seconds before it accepts traffic.
+        case("first connection after the core start", retry, CLIENT)
         flows("rule mode")
         case("ordinary program keeps the shared path", Plain.check, "Control.exe", "4", "tcp", ordinary=True)
         case("ordinary datagrams keep the shared path", Plain.check, "Control.exe", "4", "udp", ordinary=True)
@@ -152,6 +154,9 @@ def main():
         before = status().get("repairs", 0)
         Steer.steer("drop-product", "-", 0)
         case("deleted rules restored", until, lambda: status().get("repairs", 0) > before, "filter repair")
+        case("every rule is back", rules, status()["filters"])
+        case("a broken version is refused", broken)
+        case("after rollback: dedicated entry", retry, CLIENT)
         with_leak("upgrade in place", lambda: guard("install"))
         case("after upgrade: protected", until, lambda: status().get("state") == "protected", "upgrade to protected")
         case("after upgrade: dedicated entry", retry, CLIENT)
@@ -179,6 +184,21 @@ def main():
         core.wait(timeout=10)
 
 
+def rules(expected):
+    out = subprocess.run([str(ROOT / "Steer.exe"), "expect-none", "-", "0"], capture_output=True, text=True, timeout=15).stdout
+    if int(out.split()[-1]) != expected:
+        raise RuntimeError(f"{out.strip()}, expected {expected}")
+
+
+def broken():
+    """Same program, but its service entry point fails. The working version must return."""
+    guard("install", ok=False, program=ROOT / "Broken.exe")
+    until(lambda: status().get("state") == "protected", "rollback to protected")
+    installed = (INSTALLED / "AITunGuard.exe").read_bytes()
+    if installed != (ROOT / "AITunGuard.exe").read_bytes():
+        raise RuntimeError("The broken version stayed installed")
+
+
 def weaken():
     """What the core does whenever it rebuilds its adapter."""
     Steer.shell("Get-NetIPInterface -InterfaceAlias AI-Guard -AddressFamily IPv4 | "
@@ -188,7 +208,9 @@ def weaken():
 def with_leak(name, action):
     def body():
         with Leak():
+            time.sleep(1)
             action()
+            time.sleep(2)
     case(f"{name}: no shared-path connection", body)
 
 

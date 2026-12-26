@@ -32,6 +32,7 @@ try {
         if ($LASTEXITCODE) { throw 'Steering build failed' }
         if ($env:GUARD_PRODUCT_LAB -eq '1') {
             & "$PSScriptRoot\..\src\service\Build.ps1" -OutDir $work
+            & "$PSScriptRoot\..\src\service\Build.ps1" -OutDir $work -Source "$PSScriptRoot\Broken.cpp" -Name 'Broken.exe'
             python -B "$PSScriptRoot\Product.py"
             if ($LASTEXITCODE) { throw 'Product experiment failed' }
             return
