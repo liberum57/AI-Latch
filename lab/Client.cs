@@ -84,6 +84,27 @@ class Client {
                 catch(SocketException e) { return e.SocketErrorCode==SocketError.AccessDenied ? 1 : 2; }
             }
         }
+        if(args[0]=="storm") {
+            // Many attempts from one process. Refusals must stay cheap.
+            int ok=0,refused=0,other=0,count=int.Parse(args[3]);
+            var clock=System.Diagnostics.Stopwatch.StartNew();
+            System.Threading.Tasks.Parallel.For(0,count,new System.Threading.Tasks.ParallelOptions{MaxDegreeOfParallelism=64},_=>{
+                using(var c=new TcpClient(AddressFamily.InterNetwork)) {
+                    c.ReceiveTimeout=c.SendTimeout=8000;
+                    try {
+                        c.Connect(args[1],int.Parse(args[2]));
+                        c.GetStream().WriteByte(69);
+                        if(c.GetStream().ReadByte()==69) System.Threading.Interlocked.Increment(ref ok);
+                        else System.Threading.Interlocked.Increment(ref other);
+                    } catch(SocketException e) {
+                        if(e.SocketErrorCode==SocketError.AccessDenied) System.Threading.Interlocked.Increment(ref refused);
+                        else System.Threading.Interlocked.Increment(ref other);
+                    } catch(System.IO.IOException) { System.Threading.Interlocked.Increment(ref other); }
+                }
+            });
+            Console.WriteLine("ok {0} refused {1} other {2} ms {3}",ok,refused,other,clock.ElapsedMilliseconds);
+            return 0;
+        }
         if(args[0]=="talk") return Talk(args[1],int.Parse(args[2]));
         bool expected = args[0] == "pass";
         int failures = 0;

@@ -80,6 +80,22 @@ jobs:
         shell: powershell
         run: ./lab/Run.ps1 -Test Setup
 
+  stress-lab:
+    if: github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [Storm, Odd]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Repeated faults and unusual surroundings
+        shell: powershell
+        run: ./lab/Run.ps1 -Test ${{ matrix.test }}
+
   package:
     runs-on: windows-2025
     timeout-minutes: 6

@@ -4,6 +4,7 @@ The product contains no test binding. A synthetic client simply sits where a rea
 application would be installed. Upstreams are local mocks and targets are
 documentation prefixes, so nothing reaches a public address.
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -67,37 +68,44 @@ def sample(label):
                                                      text=True, timeout=40).strip(), flush=True)
 
 
-def sent_v6(exe):
-    """Packets of this program that reach an adapter, as Windows' own packet monitor sees them."""
+@contextlib.contextmanager
+def capture_v6(label):
+    """IPv6 packets to the test target that reach an adapter, as Windows' own packet monitor sees them."""
     def monitor(*args):
-        return subprocess.run(["pktmon.exe", *args], capture_output=True, text=True, errors="replace", timeout=30)
+        return subprocess.run(["pktmon.exe", *args], capture_output=True, text=True, errors="replace", timeout=60)
     for name in ("v6.etl", "v6.txt"):
         (ROOT / name).unlink(missing_ok=True)
     monitor("filter", "remove")
     monitor("filter", "add", "lab", "-i", "2001:db8:42::42")
     begun = monitor("start", "--capture", "--type", "flow", "--pkt-size", "0", "--file-name", str(ROOT / "v6.etl"))
-    procs = [subprocess.Popen([str(exe), "plain", kind, "6"], stdout=subprocess.DEVNULL) for kind in ("tcp", "udp", "udpto")]
-    time.sleep(4)
-    for proc in procs:
-        proc.kill()
-        proc.wait(timeout=5)
-    monitor("stop")
+    seen = {"tcp": 0, "udp": 0}
+    try:
+        yield seen
+    finally:
+        monitor("stop")
     monitor("etl2txt", str(ROOT / "v6.etl"), "--out", str(ROOT / "v6.txt"))
     if not (ROOT / "v6.txt").exists():
         raise RuntimeError("No capture: " + begun.stdout + begun.stderr)
     # The tool writes UTF-16 or UTF-8 depending on its version. Everything of interest is ASCII.
     lines = (ROOT / "v6.txt").read_bytes().replace(b"\0", b"").decode("ascii", "replace").splitlines()
-    seen = {"tcp": 0, "udp": 0}
     for line in lines:
         if "> 2001:db8:42::42.38659" in line:
             seen["udp" if "udp" in line.lower() else "tcp"] += 1
-    print("IPV6", exe.name, seen, "of", len(lines), "lines", flush=True)
-    for line in [line for line in lines if "2001:db8:42::42" in line][:3]:
-        print("IPV6 sample", line.strip()[-150:], flush=True)
+    print("IPV6", label, seen, "of", len(lines), "lines", flush=True)
+
+
+def sent_v6(exe):
+    with capture_v6(exe.name) as seen:
+        procs = [subprocess.Popen([str(exe), "plain", kind, "6"], stdout=subprocess.DEVNULL) for kind in ("tcp", "udp", "udpto")]
+        time.sleep(4)
+        for proc in procs:
+            proc.kill()
+            proc.wait(timeout=5)
     return seen
 
 
-def refused_v6():
+@contextlib.contextmanager
+def around_v6():
     """There is no public IPv6 here. An address, a route that wins over the proxy adapter and a
     fixed neighbour make packets really leave. The ordinary program proves that they do."""
     nic = shell(f"(Get-NetIPInterface -AddressFamily IPv6 -ConnectionState Connected | Where-Object {{ $_.InterfaceAlias "
@@ -107,14 +115,23 @@ def refused_v6():
           f"New-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 -LinkLayerAddress 020000000042 "
           "-State Permanent -PolicyStore ActiveStore | Out-Null; Start-Sleep 3")
     try:
-        ordinary, application = sent_v6(CONTROL), sent_v6(CLIENT)
-        if not ordinary["tcp"] or not ordinary["udp"]:
-            raise RuntimeError("The packet monitor does not see an ordinary program")
-        expect(application, {"tcp": 0, "udp": 0})
+        yield
     finally:
         shell(f"Remove-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 -Confirm:$false; "
               f"Remove-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::42/128 -Confirm:$false; "
               "Remove-NetIPAddress -IPAddress 2001:db8:43::1 -Confirm:$false")
+
+
+def visible_v6():
+    ordinary = sent_v6(CONTROL)
+    if not ordinary["tcp"] or not ordinary["udp"]:
+        raise RuntimeError("The packet monitor does not see an ordinary program")
+
+
+def refused_v6():
+    with around_v6():
+        visible_v6()
+        expect(sent_v6(CLIENT), {"tcp": 0, "udp": 0})
 
 
 def flows(name, exe):
