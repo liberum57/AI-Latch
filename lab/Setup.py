@@ -48,8 +48,10 @@ def main():
                     str(REPOSITORY / "AiTunGuard.ps1"), "-Action", "enable"], check=True, timeout=180)
     before = previous_rules()
     print("PREVIOUS rules", before, flush=True)
-    if not before:
-        raise RuntimeError("The previous edition has no rules")
+    listed = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command",
+        "(Get-NetFirewallRule -Group 'AI-TUN-Guard' | Get-NetFirewallApplicationFilter).Program"], text=True, timeout=60)
+    if CLIENT.name.lower() not in listed.lower():
+        raise RuntimeError("The previous edition does not restrict the test client")
 
     case("install the package", app, "--install")
     case("registered in Windows", registered, True)
@@ -57,10 +59,15 @@ def main():
     case("no migration without an active entry", app, "--retire-previous", None, 1)
     case("previous edition still untouched", lambda: expect(previous_rules(), before))
 
-    core = Steer.core(secrets.token_hex(24), "AI-Guard", "mihomo.exe")
+    # Both editions at once: the entry must use an address the previous one accepts.
+    # The runner's own virtual switch may already occupy one of them.
+    taken = subprocess.check_output(["ipconfig"], text=True, errors="replace")
+    address = next(f"172.{n}.0.1" for n in (19, 18) if f" 172.{n}." not in taken)
+    core = Steer.core(secrets.token_hex(24), "AI-Guard", "mihomo.exe", address)
     window = subprocess.Popen([str(INSTALLED / "AI-TUN-Guard.exe")])  # stays open during the upgrade
     try:
         case("entry ready", until, lambda: status().get("state") == "protected", "core to protected", 40)
+        case("both editions active: dedicated entry works", retry, CLIENT)
         installed = INSTALLED / "AI-TUN-Guard.exe"
         case("upgrade with the window open", app, "--install")
         case("retire the previous edition", app, "--retire-previous", installed)

@@ -170,7 +170,7 @@ def finish():
         raise SystemExit(1)
 
 
-def core(token, device="LabGuard", program="GuardLabCore.exe"):
+def core(token, device="LabGuard", program="GuardLabCore.exe", address="198.19.255.1"):
     Path("config.yaml").write_text(f"""mixed-port: 38650
 allow-lan: false
 external-controller: 127.0.0.1:38653
@@ -200,7 +200,7 @@ listeners:
     proxy: LabNode
     auto-route: false
     auto-detect-interface: false
-    inet4-address: [198.19.255.1/30]
+    inet4-address: [{address}/30]
     inet6-address: ['fdfe:dcba:9877::1/126']
 rules:
   - MATCH,OtherNode

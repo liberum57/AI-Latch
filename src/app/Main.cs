@@ -216,12 +216,14 @@ class MainWindow : Form {
         string script;
         using(var data=Assembly.GetExecutingAssembly().GetManifestResourceStream("entry"))
         using(var reader=new StreamReader(data)) script=reader.ReadToEnd();
-        Clipboard.SetText(script+"\r\nfunction main(config, profileName) {\r\n  return addGuardEntry(config);\r\n}\r\n");
+        // The previous edition only lets a few fixed source addresses through.
+        string call="addGuardEntry(config"+(Setup.LegacyPresent?", undefined, \"172.19.0.1/30\"":"")+")";
+        Clipboard.SetText(script+"\r\nfunction main(config, profileName) {\r\n  return "+call+";\r\n}\r\n");
         MessageBox.Show(this,T(
             "入口脚本已复制。\n\n1. 打开 Clash Verge，进入 Profiles（订阅）。\n2. 右键 Global Extend Script（全局扩展脚本），选择 Edit File（编辑文件）。\n"+
-            "3. 粘贴并保存，然后重新激活当前订阅。\n\n如果你已有自己的脚本，请保留原 main 函数，只在它返回前加入 config = addGuardEntry(config)。",
+            "3. 粘贴并保存，然后重新激活当前订阅。\n\n如果你已有自己的脚本，请保留原 main 函数，只在它返回前加入 config = "+call+"。",
             "The entry script was copied.\n\n1. Open Clash Verge and go to Profiles.\n2. Right-click Global Extend Script and choose Edit File.\n"+
-            "3. Paste, save, then reactivate your profile.\n\nIf you already have a script, keep its main function and add config = addGuardEntry(config) before it returns."),
+            "3. Paste, save, then reactivate your profile.\n\nIf you already have a script, keep its main function and add config = "+call+" before it returns."),
             "AI-TUN-Guard",MessageBoxButtons.OK,MessageBoxIcon.Information);
     }
     [STAThread]

@@ -1,67 +1,65 @@
 # AI-TUN-Guard
 
-**Windows 11 桌面 AI 应用的断线保护工具。** 需要已有的 TUN 代理。当前提供 PowerShell 版本，不依赖分流仓库，不安装代理驱动，不代管订阅。原生界面和增强的接口约束见[路线图](docs/ROADMAP.md)，尚未发布。
+**让 Codex、ChatGPT、Claude、Gemini、Antigravity 只能经代理联网。代理断开时它们停网，不会改走直连，其他软件不受影响。**
 
-## 独立状态窗口（预览）
+[English](README.en.md) · [架构](docs/ARCHITECTURE.md) · [验证记录](docs/VALIDATION.md) · [旧版 PowerShell Guard](docs/LEGACY.md)
 
-[构建与验证记录](docs/PREVIEW.md) · [开发路线图](docs/ROADMAP.md)
+> 0.2.0 为测试版，已通过一次性 Windows 测试机的自动化验收，尚未在真实客户端、真实节点和日用电脑上验收。日用请继续使用[旧版](docs/LEGACY.md)。
 
-新版只读工具支持查看当前用户的四组应用、活动阻断规则路径匹配和 Clash Verge Rev 连接快照。无需安装，不会更改防火墙、任务、TUN 或代理设置。关闭窗口即结束。以下安装步骤仅适用于原有 PowerShell 版，试用预览无需执行。
+## 特点
 
-## 快速开始
+- 装一次后随 Windows 启动，不需要打开窗口。常驻一个原生服务，工作集约 3.3 MiB，空闲时几乎不占 CPU。
+- 按应用的安装目录保护。客户端升级、换文件名、新增辅助程序都不需要重新扫描。
+- 应用不需要支持代理设置。Windows 按程序把连接送进专用虚拟网卡。
+- 误切 Direct（直连）模式不影响受保护应用的出口。
+- 不装驱动，不运行第二个代理内核，不改系统路由表，不联网更新，不收集数据。
 
-1. 使用 Windows PowerShell 5.1，将整个仓库下载到本机并解压。先确认代理正常，核对 config.json 的启用范围。
-2. 首次安装运行 Enable-Guard.cmd，再运行 Verify-Guard.cmd。已从原分流仓库安装且验证正常的用户无需重装。不要同时从两个目录管理同一安装。
-3. 日常更新 Codex 或 Claude 通常无需操作。客户端换路径后由后台任务同步，仍有短暂时间差。大版本升级或怀疑遗漏时用 Check-Updates.cmd。它只读当前用户的已知目录和活动规则，不需要管理员权限，不会修复或安装任何内容。
-4. MATCH 表示发现的路径均有启用且处于执行状态的全配置文件出站阻断规则。CHECK 表示部分路径未匹配，保持 TUN 开启，待更新结束再查，仍有缺口请暂停使用相关应用并做管理员核验。UNKNOWN 表示无法确认。NOT FOUND 代表没有找到支持的安装位置。若应有的应用未找到，请检查安装来源。此检查不核验全部过滤条件、真实出口或已安装副本的配置。退出码 0 表示发现的路径均匹配，1 表示缺口，2 表示无法核验或完全未发现目标。
+## 需要什么
 
-**保护边界**　Guard 不能单独阻止代理内核代发直连。使用前确认代理模式和节点，切换直连前退出敏感应用。共享解释器、外部浏览器和新安装路径可能不在规则内。保留本机回环和受信任的 TUN 地址会带来额外路径。
+- Windows 11 24H2 或更新版本，64 位。
+- Clash Verge Rev 或其他使用 Mihomo 内核的客户端，内核以管理员权限或服务模式运行。
 
-通过 Windows 防火墙按程序路径和本地源地址限制 ChatGPT、Codex、Claude、Gemini、Antigravity 的出站连接。ChatGPT 这一项覆盖 OpenAI.Codex、OpenAI.CodexPrimaryRuntime.* 和 OpenAI.ChatGPT* 包。Chrome 和 Edge 不在保护范围内。
+## 使用
 
-## 日常操作
+1. 打开 `AI-TUN-Guard.exe`，选择 Install（安装），在 User Account Control（用户账户控制）中选择 Yes（是）。
+2. 窗口显示“已阻断，等待代理入口”时，选择 Set up the entry（设置代理入口），按提示把脚本粘贴到 Clash Verge 的 Global Extend Script（全局扩展脚本）。
+3. 显示 Protected（保护中）即完成，可以关闭窗口。
 
-在本目录双击对应文件。除 Status 外，确认 User Account Control（用户账户控制）中的 Windows PowerShell，选择 Yes（是）。等待命令完成后再关闭窗口。
+| 状态 | 含义 |
+| --- | --- |
+| Protected 保护中 | 规则和专用入口都已生效 |
+| Blocked, waiting for the proxy entry 已阻断，等待代理入口 | AI 应用离线。代理未运行，或尚未加入入口 |
+| Background service is not running 后台服务未运行 | 阻断规则仍在，AI 应用离线，选择 Repair（修复） |
+| Needs attention 需要处理 | 服务正在重试，AI 应用离线 |
 
-| 操作 | 文件 | 作用 |
-| --- | --- | --- |
-| 启用、恢复或升级 | `Enable-Guard.cmd` | 安装受保护副本和三个计划任务，补齐并验证出站保护 |
-| 查看概览 | `Status-Guard.cmd` | 检查 TUN、规则数量和当前检测到的程序，普通权限可能看不到任务详情 |
-| 完整核验 | `Verify-Guard.cmd` | 检查部署副本、权限、任务与实际活动规则 |
-| 暂停 | `Disable-Guard.cmd` | 先停同步和提醒，再停本工具的防火墙规则，重启后仍暂停 |
-| 卸载 | `Uninstall-Guard.cmd` | 删除本工具的三项任务、规则与安装副本，保留本仓库 |
+**升级**：打开新版文件，再次选择安装。新版不能正常工作时自动退回原版，期间阻断不中断。
 
-暂停或卸载前退出敏感软件。只想关闭 TUN 用浏览器直连时保持 Guard 开启。不要同时运行多个管理命令。
-
-## 本地提醒
-
-- AI-TUN-Guard-Sync 在登录、唤醒、商店部署事件及每小时同步。部署后约 1 秒触发，约 45 秒后再请求一次，减少与正在运行的扫描重叠造成的遗漏。先为已发现的新路径补规则，再完整核对过滤条件。
-- AI-TUN-Guard-Watch 在后台监听已存在的专属目录，发现新增或改名的可执行文件、目录变化后请求同步。每小时重新注册目录。包括 Codex 的本地运行环境、沙箱和内置插件，Claude Code 数据目录、Gemini 版本目录及 Antigravity 更新器。只读取文件名变化，不执行这些文件。暂停与卸载同时停止监听。
-- AI-TUN-Guard-Monitor 每小时及唤醒后检查同步任务和防火墙。没有浏览器进程检查或断线通知。确认防火墙配置关闭、同步任务缺失或禁用、复核发现活动规则缺失时提醒。同步异常或超时先复核，规则正常或无法确认时只记日志。请留意持续无法核验时可能没有弹窗。
-- 提醒限已登录且有 Explorer 的配置用户会话。消息显示约 45 秒，依赖 Windows 事件、计划任务和 msg.exe。睡眠、未登录、监控任务自身故障均可能导致错过提醒。消息不能阻断浏览器连接。异常时保持 TUN 开启，先用 Verify 检查，必要时用 Enable 修复。
-
-### 睡眠恢复与诊断
-
-- Windows 记录唤醒事件（Power-Troubleshooter 1）后约 15 秒主动同步，10 分钟后复查。仅当上次同步成功但已超过两小时，且能确认刚刚唤醒时，才暂缓过期提醒 10 分钟。原有防火墙规则持续生效。任务缺失、禁用、已确认的规则缺失和防火墙关闭不享受宽限。
-- 同类健康告警成功送达后 15 分钟内重复出现只记日志。同步成功后新的同步失败可立即提醒。
-- 管理员 PowerShell 查看最近记录用 `Get-Content "$env:ProgramFiles\AI-TUN-Guard\guard.log" -Tail 30`。仅本机保留最近 500 行，时间为 UTC。记录同步成功、检查状态、失败类别、异常类型和代码位置、提醒与重复抑制，不写入程序路径、网络地址或异常原文。日志不可用时仍尝试提醒。卸载会移除该日志。
-
-## 安装、升级与验证
-
-在当前用户的 64 位 Windows PowerShell (Administrator)（管理员）中，从本目录执行下列命令。先确认仓库脚本来源可信。直接覆盖安装可保留已有防火墙规则。
+**离线修复与卸载**：窗口里的 Repair（修复）和 Uninstall（卸载）都不需要网络。窗口无法打开时，在管理员终端运行：
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\AiTunGuard.ps1 -Action enable
-if ($LASTEXITCODE -ne 0) { throw 'Guard install failed' }
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\AiTunGuard.ps1 -Action verify
+& "$env:ProgramFiles\AITunGuard\AITunGuard.exe" repair
 ```
 
-- 安装器将脚本和当前用户配置复制到 `%ProgramFiles%\AI-TUN-Guard`。目录及文件仅允许 SYSTEM 和 Administrators 完全控制。安装时若检测到异常权限、所有者或重解析点会停止，请先核查目录。SYSTEM 任务只使用受保护副本，拒绝从仓库直接执行 sync。旧版安装需立即重新执行 enable。
-- `verify` 检查安装目录、文件权限、脚本哈希、任务身份和命令、系统防火墙配置及当前扫描到的程序是否有匹配的活动规则。会显示计划任务最近运行结果，并对未找到的应用单独警告。它不模拟断线，也不验证真实网络出口。
-- 自动同步在登录、应用部署事件和每小时触发。单次限时 15 分钟，失败每隔 5 分钟重试，最多重试 3 次。优先补齐主程序路径，再处理辅助工具。每次同步都复核 ActiveStore，安装完成时另做一次完整验证。新路径在规则生效前仍有短暂空档。规则条数按可执行文件路径统计，未自动覆盖外部终端、共享解释器、第三方插件、虚拟机或自定义安装位置。扫描不完整时保留已有规则。应用或配置变更后可重新执行 enable 和 verify。
-- 默认允许本机回环、Mihomo TUN 和可选 v2rayN TUN 源地址。源地址匹配不校验虚拟网卡身份，也无法约束其他程序或代理内核代发的流量。请避免其他网卡复用这些地址。
-- `Status-Guard.cmd` 查看概览，`Disable-Guard.cmd` 暂停，`Uninstall-Guard.cmd` 删除规则、任务和安装副本。卸载前请关闭敏感程序。卸载不会删除仓库文件或安装目录中未知的文件。
+```powershell
+& "$env:ProgramFiles\AITunGuard\AITunGuard.exe" uninstall
+```
 
-## 更新保护
+**从旧版迁移**：新版与旧版可以同时运行。新版显示保护中之后，窗口会出现 Retire the previous edition（停用旧版）。停用前会确认旧版管理的每个程序都已被新版覆盖，并保留备份，之后可随时恢复。
 
-安装、同步、核验、暂停与卸载共享受保护的操作锁。升级前在安装目录保留上一对脚本和配置（.previous），替换失败尝试恢复。规则检查覆盖本地和远端地址、协议、端口、网卡及服务范围。移除旧规则前先验证活动策略中的新保护，验证失败时保留原规则。升级后执行 Verify-Guard.cmd 检查受保护副本和任务。
+## 不能保护什么
+
+- 浏览器，以及由 AI 应用启动、但安装在别处的 Git、Python、Node 等共享程序。
+- 域名查询。它由 Windows 的 DNS 服务代发，代理断开时域名可能交给系统 DNS，网页和对话内容不会。
+- 节点本身的可靠性、账号风控，以及拥有管理员权限的恶意程序。
+
+## 开发
+
+```powershell
+python -B -m unittest discover -s tests -v
+```
+
+```powershell
+node tests/test_entry.js
+```
+
+`src/service` 需要 Visual Studio C++ 生成工具，`src/app` 使用 Windows 自带的编译器。`lab` 会安装服务并破坏网络，只能在 GitHub 托管的一次性测试机上运行。
