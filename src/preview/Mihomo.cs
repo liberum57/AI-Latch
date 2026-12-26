@@ -51,6 +51,9 @@ static class Mihomo {
             var meta=(Dictionary<string,object>)c["metadata"];
             object source;
             if(!meta.TryGetValue("processPath",out source)||source==null||!paths.Contains((string)source)) continue;
+            object inbound;
+            if(meta.TryGetValue("type",out inbound) && String.Equals(inbound as string,"Tun",
+                StringComparison.OrdinalIgnoreCase)) info.TunSamples++;
             var chain=(object[])c["chains"];
             if(chain.Contains("DIRECT")) info.Direct++;
             else if(chain.Contains("PROXY")) info.Via++;

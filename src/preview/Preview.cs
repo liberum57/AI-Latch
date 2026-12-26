@@ -8,7 +8,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 public class AppRow { public string App, Result; public int Paths, Matched, StableCandidates; }
-public class RouteInfo { public string State,Adapter; public int Via, Direct, Other; }
+public class RouteInfo { public string State,Adapter; public int Via, Direct, Other, TunSamples; }
 public class Snapshot { internal HashSet<string> Known; public AppRow[] Apps; public string Firewall; public RouteInfo Route; }
 
 class Preview : Form {
@@ -126,7 +126,7 @@ class Preview : Form {
             case "OTHER_CHAIN":return T("发现无法确认的连接路径。","Some connection paths could not be classified.");
             case "IDLE":return T("暂无可归属到已知程序路径的连接。","No connections attributed to known application paths.");
             case "OBSERVED_DIRECT":return T("发现 DIRECT 连接。请核对目标是否为局域网或公网。","DIRECT detected. Check whether the destination is local or public.");
-            case "OBSERVED_PROXY":return T("当前样本经过 PROXY。未验证节点的实际公网出口。","Sampled chains include PROXY. Public exit not independently verified.");
+            case "OBSERVED_PROXY":return "";
             default:return T("无法核验内核或连接，请检查 Clash Verge。","Core or connections unavailable. Check Clash Verge.");
         }
     }
@@ -163,6 +163,10 @@ class Preview : Form {
         traffic.Text=T("代理路径","Route")+(routeTime==default(DateTime)?"":"  "+routeTime.ToString("HH:mm:ss"));
         if(r!=null && r.Adapter!=null && r.State!="UNKNOWN") traffic.Text+="     PROXY "+r.Via+"    DIRECT "+r.Direct+"    "+T("其他 ","Other ")+r.Other;
         detail.Text=r==null?"":RouteText(r.State);
+        if(r!=null && r.State=="OBSERVED_PROXY")
+            detail.Text=T("已识别的 AI 连接中，经 TUN 接入的有 ","AI connections using TUN   ")+
+                r.TunSamples+" / "+(r.Via+r.Other+r.Direct)+
+                T("。尚未验证专用入口或最终出口。","  ·  Dedicated ingress and public exit unverified.");
         bool alert=r!=null && GuardPlan.UnsafeRoute(r);
         detail.ForeColor=alert?red:muted;
         string nic=r==null ? null : r.Adapter;

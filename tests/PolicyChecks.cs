@@ -20,6 +20,15 @@ class PolicyChecks {
         var direct=Entry(@"C:\sample\app.exe","DIRECT");
         var other=Entry(@"C:\other\app.exe","DIRECT");
         var empty=new object[0];
+        var sample=(Dictionary<string,object>)Entry(@"C:\sample\app.exe","PROXY");
+        var meta=(Dictionary<string,object>)sample["metadata"];
+        meta["type"]="Tun";
+        var set=new object[]{sample,proxy,other};
+        var entry=Mihomo.Evaluate("rule",true,true,"A",false,set,paths);
+        if(entry.TunSamples!=1 || entry.Via!=2) throw new Exception("Unknown ingress counted");
+        meta["type"]="Mixed";
+        if(Mihomo.Evaluate("rule",true,true,"A",false,set,paths).TunSamples!=0)
+            throw new Exception("Mixed counted as TUN");
         Expect("UNKNOWN",null);
         Expect("IDLE",empty);
         Expect("IDLE",new[]{other});
