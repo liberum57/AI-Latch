@@ -6,7 +6,7 @@
 
 > 0.3.0 is a test release. It passes automated checks on disposable Windows machines. It has not been validated with the real applications, real proxy nodes or a daily-use computer.
 
-- One native service that starts with Windows, about 3.5 MiB working set. No window needs to stay open.
+- One native service that starts with Windows, about 2.3 MiB working set. No window needs to stay open.
 - Protects whole installation folders, so updates and renamed helpers are covered before they first run.
 - Uses the virtual adapter Clash already has. No change to Clash settings or scripts, no extra adapter, no routing change.
 - No driver, no second proxy core, no telemetry.

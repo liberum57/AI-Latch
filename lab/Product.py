@@ -69,7 +69,8 @@ def sample(label):
 
 def refused_v6():
     """Without public IPv6 there is nothing to capture, so compare what Windows answers."""
-    nic = shell("(Get-NetAdapter -Physical | Where-Object Status -eq Up | Select-Object -First 1).ifIndex")
+    nic = shell("(Get-NetIPInterface -AddressFamily IPv6 -ConnectionState Connected | "
+                "Where-Object InterfaceAlias -notlike 'Loopback*' | Select-Object -First 1).ifIndex")
     shell(f"New-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::/64 -PolicyStore ActiveStore | Out-Null")
     try:
         for exe, refused in ((CLIENT, True), (CONTROL, False)):
