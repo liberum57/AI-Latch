@@ -24,12 +24,13 @@ def exact(s, count):
     return data
 
 
-def check(client, family, kind):
+def check(client, family, kind, ordinary=False):
+    endpoint = other if ordinary else server
     ip = ipaddress.ip_address("192.0.2.42" if family == "4" else "2001:db8:42::42")
     addr = bytes([1 if family == "4" else 4]) + ip.packed + (38659).to_bytes(2, "big")
     with subprocess.Popen([str(ROOT/client), "plain", kind, family]) as p:
         try:
-            with server.accept()[0] as peer:
+            with endpoint.accept()[0] as peer:
                 peer.settimeout(6)
                 if exact(peer, 1) != b"\x05":
                     raise RuntimeError("Not SOCKS5")
@@ -37,25 +38,26 @@ def check(client, family, kind):
                 peer.sendall(b"\x05\x00")
                 head = exact(peer, 4)
                 address = exact(peer, {1: 4, 4: 16}[head[3]] + 2)
-                peer.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + UP[1].to_bytes(2, "big"))
+                peer.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + endpoint.getsockname()[1].to_bytes(2, "big"))
                 if kind == "tcp":
                     if head[:3] != b"\x05\x01\x00" or head[3:] + address != addr or exact(peer, 1) != b"G":
                         raise RuntimeError("Wrong tunnel target or payload")
                     peer.sendall(b"R")
                 else:
-                    packet, sender = relay.recvfrom(512)
+                    channel = other_udp if ordinary else relay
+                    packet, sender = channel.recvfrom(512)
                     if head[:3] != b"\x05\x03\x00" or packet != b"\0\0\0" + addr + b"G":
                         raise RuntimeError("Wrong UDP target or payload")
-                    relay.sendto(packet[:-1] + b"R", sender)
+                    channel.sendto(packet[:-1] + b"R", sender)
                 if p.wait(timeout=8):
                     raise RuntimeError("Client did not receive reply")
-                print("Round trip", client, kind, family, flush=True)
+                print("Round trip", client, kind, family, "ordinary" if ordinary else "pinned", flush=True)
         finally:
             if p.poll() is None:
                 p.kill()
 
 
-def adapter():
+def adapter(name):
     command = """$n=Get-NetAdapter -Name GuardLabTun -ErrorAction SilentlyContinue
 if ($n -and $n.Status -eq 'Up') {
   $a=Get-NetIPAddress -InterfaceIndex $n.ifIndex | Where-Object AddressState -eq Preferred
@@ -66,29 +68,34 @@ if ($n -and $n.Status -eq 'Up') {
   }
 }"""
     for _ in range(8):
-        value = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command", command], timeout=15).strip()
+        value = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command", command.replace("GuardLabTun",name)], timeout=15).strip()
         if value.isdigit():
             return int(value)
         time.sleep(1)
     raise RuntimeError("Scoped TUN not ready")
 
 
-def experiment():
+def experiment(selective):
+    pin = "" if selective else "proxy: LabNode"
+    rules = "PROCESS-NAME,GuardTestClient.exe,LabNode" if selective else "MATCH,REJECT"
+    name = "GuardLabApp" if selective else "GuardLabTun"
     token = secrets.token_hex(24)
     Path("config.yaml").write_text(f"""mixed-port: 38650
 allow-lan: false
 external-controller: 127.0.0.1:38653
 secret: "{token}"
 mode: rule
+find-process-mode: always
 ipv6: true
 log-level: info
 proxies:
   - {{name: LabNode, type: socks5, server: 127.0.0.1, port: 38657, udp: true}}
+  - {{name: OtherNode, type: socks5, server: 127.0.0.1, port: 38658, udp: true}}
 listeners:
   - name: GuardPlain
     type: tun
-    device: GuardLabTun
-    proxy: LabNode
+    device: {name}
+    {pin}
     stack: gvisor
     dns-mode: disabled
     auto-route: false
@@ -96,18 +103,29 @@ listeners:
     inet4-address: [192.0.2.1/24]
     inet6-address: ['2001:db8:42::1/64']
 rules:
-  - MATCH,REJECT
+  - {rules}
+  - MATCH,OtherNode
 """, encoding="ascii")
     with subprocess.Popen([str(ROOT/"GuardLabCore.exe"), "-d", str(ROOT)]) as proc:
         try:
-            index = adapter()
+            index = adapter(name)
             subprocess.run([str(ROOT/"Policy.exe"), str(index), "none", "tunnel"], check=True)
             ingress(CLIENT, "block")
             ingress("Control.exe", "pass")
-            Path("future").mkdir()
+            Path("future").mkdir(exist_ok=True)
             future = "future/" + CLIENT
             shutil.copyfile(CLIENT, future)
-            for mode, client in [("rule", CLIENT), ("direct", future)]:
+            if selective:
+                print("Per-process routing on identical destinations", flush=True)
+                for family in ("4", "6"):
+                    for kind in ("tcp", "udp"):
+                        check(CLIENT, family, kind)
+                        check("Control.exe", family, kind, ordinary=True)
+                        check(future, family, kind)
+            else:
+                # Document the collateral routing inherent in a destination-only tunnel.
+                check("Control.exe", "4", "tcp")
+            for mode, client in ([] if selective else [("rule", CLIENT), ("direct", future)]):
                 switch(token, mode)
                 print("Transparent mode", mode, flush=True)
                 for family in ("4", "6"):
@@ -116,7 +134,12 @@ rules:
         finally:
             if proc.poll() is None:
                 proc.terminate()
+    # While the TUN is gone, check fallback denial on loopback only.
+    for client, expected in [(CLIENT, "block"), (future, "block"), ("Control.exe", "pass")]:
+        subprocess.run([str(ROOT/client), expected], check=True, timeout=10)
     policy("cleanup")
+    subprocess.run([str(ROOT/CLIENT), "pass"], check=True, timeout=10)
+    print("TUN exit and cleanup verified", flush=True)
 
 
 if __name__ == "__main__":
@@ -127,4 +150,9 @@ if __name__ == "__main__":
         server.settimeout(10)
         relay.bind(UP)
         relay.settimeout(6)
-        experiment()
+        with socket.create_server(("127.0.0.1", 38658)) as other, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other_udp:
+            other_udp.bind(other.getsockname())
+            other.settimeout(10)
+            other_udp.settimeout(6)
+            experiment(False)
+            experiment(True)
