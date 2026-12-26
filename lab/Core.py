@@ -6,6 +6,7 @@ import secrets
 import io
 import os
 from pathlib import Path
+import shutil
 import select
 import socket
 import subprocess
@@ -74,13 +75,45 @@ def switch(token, mode):
         if response.status != 204:
             raise RuntimeError("Test mode switch failed")
         conn.request("GET", "/configs", headers=headers)
-        if json.load(conn.getresponse())["mode"] != mode:
+        observed = json.load(conn.getresponse())["mode"]
+        if observed != mode:
             raise RuntimeError("Mode switch not confirmed")
+        return observed
     finally:
         conn.close()
 
 
-def run(mode, protected):
+def ingress(path, expected):
+    subprocess.run([str(ROOT / path), "ingress", expected], check=True, timeout=5)
+
+
+def policy(kind):
+    subprocess.run([str(ROOT / "Policy.exe"), "0", "none", kind], check=True, timeout=8)
+
+
+def shared(token):
+    client = "GuardTestClient.exe"
+    future = "next/GuardTestClient.exe"
+    ingress(client, "pass")
+    if switch(token, "direct") == "direct":
+        policy("hold")
+    ingress(client, "block")
+    Path("next").mkdir()
+    shutil.copyfile(client, future)
+    ingress(future, "block")
+    ingress("Control.exe", "pass")
+    probe(TARGETS[0], TARGETS[0])
+    switch(token, "rule")
+    # Observing rule mode alone must not lift a hold.
+    ingress(future, "block")
+    probe(TARGETS[0], UP)
+    policy("cleanup")
+    ingress(client, "pass")
+    ingress(future, "pass")
+    print("Shared core: targeted hold and explicit recovery passed")
+
+
+def run(mode, protected, shared_test=False):
     token = secrets.token_hex(24)
     Path("config.yaml").write_text(f"""mixed-port: 38650
 allow-lan: false
@@ -106,6 +139,9 @@ rules:
                 time.sleep(0.1)
         else:
             raise RuntimeError("Core failed to listen")
+        if shared_test:
+            shared(token)
+            return
         for current in (["rule", "direct", "rule"] if mode == "rule" else [mode]):
             switch(token, current)
             print("Confirmed mode", current, "restricted", protected, flush=True)
@@ -124,8 +160,9 @@ if __name__ == "__main__":
     listeners = {ep: socket.create_server(ep, family=socket.AF_INET6 if ":" in ep[0] else socket.AF_INET)
                  for ep in [UP, *TARGETS]}
     run("direct", False)
-    subprocess.run([str(ROOT / "Policy.exe"), "1", "none", "core"], check=True)
+    run("rule", False, shared_test=True)
+    policy("core")
     run("rule", True)
     run("direct", True)
-    subprocess.run([str(ROOT / "Policy.exe"), "0", "none", "cleanup"], check=True)
+    policy("cleanup")
     run("direct", False)

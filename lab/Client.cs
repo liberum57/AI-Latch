@@ -53,6 +53,18 @@ class Client {
     }
     static int Main(string[] args) {
         if(args.Length==2 && args[0]=="tun") return Probe(int.Parse(args[1]));
+        if(args[0]=="ingress") {
+            bool blocked=args[1]=="block";
+            using(var socket=new TcpClient(AddressFamily.InterNetwork)) {
+                try {
+                    socket.Connect(IPAddress.Loopback,38650);
+                    return blocked?1:0;
+                } catch(SocketException e) {
+                    if(e.SocketErrorCode!=SocketError.AccessDenied) throw;
+                    return blocked?0:1;
+                }
+            }
+        }
         bool expected = args[0] == "pass";
         int failures = 0;
         foreach (var ip in new [] {IPAddress.Loopback, IPAddress.IPv6Loopback})

@@ -122,12 +122,21 @@ int wmain(int argc, wchar_t **argv) {
             check(FwpmTransactionCommit0(s.engine));
             return 0;
         }
+        if (kind == L"hold") {
+            check(FwpmTransactionBegin0(s.engine, 0));
+            s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V4, 0, &next4, true);
+            s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V6, 0, &next6, true);
+            check(FwpmTransactionCommit0(s.engine));
+            return 0;
+        }
         if (kind == L"cleanup") {
+            check(FwpmTransactionBegin0(s.engine, 0));
             for (auto key : {v4, v6, next4, next6, coreKey(0), coreKey(1), coreKey(2), coreKey(3)}) {
                 DWORD status = FwpmFilterDeleteByKey0(s.engine, &key);
                 if (status != ERROR_SUCCESS && status != static_cast<DWORD>(FWP_E_FILTER_NOT_FOUND))
                     check(status);
             }
+            check(FwpmTransactionCommit0(s.engine));
             return 0;
         }
         const bool suffix = kind == L"suffix" || kind == L"moving";
