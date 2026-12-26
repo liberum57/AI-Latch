@@ -12,7 +12,7 @@
 #pragma comment(lib,"Fwpuclnt.lib")
 #pragma comment(lib,"Iphlpapi.lib")
 
-// Isolated test controller only. No arbitrary target, no persistent objects.
+// Disposable CI only. The target is always the adjacent synthetic client.
 static void check(DWORD status) {
     if (status) throw std::runtime_error("Windows error " + std::to_string(status));
 }
@@ -23,7 +23,7 @@ struct Session {
         if (engine) FwpmEngineClose0(engine);
         if (app) FwpmFreeMemory0(reinterpret_cast<void**>(&app));
     }
-    void open() {
+    void open(bool dynamic) {
         wchar_t file[MAX_PATH] = {};
         DWORD n = GetModuleFileNameW(nullptr, file, MAX_PATH);
         if (!n || n >= MAX_PATH) throw std::runtime_error("Unexpected path");
@@ -31,10 +31,10 @@ struct Session {
         dir.resize(dir.find_last_of(L'\\')+1);
         check(FwpmGetAppIdFromFileName0((dir + L"GuardTestClient.exe").c_str(), &app));
         FWPM_SESSION0 session = {};
-        session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+        session.flags = dynamic ? FWPM_SESSION_FLAG_DYNAMIC : 0;
         check(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, &session, &engine));
     }
-    void blockExcept(const GUID &layer, UINT64 trusted) {
+    void blockExcept(const GUID &layer, UINT64 trusted, const GUID *key) {
         FWPM_FILTER_CONDITION0 c[2] = {};
         c[0].fieldKey = FWPM_CONDITION_ALE_APP_ID;
         c[0].matchType = FWP_MATCH_EQUAL;
@@ -48,6 +48,10 @@ struct Session {
         wchar_t label[] = L"Guard isolated loopback test";
         rule.displayData.name = label;
         rule.layerKey = layer;
+        if (key) {
+            rule.filterKey = *key;
+            rule.flags = FWPM_FILTER_FLAG_PERSISTENT;
+        }
         rule.subLayerKey = FWPM_SUBLAYER_UNIVERSAL;
         rule.action.type = FWP_ACTION_BLOCK;
         rule.weight.type = FWP_EMPTY;
@@ -58,16 +62,33 @@ struct Session {
 };
 
 int wmain(int argc, wchar_t **argv) {
-    if (argc != 3 || !GetEnvironmentVariableW(L"GITHUB_ACTIONS", nullptr, 0)) return 2;
+    wchar_t runner[64] = {};
+    if (argc != 4 || !GetEnvironmentVariableW(L"GITHUB_ACTIONS", nullptr, 0) ||
+        !GetEnvironmentVariableW(L"RUNNER_ENVIRONMENT", runner, 64) ||
+        std::wstring(runner) != L"github-hosted") return 2;
     try {
         Session s;
-        s.open();
+        const std::wstring kind(argv[3]);
+        const bool transient = kind == L"dynamic";
+        s.open(transient);
+        GUID v4 = {0x22f01eaa,0x185a,0x469e,{0x8a,0x89,0x14,0x20,0x25,0x51,0x7a,0x31}};
+        GUID v6 = v4;
+        v6.Data4[7]++;
+        if (kind == L"cleanup") {
+            for (auto key : {v4, v6}) {
+                DWORD status = FwpmFilterDeleteByKey0(s.engine, &key);
+                if (status != ERROR_SUCCESS && status != static_cast<DWORD>(FWP_E_FILTER_NOT_FOUND))
+                    check(status);
+            }
+            return 0;
+        }
+        if (!transient && kind != L"persistent") return 2;
         NET_LUID luid = {};
         check(ConvertInterfaceIndexToLuid(static_cast<NET_IFINDEX>(_wtoi(argv[1])), &luid));
         // The initial baseline and ordinary control must remain reachable.
         check(FwpmTransactionBegin0(s.engine, 0));
-        s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V4, luid.Value);
-        s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V6, luid.Value);
+        s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V4, luid.Value, transient ? nullptr : &v4);
+        s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V6, luid.Value, transient ? nullptr : &v6);
         check(FwpmTransactionCommit0(s.engine));
         std::cout << "READY" << std::endl;
         HANDLE done = OpenEventW(SYNCHRONIZE, FALSE, argv[2]);

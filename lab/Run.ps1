@@ -24,12 +24,15 @@ try {
     $other = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1).InterfaceIndex
     if (!$loop -or !$other -or $loop -eq $other) { throw 'Interface setup unavailable' }
     Test-PathPolicy pass
-    foreach ($index in @($loop,$other)) {
+    foreach ($scenario in @('trusted','dynamic','persistent')) {
+        $index = if ($scenario -eq 'trusted') { $loop } else { $other }
+        $kind = if ($scenario -eq 'persistent') { 'persistent' } else { 'dynamic' }
+        Write-Host "Case: $scenario"
         $id = 'GuardLab' + [guid]::NewGuid().ToString('N')
         $signal = [Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,$id)
         $proc = [Diagnostics.Process]::new()
         $proc.StartInfo.FileName = (Resolve-Path .\Policy.exe).Path
-        $proc.StartInfo.Arguments = "$index $id"
+        $proc.StartInfo.Arguments = "$index $id $kind"
         $proc.StartInfo.UseShellExecute = $false
         $proc.StartInfo.RedirectStandardOutput = $true
         try {
@@ -44,6 +47,15 @@ try {
             $signal.Dispose()
             $proc.Dispose()
         }
+        Write-Host "After controller exit: $scenario"
+        if ($scenario -eq 'persistent') {
+            Test-PathPolicy block
+            & .\Policy.exe 0 none cleanup
+            if ($LASTEXITCODE) { throw 'Filter cleanup failed' }
+        }
         Test-PathPolicy pass
     }
-} finally { Pop-Location }
+} finally {
+    if (Test-Path .\Policy.exe) { & .\Policy.exe 0 none cleanup }
+    Pop-Location
+}
