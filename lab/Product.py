@@ -67,34 +67,48 @@ def sample(label):
                                                      text=True, timeout=40).strip(), flush=True)
 
 
+def sent_v6(exe):
+    """Packets of this program that reach an adapter, as Windows' own packet monitor sees them."""
+    def monitor(*args):
+        return subprocess.run(["pktmon.exe", *args], capture_output=True, text=True, errors="replace", timeout=30)
+    for name in ("v6.etl", "v6.txt"):
+        (ROOT / name).unlink(missing_ok=True)
+    monitor("filter", "remove")
+    monitor("filter", "add", "lab", "-i", "2001:db8:42::42")
+    begun = monitor("start", "--capture", "--comp", "nics", "--type", "flow", "--pkt-size", "0", "--file-name", str(ROOT / "v6.etl"))
+    procs = [subprocess.Popen([str(exe), "plain", kind, "6"], stdout=subprocess.DEVNULL) for kind in ("tcp", "udp", "udpto")]
+    time.sleep(4)
+    for proc in procs:
+        proc.kill()
+        proc.wait(timeout=5)
+    monitor("stop")
+    monitor("etl2txt", str(ROOT / "v6.etl"), "--out", str(ROOT / "v6.txt"))
+    if not (ROOT / "v6.txt").exists():
+        raise RuntimeError("No capture: " + begun.stdout + begun.stderr)
+    lines, seen = (ROOT / "v6.txt").read_text("utf8", "replace").splitlines(), {"tcp": 0, "udp": 0}
+    for line in lines:
+        if "> 2001:db8:42::42.38659" in line:
+            print("IPV6", exe.name, line.strip()[-110:], flush=True)
+            seen["udp" if "udp" in line.lower() else "tcp"] += 1
+    print("IPV6", exe.name, seen, "of", len(lines), "lines", flush=True)
+    return seen
+
+
 def refused_v6():
-    """No public IPv6 here, so nothing answers. But a packet that Windows lets through makes it
-    look for the neighbour first, and that attempt stays visible in the neighbour table."""
+    """There is no public IPv6 here. A fixed neighbour makes the packets really leave the stack."""
     nic = shell("(Get-NetIPInterface -AddressFamily IPv6 -ConnectionState Connected | "
                 "Where-Object InterfaceAlias -notlike 'Loopback*' | Select-Object -First 1).ifIndex")
-    shell(f"New-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::/64 -PolicyStore ActiveStore | Out-Null")
-    seen = {}
+    shell(f"New-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::/64 -PolicyStore ActiveStore | Out-Null; "
+          f"New-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 -LinkLayerAddress 02-00-00-00-00-42 "
+          "-State Permanent -PolicyStore ActiveStore | Out-Null")
     try:
-        for exe in (CLIENT, CONTROL):
-            for kind in ("tcp", "udp", "udpto"):
-                shell(f"Remove-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 -Confirm:$false "
-                      "-ErrorAction SilentlyContinue; exit 0")
-                proc = subprocess.Popen([str(exe), "plain", kind, "6"], stdout=subprocess.PIPE, text=True)
-                try:
-                    out = proc.communicate(timeout=7)[0].strip()
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    out = "still trying " + proc.communicate()[0].strip()
-                state = shell(f"(Get-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 "
-                              "-ErrorAction SilentlyContinue).State; exit 0")
-                print("IPV6", exe.name, kind, "|", out, "| neighbour:", state or "none", flush=True)
-                seen[exe.name, kind] = bool(state)
-        for kind in ("udp", "udpto"):  # the same refusal on IPv4, where packets are captured
-            out = subprocess.run([str(CLIENT), "plain", kind, "4"], capture_output=True, text=True, timeout=30).stdout.strip()
-            print("IPV4", CLIENT.name, kind, "|", out, flush=True)
+        ordinary, application = sent_v6(CONTROL), sent_v6(CLIENT)
+        if not ordinary["tcp"] or not ordinary["udp"]:
+            raise RuntimeError("The packet monitor does not see an ordinary program")
+        expect(application, {"tcp": 0, "udp": 0})
     finally:
-        shell(f"Remove-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::/64 -Confirm:$false")
-    expect(seen, {(exe.name, kind): exe is CONTROL for exe in (CLIENT, CONTROL) for kind in ("tcp", "udp", "udpto")})
+        shell(f"Remove-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 -Confirm:$false; "
+              f"Remove-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::/64 -Confirm:$false")
 
 
 def flows(name, exe):
@@ -118,9 +132,10 @@ def main():
     for label, exe in (("application", CLIENT), ("later version with a new name", LATER)):
         for kind in ("tcp", "udp", "udpto"):
             case(f"no proxy: {label} stays offline, {kind}", denied, wire, exe, kind)
-    case("no proxy: a working IPv6 route is refused to the application only", refused_v6)
+    case("no proxy: IPv6 packets leave for the ordinary program only", refused_v6)
     case("no proxy: application loopback works", subprocess.run, [str(CLIENT), "pass"], check=True, timeout=15)
-    case("no proxy: ordinary program connects directly", wire.expect, CONTROL, True)
+    case("no proxy: ordinary program connects directly, tcp", wire.expect, CONTROL, True)
+    case("no proxy: ordinary program connects directly, udp", wire.expect, CONTROL, True, "udp")
     case("no proxy: similar folder name is not restricted", wire.expect, SIBLING, True)
 
     core = Common.core(token)
