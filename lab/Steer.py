@@ -6,6 +6,7 @@ reported before the job fails, because the point is to learn how Windows behaves
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import socket
 import subprocess
@@ -57,33 +58,35 @@ def shell(script):
 
 
 def explore(app, client, guard):
-    """Which settings does Windows honour? The first complete match wins."""
+    """No fence: observe which upstream receives the flow under each setting."""
     exact = ROOT / client
-    kinds = ("tcp", "udp", "udpto")
-    # A default route on the dedicated adapter, never preferred over an existing one.
-    for route in ("none", "metric"):
-        if route == "metric":
-            for prefix in ("0.0.0.0/0", "::/0"):
-                shell(f"New-NetRoute -InterfaceIndex {guard} -DestinationPrefix '{prefix}' "
-                      "-RouteMetric 9000 -PolicyStore ActiveStore | Out-Null")
-        for base in ("i", "ih", "is", "ish", "h"):
-            if attempt(f"variant {base}e route={route} tcp", variant, app, client, guard, base + "e", exact, "tcp") != "ok":
-                continue
-            states = [attempt(f"variant {base}{cond} route={route} {kind}", variant, app, client, guard, base + cond, exact, kind)
-                      for cond in ("", "a", "f") for kind in kinds]
-            for n, cond in enumerate(("", "a", "f")):
-                if cond and all(x == "ok" for x in states[n * 3:n * 3 + 3]):
-                    print("SELECTED", base + cond, "route", route, flush=True)
-                    return base + cond, exact
-    raise RuntimeError("No usable steering variant")
-
-
-def variant(app, client, guard, how, exact, kind):
-    steer("steer", app, guard, how, exact)
-    try:
-        Plain.check(client, "4", kind)
-    finally:
+    for prefix, metric in (("0.0.0.0/0", 9000), ("::/0", 9000), ("192.0.2.0/24", 9000)):
+        shell(f"New-NetRoute -InterfaceIndex {guard} -DestinationPrefix '{prefix}' "
+              f"-RouteMetric {metric} -PolicyStore ActiveStore | Out-Null")
+    shell("Get-NetRoute -AddressFamily IPv4 | Sort-Object DestinationPrefix | "
+          "Format-Table ifIndex,DestinationPrefix,NextHop,RouteMetric,InterfaceMetric | Out-String | Write-Host; "
+          "[Environment]::OSVersion.VersionString | Write-Host")
+    found = None
+    for how in ("ir", "ihr", "isr", "hr", "ie", "ihe", "ise", "i"):
+        steer("steer", app, guard, how, exact)
+        if how == "ir":
+            shell("netsh wfp show state file=state.xml | Out-Null; "
+                  "$x=Get-Content state.xml -Raw; $i=$x.IndexOf('Guard isolated steering'); "
+                  "if($i -lt 0) {'POLICY absent from state'|Write-Host} else {$x.Substring([Math]::Max(0,$i-900),2600)|Write-Host}")
+        where = "nowhere"
+        with subprocess.Popen([str(exact), "plain", "tcp", "4"]) as proc:
+            hit = select.select([Plain.server, Plain.other], [], [], 3)[0]
+            for sock in hit:
+                where = "dedicated entry" if sock is Plain.server else "shared path"
+                sock.accept()[0].close()
+            proc.kill()
+        print("DIAG", how, "->", where, flush=True)
         steer("cleanup-steer", "-", 0)
+        if where == "dedicated entry" and not found:
+            found = how
+    if not found:
+        raise RuntimeError("No usable steering variant")
+    return found, exact
 
 
 def core(token):
@@ -157,9 +160,9 @@ def main():
               "'2001:db8:42::/64' -PolicyStore ActiveStore | Out-Null }")
         for name in (rel[0], "Control.exe"):
             case(f"before steering {name} uses shared path", Plain.check, name, "4", "tcp", ordinary=True)
+        choice = explore(app, rel[0], guard)
         steer("fence", app, guard)
         case("fence alone denies the shared path", Plain.denied, rel[0], "tcp")
-        choice = explore(app, rel[0], guard)
         steer("steer", app, guard, *choice)
         for mode in ("rule", "direct"):
             switch(token, mode)

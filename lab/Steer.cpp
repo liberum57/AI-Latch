@@ -136,6 +136,15 @@ int wmain(int argc,wchar_t **argv) {
                     else { c[1].conditionValue.type=FWP_V4_ADDR_MASK; c[1].conditionValue.v4AddrMask=&loop; }
                     count=2;
                 }
+                if(has(L'r')) {
+                    if(v6) continue;
+                    c[0].fieldKey=FWPM_CONDITION_IP_REMOTE_ADDRESS;
+                    c[0].matchType=FWP_MATCH_EQUAL;
+                    c[0].conditionValue.type=FWP_UINT32;
+                    c[0].conditionValue.uint32=0xc000022a;
+                    count=1;
+                }
+                if(has(L'n')) context.flags=0;
                 check(FwpmConnectionPolicyAdd0(engine,&context,v6?FWP_IP_VERSION_V6:FWP_IP_VERSION_V4,
                                                1000,count,c,nullptr),v6?"steer v6":"steer v4");
             }
@@ -164,6 +173,7 @@ int wmain(int argc,wchar_t **argv) {
             }
             check(FwpmTransactionCommit0(engine),"commit");
         } else return 2;
+        if(kind==L"steer" && argv[4][0]==L'w') Sleep(12000); // hold a non-persistent policy open
         FwpmEngineClose0(engine);
         return 0;
     } catch(const std::exception &e) {
