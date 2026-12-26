@@ -90,8 +90,20 @@ def explore(app, client, guard, token):
         subprocess.run(["netsh", "interface", family, "set", "global", "routepolicies=enabled", "store=active"],
                        check=True, timeout=15)
     found = None
-    for how in ("ir", "if", "ia", "ihf"):
-        steer("steer", app, guard, how, exact)
+    view = ("Get-NetIPInterface -AddressFamily IPv4 | Format-Table ifIndex,InterfaceAlias,InterfaceMetric,Forwarding,"
+            "WeakHostSend,WeakHostReceive | Out-String -Width 160 | Write-Host; "
+            "netsh interface ipv4 show global | Select-String 'Route Pol' | Out-String | Write-Host")
+    shell(view)
+    for how in ("control", "if", "strong", "strong-both"):
+        if how != "control":
+            if how == "strong":
+                shell(f"Set-NetIPInterface -InterfaceIndex {guard} -WeakHostSend Disabled -WeakHostReceive Disabled "
+                      "-Forwarding Disabled -PolicyStore ActiveStore")
+            if how == "strong-both":
+                shell("Get-NetIPInterface -InterfaceAlias LabMain | Set-NetIPInterface -WeakHostSend Disabled "
+                      "-WeakHostReceive Disabled -Forwarding Disabled -PolicyStore ActiveStore")
+                shell(view)
+            steer("steer", app, guard, "if", exact)
         where, seen, before = "nowhere", None, received()
         with subprocess.Popen([str(exact), "plain", "tcp", "4"]) as proc:
             hit = select.select([Plain.server, Plain.other], [], [], 3)[0]
@@ -113,8 +125,8 @@ def explore(app, client, guard, token):
         seen = seen, {name: after[name] - before[name] for name in after}
         print("DIAG", how, "->", where, seen, flush=True)
         steer("cleanup-steer", "-", 0)
-        if where == "dedicated entry" and how in ("if", "ia", "isf", "ihf") and not found:
-            found = how
+        if where == "dedicated entry" and how != "control" and not found:
+            found = "if"
     if not found:
         raise RuntimeError("No usable steering variant")
     for prefix in ("192.0.2.0/24", "0.0.0.0/0", "::/0"):
