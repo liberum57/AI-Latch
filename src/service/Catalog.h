@@ -43,6 +43,13 @@ inline const Root UserRoots[]={
     {Claude,LR"(AppData\Roaming\npm\node_modules\@anthropic-ai\)"},
     {Claude,LR"(.local\bin\claude.exe)"},
     {Claude,LR"(.local\share\claude\)"},
+    // Editor extensions carry their own copies of the same command-line programs.
+    {ChatGPT,LR"(.vscode\extensions\openai.)"},
+    {ChatGPT,LR"(.cursor\extensions\openai.)"},
+    {ChatGPT,LR"(.antigravity\extensions\openai.)"},
+    {Claude,LR"(.vscode\extensions\anthropic.)"},
+    {Claude,LR"(.cursor\extensions\anthropic.)"},
+    {Claude,LR"(.antigravity\extensions\anthropic.)"},
     {Gemini,LR"(AppData\Local\Google\Gemini\)"},
     {Antigravity,LR"(AppData\Local\Programs\Antigravity)"},
     {Antigravity,LR"(AppData\Local\antigravity-updater\)"},

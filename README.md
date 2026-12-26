@@ -19,7 +19,7 @@
 - Windows 11 24H2 或更新版本，64 位。
 - Clash Verge Rev 或其他使用 Mihomo 内核的客户端，内核以管理员权限或服务模式运行。
 
-## 使用
+## 快速开始
 
 1. 打开 `AI-TUN-Guard.exe`，选择 Install（安装），在 User Account Control（用户账户控制）中选择 Yes（是）。
 2. 窗口显示“已阻断，等待代理入口”时，选择 Set up the entry（设置代理入口），按提示把脚本粘贴到 Clash Verge 的 Global Extend Script（全局扩展脚本）。
