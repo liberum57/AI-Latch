@@ -110,16 +110,19 @@ def around_v6():
     fixed neighbour make packets really leave. The ordinary program proves that they do."""
     nic = shell(f"(Get-NetIPInterface -AddressFamily IPv6 -ConnectionState Connected | Where-Object {{ $_.InterfaceAlias "
                 f"-notlike 'Loopback*' -and $_.InterfaceAlias -ne '{ADAPTER}' }} | Select-Object -First 1).ifIndex")
-    shell(f"New-NetIPAddress -InterfaceIndex {nic} -IPAddress 2001:db8:43::1 -PrefixLength 64 -PolicyStore ActiveStore | Out-Null; "
+    place = (f"New-NetIPAddress -InterfaceIndex {nic} -IPAddress 2001:db8:43::1 -PrefixLength 64 -PolicyStore ActiveStore | Out-Null; "
           f"New-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::42/128 -PolicyStore ActiveStore | Out-Null; "
           f"New-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 -LinkLayerAddress 020000000042 "
           "-State Permanent -PolicyStore ActiveStore | Out-Null; Start-Sleep 3")
-    try:
-        yield
-    finally:
-        shell(f"Remove-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 -Confirm:$false; "
+    remove = (f"Remove-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 -Confirm:$false; "
               f"Remove-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::42/128 -Confirm:$false; "
               "Remove-NetIPAddress -IPAddress 2001:db8:43::1 -Confirm:$false")
+    shell(place)
+    try:
+        # An adapter restart forgets all of it. Whoever restarts one calls this afterwards.
+        yield lambda: shell(f"$ErrorActionPreference='SilentlyContinue'; {remove}; {place}; exit 0")
+    finally:
+        shell(f"$ErrorActionPreference='SilentlyContinue'; {remove}; exit 0")
 
 
 def visible_v6():

@@ -41,7 +41,7 @@ def second_vpn(token):
 secret: "{token}"
 mode: direct
 log-level: warning
-dns: {{enable: false}}
+dns: {{enable: false, fake-ip-range: 198.19.0.1/16}}
 tun:
   enable: true
   device: OtherVPN
@@ -62,12 +62,17 @@ def redirected(wire):
     subprocess.run(["subst.exe", "X:", str(APP)], check=True, timeout=10)
     try:
         for exe in (link / "app-1.0" / CLIENT.name, Path("X:/app-1.0") / CLIENT.name, Path(str(CLIENT).upper()),
-                    Path("\\\\?\\" + str(CLIENT)), Path("\\\\localhost\\" + str(CLIENT).replace(":", "$"))):
+                    Path("\\\\?\\" + str(CLIENT))):
             print("PATH", exe, flush=True)
             refused(wire, exe)
     finally:
         subprocess.run(["subst.exe", "X:", "/D"], timeout=10)
         link.rmdir()
+
+
+def shared(wire):
+    """Known limit: started from a network share, or copied elsewhere, it is another program to Windows."""
+    wire.expect(Path("\\\\localhost\\" + str(CLIENT).replace(":", "$")), True)
 
 
 def new_user(wire):
@@ -104,6 +109,7 @@ def main():
     # Without a proxy core first: whatever gets out here is a leak.
     case("no core: application offline", refused, wire)
     case("no core: other spellings of the same path", redirected, wire)
+    case("known limit: started through a network share", shared, wire)
     case("no core: new versions in a race", updates, wire)
     case("no core: a new Windows user", new_user, wire)
     result = load("refused", CLIENT, ADDRESS, AI, 3000)

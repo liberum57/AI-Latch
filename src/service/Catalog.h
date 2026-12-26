@@ -43,6 +43,8 @@ inline const Root UserRoots[]={
     {Claude,LR"(AppData\Roaming\npm\node_modules\@anthropic-ai\)"},
     {Claude,LR"(.local\bin\claude.exe)"},
     {Claude,LR"(.local\share\claude\)"},
+    {ChatGPT,LR"(AppData\Local\Microsoft\WinGet\Packages\OpenAI.)"},
+    {Claude,LR"(AppData\Local\Microsoft\WinGet\Packages\Anthropic.)"},
     // Editor extensions carry their own copies of the same command-line programs.
     {ChatGPT,LR"(.vscode\extensions\openai.)"},
     {ChatGPT,LR"(.cursor\extensions\openai.)"},
@@ -60,6 +62,8 @@ inline const Root VolumeRoots[]={
     {ChatGPT,LR"(WindowsApps\OpenAI.)"},
     {Claude,LR"(Program Files\WindowsApps\Claude_)"},
     {Claude,LR"(WindowsApps\Claude_)"},
+    {ChatGPT,LR"(Program Files\WinGet\Packages\OpenAI.)"},
+    {Claude,LR"(Program Files\WinGet\Packages\Anthropic.)"},
     {Gemini,LR"(Program Files\Google\Gemini\)"},
     {Antigravity,LR"(Program Files\Antigravity)"},
 };

@@ -10,6 +10,7 @@ int wmain() {
     expect(acceptable(v+L"windowsapps\\claude_",false),"package on another volume");
     expect(acceptable(v+L"users\\a\\appdata\\local\\google\\gemini\\",true),"user application");
     expect(acceptable(v+L"apps\\antigravity\\",false),"custom location");
+    expect(acceptable(v+L"users\\a\\appdata\\local\\microsoft\\winget\\packages\\openai.",true),"winget package");
     expect(acceptable(v+L"users\\a\\.local\\bin\\claude.exe",true),"single program");
     for(const wchar_t *bad:{L"windows\\system32\\",L"windows\\",L"program files\\",L"program files\\windowsapps\\",
             L"windowsapps\\",L"apps\\",L"x",L"",L"users\\a\\",L"users\\a\\appdata\\local\\",L"users\\a\\appdata\\local\\programs\\",

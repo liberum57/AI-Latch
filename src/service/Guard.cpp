@@ -10,10 +10,11 @@
 namespace {
 constexpr wchar_t Service[]=L"AITunGuard";
 constexpr wchar_t Title[]=L"AI-TUN-Guard";
-constexpr char Version[]="0.3.0";
+constexpr char Version[]="0.3.1";
 SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;
+volatile LONG rescan=0; // someone signed in or the computer woke up
 
 std::wstring self() {
     std::vector<wchar_t> path(32768);
@@ -71,7 +72,8 @@ public:
         try {
             if(!engine) connect();
             bool rescanned=false;
-            if(spans.empty() || GetTickCount64()-scanned>=300000) {
+            // The timer wakes us every minute, so a new account or custom folder waits no longer than that.
+            if(InterlockedExchange(&rescan,0) || spans.empty() || GetTickCount64()-scanned>=55000) {
                 auto fresh=catalog::discover();
                 if(fresh.empty()) throw filters::Failure("empty catalog",ERROR_NOT_FOUND);
                 rescanned=fresh.size()!=spans.size() || !std::equal(fresh.begin(),fresh.end(),spans.begin(),
@@ -119,7 +121,8 @@ void report(DWORD state,DWORD error=NO_ERROR) {
 DWORD WINAPI control(DWORD code,DWORD,void*,void*) {
     if(code==SERVICE_CONTROL_STOP || code==SERVICE_CONTROL_SHUTDOWN) InterlockedExchange(&stopping,1);
     else if(code==SERVICE_CONTROL_INTERROGATE) return NO_ERROR;
-    else if(code!=SERVICE_CONTROL_POWEREVENT && code!=SERVICE_CONTROL_SESSIONCHANGE) return ERROR_CALL_NOT_IMPLEMENTED;
+    else if(code==SERVICE_CONTROL_POWEREVENT || code==SERVICE_CONTROL_SESSIONCHANGE) InterlockedExchange(&rescan,1);
+    else return ERROR_CALL_NOT_IMPLEMENTED;
     SetEvent(wake);
     return NO_ERROR;
 }

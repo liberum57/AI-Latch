@@ -25,6 +25,7 @@ def storm(name, wire, action):
         with capture_v6(name) as seen, watched(name, wire, lambda n: [str(CLIENT), "plain", *KINDS[n % len(KINDS)]]):
             action()
         expect(seen, {"tcp": 0, "udp": 0})
+        visible_v6()  # zero only counts if the capture could have seen something
     case(f"{name}: nothing escapes", body)
 
 
@@ -55,10 +56,12 @@ def main():
         nonlocal core
         for turn in range(5):
             first, second = (kill_service, lambda: crash(core)) if turn % 2 else (lambda: crash(core), kill_service)
+            old = pid()
             first()
             second()
             core = Common.core(token)
-            until(lambda: status().get("state") == "protected", f"service and core back, turn {turn + 1}", 45)
+            until(lambda: pid() not in (0, old) and status().get("state") == "protected",
+                  f"service and core back, turn {turn + 1}", 45)
 
     def reloads():
         for _ in range(12):
@@ -71,11 +74,11 @@ def main():
             crash(core)
             shell("Get-NetAdapter -Physical | Where-Object Status -eq Up | Restart-NetAdapter")
             core = Common.core(token)
-            time.sleep(6)
+            replace_v6()  # takes a few seconds, in which the clients keep trying
 
     try:
         case("ready", protected, "core start to protected")
-        with around_v6():
+        with around_v6() as replace_v6:
             case("control: IPv6 of an ordinary program is visible", visible_v6)
             storm("core killed and restarted 10 times", wire, flapping)
             case("after flapping: protected", protected, "flapping to protected")
@@ -88,7 +91,6 @@ def main():
             storm("adapter restarts while the core is gone", wire, network)
             case("after adapter restarts: protected", protected, "network to protected")
             case("after adapter restarts: proxy", retry, CLIENT)
-            case("control: IPv6 is still visible at the end", visible_v6)
         case("every rule is in place", until, lambda: rules() == status().get("filters"), "all rules")
         sample("after everything")
         case("ordinary program still works", retry, CONTROL)

@@ -10,7 +10,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("AI-TUN-Guard")]
 [assembly: AssemblyProduct("AI-TUN-Guard")]
-[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyVersion("0.3.1.0")]
 
 // Opened on demand. Closing it changes nothing: protection lives in the service.
 class MainWindow : Form {
