@@ -1,0 +1,216 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+public class AppRow { public string App, Result; public int Paths, Matched; }
+public class RouteInfo { public string State; public int Via, Direct, Other; }
+public class Snapshot { public AppRow[] Apps; public string Firewall; public RouteInfo Route; }
+
+class Preview : Form {
+    bool zh = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
+    readonly Button refresh = new Button(), locale = new Button();
+    readonly Label headline, sub, title, note, countHeading, pathHeading, updated, traffic, detail, foot;
+    readonly Label[,] rows = new Label[4,3];
+    readonly Color ink = Color.FromArgb(27,45,59), muted = Color.FromArgb(77,99,116);
+    readonly Color teal = Color.FromArgb(0,103,97), red = Color.FromArgb(171,55,35);
+    bool pending;
+    DateTime last;
+    Snapshot data;
+    string T(string cn,string en) { return zh ? cn : en; }
+
+    Label Line(int x,int y,int w,int h,float size,Color c, bool bold) {
+        var label = new Label { Bounds = new Rectangle(x,y,w,h), ForeColor=c, AutoEllipsis=true,
+            Font = new Font("Microsoft YaHei UI",size,bold ? FontStyle.Bold : FontStyle.Regular,GraphicsUnit.Pixel),
+            TextAlign = ContentAlignment.MiddleLeft, BackColor = Color.Transparent };
+        Controls.Add(label);
+        return label;
+    }
+    void ButtonStyle(Button b,int x,int y,int w,bool primary) {
+        b.Bounds=new Rectangle(x,y,w,36);
+        b.FlatStyle=FlatStyle.Flat;
+        b.ForeColor=primary ? Color.White : teal;
+        b.BackColor=primary ? teal : Color.White;
+        b.FlatAppearance.BorderSize=primary?0:1;
+        b.FlatAppearance.BorderColor=Color.FromArgb(198,212,220);
+        b.Cursor=Cursors.Hand;
+        Controls.Add(b);
+    }
+    Preview() {
+        Text="AI-TUN-Guard";
+        AutoScaleMode=AutoScaleMode.None;
+        FormBorderStyle=FormBorderStyle.FixedSingle;
+        MaximizeBox=false;
+        StartPosition=FormStartPosition.CenterScreen;
+        BackColor=Color.White;
+        Font=new Font("Microsoft YaHei UI",14,GraphicsUnit.Pixel);
+        ClientSize=new Size(604,582);
+        title=Line(28,16,400,34,18,ink,true);
+        ButtonStyle(locale,482,16,94,false);
+        locale.Click+=delegate {zh=!zh; Render();};
+        headline=Line(28,73,550,37,23,teal,true);
+        sub=Line(28,111,550,34,14,muted,false);
+        note=Line(28,151,230,28,13,muted,true);
+        countHeading=Line(258,151,162,28,13,muted,true);
+        countHeading.TextAlign=ContentAlignment.MiddleCenter;
+        pathHeading=Line(420,151,156,28,13,muted,true);
+        for (int i=0;i<4;i++) {
+            int y=184+42*i;
+            rows[i,0]=Line(28,y,260,40,15,ink,true);
+            rows[i,1]=Line(258,y,162,40,14,muted,false);
+            rows[i,1].TextAlign=ContentAlignment.MiddleCenter;
+            rows[i,2]=Line(420,y,156,40,14,teal,true);
+        }
+        traffic=Line(28,369,550,29,16,ink,true);
+        detail=Line(28,400,550,51,14,muted,false);
+        foot=Line(28,455,550,59,13,muted,false);
+        updated=Line(28,527,376,36,13,muted,false);
+        ButtonStyle(refresh,441,527,135,true);
+        refresh.Click+=async delegate { await Reload(); };
+        AcceptButton=refresh;
+        Render();
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        base.OnPaint(e);
+        foreach (int y in new[]{64,182,225,267,309,352,517}) e.Graphics.DrawLine(Pens.Gainsboro,28,y,576,y);
+    }
+    static Snapshot Scan() {
+        using (var reader=new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream("inspector")))
+        using (var p=new Process()) {
+            p.StartInfo=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),
+                "-NoLogo -NoProfile -NonInteractive -Command \"& ([scriptblock]::Create([Console]::In.ReadToEnd()))\"") {
+                UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true
+            };
+            p.StartInfo.WorkingDirectory=Environment.SystemDirectory;
+            p.Start();
+            var output=p.StandardOutput.ReadToEndAsync();
+            var errors=p.StandardError.ReadToEndAsync();
+            p.StandardInput.Write(reader.ReadToEnd());
+            p.StandardInput.Close();
+            if(!p.WaitForExit(30000)) {p.Kill();throw new TimeoutException();}
+            if(p.ExitCode!=0 || errors.Result.Length!=0) throw new InvalidDataException();
+            var snapshot=new JavaScriptSerializer().Deserialize<Snapshot>(output.Result);
+            if(snapshot==null || snapshot.Apps==null || snapshot.Apps.Length!=4 || snapshot.Route==null)
+                throw new InvalidDataException();
+            return snapshot;
+        }
+    }
+    async Task Reload() {
+        if(pending) return;
+        pending=true;
+        data=null;
+        Render();
+        try { data=await Task.Run((Func<Snapshot>)Scan); }
+        catch(Exception) { data=null; }
+        last=DateTime.Now;
+        pending=false;
+        if(!IsDisposed) Render();
+    }
+    string RouteText(string state) {
+        switch(state) {
+            case "DIRECT_MODE":return T("内核处于直连模式，请暂停使用 AI。","Direct mode is active. Pause AI use.");
+            case "DIRECT_GROUP":return T("PROXY 已选直连，请检查节点。","PROXY currently selects DIRECT. Check the selected node.");
+            case "OPTION":return T("PROXY 列表含直连选项，需复核。","PROXY includes a direct option. Review the group.");
+            case "NO_NODE":return T("策略组正拒绝连接，请检查订阅。","The selected policy rejects traffic. Check the subscription.");
+            case "NO_TUN":return T("TUN 未开启。此处无法确认是否已阻断。","TUN is off. Blocking has not been verified.");
+            case "ROUTING":return T("自动路由或严格路由关闭，请检查。","Automatic or strict routing is off.");
+            case "OTHER_MODE":return T("当前不是规则模式，需要单独核验。","Not in Rule mode. Review the active policy separately.");
+            case "OTHER_CHAIN":return T("发现无法确认的连接路径。","Some connection paths could not be classified.");
+            case "IDLE":return T("暂无可归属到已知程序路径的连接。","No connections attributed to known application paths.");
+            case "OBSERVED_DIRECT":return T("发现 DIRECT 连接。请核对目标是否为局域网或公网。","DIRECT detected. Check whether the destination is local or public.");
+            case "OBSERVED_PROXY":return T("当前样本经过 PROXY。未验证节点的实际公网出口。","Sampled chains include PROXY. Public exit not independently verified.");
+            default:return T("无法核验内核或连接，请检查 Clash Verge。","Core or connections unavailable. Check Clash Verge.");
+        }
+    }
+    void Render() {
+        title.Text=T("AI-TUN-Guard    /    只读预览","AI-TUN-Guard    /    Read-only preview");
+        locale.Text=T("English","中文");
+        refresh.Text=pending?T("检查中…","Checking…"):T("重新检查","Refresh");
+        refresh.Enabled=!pending;
+        updated.Text=last==default(DateTime)?"":T("上次检查  ","Last checked  ")+last.ToString("yyyy-MM-dd HH:mm:ss");
+        note.Text=T("应用","Application");
+        countHeading.Text=T("匹配 / 发现","Matched / Found");
+        pathHeading.Text=T("路径检查","Path check");
+        int all=0, hits=0;
+        bool partial=false;
+        for(int i=0;i<4;i++) {
+            var a=data==null?null:data.Apps[i];
+            rows[i,0].Text=a==null?new[]{"Codex / ChatGPT","Claude","Gemini","Antigravity"}[i]:a.App;
+            rows[i,1].Text=a==null?"—":a.Matched+" / "+a.Paths;
+            var s=a==null?"":a.Result;
+            rows[i,2].Text=s=="MATCH"?T("路径已匹配","Matched"):s=="NOT FOUND"?T("未发现","Not found"):
+                s=="CHECK"?T("存在缺口","Check paths"):s=="UNKNOWN"?T("无法确认","Unknown"):"—";
+            rows[i,2].ForeColor=s=="MATCH"?teal:s=="NOT FOUND"?muted:red;
+            if(a!=null){all+=a.Paths;hits+=a.Matched;partial|=s=="UNKNOWN";}
+        }
+        var r=data==null?null:data.Route;
+        bool trouble=data==null||partial||all==0||hits!=all||data.Firewall!="ON";
+        headline.ForeColor=pending?ink:trouble?red:teal;
+        headline.Text=data==null?(pending?T("正在读取本机状态…","Reading local state…"):T("无法完成检查","Check unavailable")):
+            partial?T("程序路径未能完整核验","Incomplete inventory"):data.Firewall!="ON"?T("请核验防火墙状态","Check firewall status"):
+            T("活动阻断规则匹配  ","Active rule matches   ")+hits+" / "+all;
+        sub.Text=data==null?T("仅检查本机，不会更改防护。","Local checks only. No changes to protection."):
+            trouble?T("保持代理开启，使用 Verify-Guard 完整核验。","Keep TUN enabled and run Verify-Guard for a full check."):
+            T("当前已知程序路径匹配。此结果不代表完整的防泄漏测试。","Known paths matched. This is not a full leak test.");
+        traffic.Text=T("代理路径快照","Route snapshot");
+        if(r!=null && r.State!="UNKNOWN") traffic.Text+="     PROXY "+r.Via+"    DIRECT "+r.Direct+"    "+T("其他 ","Other ")+r.Other;
+        detail.Text=r==null?"":RouteText(r.State);
+        bool alert=r!=null && r.State!="OBSERVED_PROXY" && r.State!="IDLE";
+        detail.ForeColor=alert?red:muted;
+        if(alert) {
+            headline.ForeColor=red;
+            headline.Text=T("代理路径需要核验","Check the proxy route");
+            sub.Text=T("建议暂停敏感操作，确认代理和阻断规则后再继续。","Pause sensitive work until the proxy and rules are verified.");
+        }
+        foot.Text=T("仅显示检查时的状态。未覆盖外部浏览器、共享解释器和未识别的子进程。关闭窗口不会停止现有保护。",
+            "Point-in-time results. External browsers, shared runtimes and unknown child processes are outside this check. Closing this window leaves Guard running.");
+    }
+    [STAThread]
+    static int Main(string[] args) {
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        using(var f=new Preview()) {
+            if(args.Length==1 && args[0]=="--smoke") {
+                using(var observer=new Observe()) { observer.Rebind(); }
+                try {
+                    f.data=Scan();
+                    f.last=DateTime.Now;
+                    f.Render();
+                    Console.WriteLine(new JavaScriptSerializer().Serialize(f.data));
+                    return 0;
+                } catch(Exception e) { Console.Error.WriteLine(e.GetType().Name);return 1; }
+            }
+            using(var observer=new Observe())
+            using(var timer=new Timer {Interval=2000}) {
+                long seen=0;
+                bool first=false;
+                DateTime recheck=DateTime.MaxValue;
+                f.Shown+=async delegate {timer.Start();await f.Reload();};
+                timer.Tick+=async delegate {
+                    if(f.pending || f.IsDisposed) return;
+                    long stamp=observer.LastChange;
+                    if(stamp!=seen) {
+                        seen=stamp;
+                        first=true;
+                        recheck=DateTime.UtcNow.AddSeconds(55);
+                    }
+                    if(first && (Stopwatch.GetTimestamp()-stamp)/Stopwatch.Frequency>=4) {
+                        first=false;
+                        observer.Rebind();
+                        await f.Reload();
+                    } else if(DateTime.UtcNow>=recheck) {
+                        recheck=DateTime.MaxValue;
+                        await f.Reload();
+                    }
+                };
+                Application.Run(f);
+            }
+        }
+        return 0;
+    }
+}

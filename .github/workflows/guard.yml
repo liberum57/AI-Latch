@@ -32,6 +32,12 @@ jobs:
       - name: Offline checks (no installation)
         run: python -B -m unittest discover -s tests -v
 
+      - name: Check route fixtures and compile standalone read-only preview
+        shell: powershell
+        run: |
+          ./tests/test_route.ps1
+          ./tests/test_preview.ps1 -OutDir "$env:RUNNER_TEMP\preview"
+
   wfp-lab:
     if: github.event_name == 'push'
     runs-on: windows-2025
