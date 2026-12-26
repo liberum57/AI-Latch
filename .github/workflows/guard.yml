@@ -31,3 +31,15 @@ jobs:
         run: python -B scripts/check_public.py
       - name: Offline checks (no installation)
         run: python -B -m unittest discover -s tests -v
+
+  wfp-lab:
+    if: github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Exercise per-app WFP interface filters on loopback only
+        shell: powershell
+        run: ./lab/Run.ps1
