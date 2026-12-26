@@ -1,4 +1,5 @@
 using System;
+using System.Net;
 using System.Collections.Generic;
 using System.Web.Script.Serialization;
 
@@ -38,7 +39,17 @@ class PolicyChecks {
         if(Inventory.Report("test",paths,active,false).Result!="MATCH") throw new Exception("Missing match");
         if(Inventory.Report("test",paths,active,true).Result!="UNKNOWN") throw new Exception("Incomplete scan");
         if(Inventory.Report("test",new HashSet<string>(),active,false).Result!="NOT FOUND") throw new Exception("Absent app");
-        Console.WriteLine("13 route scenarios and 4 coverage cases passed.");
+        var ip=IPAddress.Parse("198.18.0.1");
+        var list=new List<KeyValuePair<string,IPAddress>> {new KeyValuePair<string,IPAddress>("test",ip)};
+        if(Interfaces.Inspect("test",ip,list)!="CONSISTENT") throw new Exception("Adapter not found");
+        if(Interfaces.Inspect("other",ip,list)!="CONFLICT") throw new Exception("Wrong adapter accepted");
+        list.Add(new KeyValuePair<string,IPAddress>("other",IPAddress.Parse("fdfe:dcba:9876::2")));
+        if(Interfaces.Inspect("test",ip,list)!="CONFLICT") throw new Exception("IPv6 alias missed");
+        if(Interfaces.Candidate(IPAddress.Parse("172.19.0.4")) ||
+            !Interfaces.Candidate(IPAddress.Parse("172.18.0.3"))) throw new Exception("Range boundary");
+        if(Interfaces.Inspect("test",ip,new KeyValuePair<string,IPAddress>[0])!="MISSING")
+            throw new Exception("Missing adapter accepted");
+        Console.WriteLine("13 route scenarios, 4 path and 5 adapter checks passed.");
         return 0;
     }
 }

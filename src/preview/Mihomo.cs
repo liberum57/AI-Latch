@@ -80,7 +80,9 @@ static class Mihomo {
                 selected=(string)group["now"];
             } catch(Exception) {}
             try {connections=(object[])Query(pipe,"connections")["connections"];} catch(Exception) {}
-            return Evaluate(mode,true,(bool)tun["strict-route"]&&(bool)tun["auto-route"],selected,option,connections,paths);
+            var result=Evaluate(mode,true,(bool)tun["strict-route"]&&(bool)tun["auto-route"],selected,option,connections,paths);
+            result.Adapter=Interfaces.Read(tun);
+            return result;
         } catch(Exception) {return new RouteInfo{State="UNKNOWN"};}
     }
 }

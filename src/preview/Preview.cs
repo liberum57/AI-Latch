@@ -7,13 +7,13 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 public class AppRow { public string App, Result; public int Paths, Matched; }
-public class RouteInfo { public string State; public int Via, Direct, Other; }
+public class RouteInfo { public string State,Adapter; public int Via, Direct, Other; }
 public class Snapshot { public AppRow[] Apps; public string Firewall; public RouteInfo Route; }
 
 class Preview : Form {
     bool zh = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
     readonly Button refresh = new Button(), locale = new Button();
-    readonly Label headline, sub, title, note, countHeading, pathHeading, updated, traffic, detail, foot;
+    readonly Label headline, sub, title, note, countHeading, pathHeading, updated, traffic, detail, adapter, foot;
     readonly Label[,] rows = new Label[4,3];
     readonly Color ink = Color.FromArgb(27,45,59), muted = Color.FromArgb(77,99,116);
     readonly Color teal = Color.FromArgb(0,103,97), red = Color.FromArgb(171,55,35);
@@ -47,7 +47,7 @@ class Preview : Form {
         StartPosition=FormStartPosition.CenterScreen;
         BackColor=Color.White;
         Font=new Font("Microsoft YaHei UI",14,GraphicsUnit.Pixel);
-        ClientSize=new Size(604,582);
+        ClientSize=new Size(604,613);
         title=Line(28,16,400,34,18,ink,true);
         ButtonStyle(locale,482,16,94,false);
         locale.Click+=delegate {zh=!zh; Render();};
@@ -66,16 +66,17 @@ class Preview : Form {
         }
         traffic=Line(28,369,550,29,16,ink,true);
         detail=Line(28,400,550,51,14,muted,false);
-        foot=Line(28,455,550,59,13,muted,false);
-        updated=Line(28,527,376,36,13,muted,false);
-        ButtonStyle(refresh,441,527,135,true);
+        adapter=Line(28,448,550,32,14,muted,true);
+        foot=Line(28,486,550,59,13,muted,false);
+        updated=Line(28,558,376,36,13,muted,false);
+        ButtonStyle(refresh,441,558,135,true);
         refresh.Click+=async delegate { await Reload(); };
         AcceptButton=refresh;
         Render();
     }
     protected override void OnPaint(PaintEventArgs e) {
         base.OnPaint(e);
-        foreach (int y in new[]{64,182,225,267,309,352,517}) e.Graphics.DrawLine(Pens.Gainsboro,28,y,576,y);
+        foreach (int y in new[]{64,182,225,267,309,352,548}) e.Graphics.DrawLine(Pens.Gainsboro,28,y,576,y);
     }
     static Snapshot Scan() { return Inventory.Scan(); }
     async Task Reload() {
@@ -140,7 +141,14 @@ class Preview : Form {
         detail.Text=r==null?"":RouteText(r.State);
         bool alert=r!=null && r.State!="OBSERVED_PROXY" && r.State!="IDLE";
         detail.ForeColor=alert?red:muted;
-        if(alert) {
+        string nic=r==null ? null : r.Adapter;
+        adapter.Text=r==null ? "" : nic=="CONSISTENT"?T("TUN 名称和地址与当前网卡一致","TUN name and address match an active adapter"):
+            nic=="CONFLICT"?T("其他网卡占用了 Guard 候选地址，请复核。","Another adapter uses a Guard candidate address. Review it."):
+            nic=="MISSING"?T("未发现与内核信息匹配的活动网卡。","No active interface matches the core settings."):
+            nic=="OUTSIDE"?T("TUN 地址超出默认范围，请复核。","TUN address outside the default ranges."):
+            T("未确认 TUN 网卡","TUN adapter not verified");
+        adapter.ForeColor=nic=="CONSISTENT"?muted:red;
+        if(alert || (r!=null && nic!="CONSISTENT")) {
             headline.ForeColor=red;
             headline.Text=T("代理路径需要核验","Check the proxy route");
             sub.Text=T("建议暂停敏感操作，确认代理和阻断规则后再继续。","Pause sensitive work until the proxy and rules are verified.");
