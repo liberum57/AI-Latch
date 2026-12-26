@@ -136,6 +136,13 @@ class PolicyChecks {
             try { PathRules.ForPrivate(new[]{@"C:\safe.exe",invalid}); throw new Exception("Unsafe path accepted"); }
             catch(System.IO.InvalidDataException) {}
         }
+        var registered=new HashSet<string>(StringComparer.OrdinalIgnoreCase){"Sample_App"};
+        var summary=new AppRow();
+        foreach(var family in new[]{"sample_app","Sample_App_Copy","!changed","",null})
+            Running.Attribute(summary,registered,family);
+        if(summary.Running!=3 || summary.Unresolved!=2 || summary.FamilyMatched!=1 ||
+           summary.IdentityUnavailable!=1 || summary.Unpackaged!=1)
+            throw new Exception("Package identity attribution");
         Console.WriteLine("Runtime identity checks passed.");
         Console.WriteLine("5 quick checks, 6 policy graph, 13 route scenarios, 4 path and 5 adapter checks passed.");
         return 0;

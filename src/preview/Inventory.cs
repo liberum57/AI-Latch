@@ -100,6 +100,9 @@ static class Inventory {
         return mapped;
     }
     public static HashSet<string>[] Discover(bool[] incomplete) {
+        return DiscoverWithFamilies(incomplete,null);
+    }
+    static HashSet<string>[] DiscoverWithFamilies(bool[] incomplete,HashSet<string>[] families) {
         var groups=Names.Select(x=>new HashSet<string>(IgnoreCase)).ToArray();
         for(int i=0;i<groups.Length;i++) {
             try { foreach(string dir in Roots(i)) Collect(dir,groups[i]); }
@@ -116,7 +119,10 @@ static class Inventory {
                     name.StartsWith("OpenAI.CodexPrimaryRuntime.",StringComparison.OrdinalIgnoreCase) ||
                     name.StartsWith("OpenAI.ChatGPT",StringComparison.OrdinalIgnoreCase))?0:-1;
                 if(id<0) continue;
-                try { Collect((string)Property(Property(package,"InstalledLocation"),"Path"),groups[id]); }
+                try {
+                    Collect((string)Property(Property(package,"InstalledLocation"),"Path"),groups[id]);
+                    if(families!=null) families[id].Add((string)Property(Property(package,"Id"),"FamilyName"));
+                }
                 catch(Exception) {incomplete[id]=true;}
             }
         } catch(Exception) { incomplete[0]=incomplete[1]=true; }
@@ -129,7 +135,8 @@ static class Inventory {
     }
     public static Snapshot Scan() {
         var warnings=new bool[Names.Length];
-        var groups=Discover(warnings);
+        var families=Names.Select(x=>new HashSet<string>(IgnoreCase)).ToArray();
+        var groups=DiscoverWithFamilies(warnings,families);
         var result=new Snapshot();
         var paths=new HashSet<string>(IgnoreCase);
         var active=new HashSet<string>(IgnoreCase);
@@ -145,7 +152,7 @@ static class Inventory {
             }
             paths.UnionWith(groups[i]);
         }
-        Running.Read(groups,result.Apps);
+        Running.Read(groups,families,result.Apps);
         result.Known=paths;
         result.Groups=groups;
         result.Route=Mihomo.Read(paths,groups);

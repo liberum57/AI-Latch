@@ -55,6 +55,7 @@ try {
     $old=Get-LabProcess
     if (!$old) { throw 'Cannot verify installed service process' }
     Write-Host "SERVICE working bytes $($old.WorkingSet64) private commit $($old.PrivateMemorySize64)"
+    $restart=[Diagnostics.Stopwatch]::StartNew()
     $old.Kill(); $old.WaitForExit()
     Assert-Probe $client 38655 1
     $server.Kill(); $server.WaitForExit()
@@ -72,11 +73,18 @@ try {
     }
     if (!$new -or $new.Id -eq $old.Id) { throw 'SCM did not restore worker' }
     Wait-Probe $client 0
-    Write-Host 'SERVICE restart verified; persistent egress filter survived'
+    Write-Host "SERVICE restart and listener restored in $($restart.ElapsedMilliseconds) ms; persistent egress filter survived"
     & $exe drop-test-rule
     if ($LASTEXITCODE) { throw 'Test rule not found' }
-    Start-Sleep -Seconds 3
+    $repair=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        & $client probe 38655
+        if ($LASTEXITCODE -eq 1) { break }
+        if ($LASTEXITCODE -ne 2) { throw 'Unexpected destination response' }
+        Start-Sleep -Milliseconds 150
+    } while ($repair.ElapsedMilliseconds -lt 6000)
     Assert-Probe $client 38655 1
+    Write-Host "SERVICE missing rule observed restored within $($repair.ElapsedMilliseconds) ms"
     Write-Host 'SERVICE repaired missing port filter'
     $server.Kill(); $server.WaitForExit()
     Wait-Probe $client 1
@@ -86,15 +94,20 @@ try {
     Assert-Probe $client 38654 1
     Assert-Probe $other 38654 0
     Write-Host 'SERVICE listener recovery and stop hold verified'
+    $server.Kill(); $server.WaitForExit()
+    Start-Service $name
+    python -B "$PSScriptRoot\ServiceCore.py" $dir
+    if ($LASTEXITCODE) { throw 'Real proxy integration failed' }
+    Stop-Service $name
     Invoke-CheckedSc delete $name
     $owned=$false
     & $exe cleanup
     if ($LASTEXITCODE) { throw 'Cleanup failed' }
-    Assert-Probe $client 38654 0
-    $server.Kill(); $server.WaitForExit()
     & $other listen-test 4
     if ($LASTEXITCODE) { throw 'Port remained reserved after cleanup' }
     if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'Service still installed' }
+    $server=Start-Process $other -ArgumentList server -PassThru -WindowStyle Hidden
+    Wait-Probe $client 0
     Write-Host 'SERVICE uninstall and connectivity restored'
 } finally {
     if ($server -and !$server.HasExited) { $server.Kill(); $server.WaitForExit() }

@@ -141,7 +141,7 @@ class Client {
             bool blocked=args[1]=="block";
             using(var socket=new TcpClient(AddressFamily.InterNetwork)) {
                 try {
-                    socket.Connect(IPAddress.Loopback,args.Length==3?38652:38650);
+                    socket.Connect(IPAddress.Loopback,args.Length==3?(args[2]=="dedicated"?38654:38652):38650);
                     return blocked?1:0;
                 } catch(SocketException e) {
                     if(e.SocketErrorCode!=SocketError.AccessDenied) throw;

@@ -7,7 +7,7 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-public class AppRow { public string App, Result; public int Paths, Matched, StableCandidates, Running, Unresolved, ServiceHints; public bool ScanFailed, PathPlanReady; }
+public class AppRow { public string App, Result; public int Paths, Matched, StableCandidates, Running, Unresolved, ServiceHints, FamilyMatched, Unpackaged, IdentityUnavailable; public bool ScanFailed, PathPlanReady; }
 public class RouteInfo { public int[] Connections; public string State,Adapter; public int Via, Direct, Other, TunSamples; }
 public class Snapshot { internal HashSet<string> Known; internal HashSet<string>[] Groups; public AppRow[] Apps; public string Firewall; public RouteInfo Route; }
 
@@ -144,7 +144,7 @@ class Preview : Form {
         countHeading.Text=T("匹配 / 发现","Matched / Found");
         pathHeading.Text=T("路径检查","Path check");
         liveHeading.Text=T("进程 / 连接","Procs / Flows");
-        int all=0, hits=0, uncertain=0, hints=0;
+        int all=0, hits=0, uncertain=0, hints=0, families=0, unpackaged=0, unavailable=0;
         bool scanFailed=false;
         bool partial=false;
         for(int i=0;i<4;i++) {
@@ -155,6 +155,9 @@ class Preview : Form {
             if(a!=null) {
                 uncertain+=a.Unresolved;
                 hints+=a.ServiceHints;
+                families+=a.FamilyMatched;
+                unpackaged+=a.Unpackaged;
+                unavailable+=a.IdentityUnavailable;
                 scanFailed|=a.ScanFailed;
                 if(a.Unresolved>0 && !a.ScanFailed) rows[i,3].Text+=" + ?";
             }
@@ -180,12 +183,14 @@ class Preview : Form {
         sub.Text=data==null?T("仅检查本机，不会更改防护。","Local checks only. No changes to protection."):
             trouble?T("保持代理开启，使用 Verify-Guard 完整核验。","Keep TUN enabled and run Verify-Guard for a full check."):
             T("当前已知程序路径匹配。此结果不代表完整的防泄漏测试。","Known paths matched. This is not a full leak test.");
-        if(!trouble && hints>0)
-            sub.Text=T("另有服务仅核对到配置，未计入进程数。连接数来自代理快照。",
-                "Service config only. Unverified processes excluded. Flows are sampled.");
+        if(!trouble && families+unpackaged+unavailable+hints>0) {
+            sub.Text=T("包身份匹配 ","Package matches ")+families+T("   无包身份 ","   Unpackaged ")+unpackaged;
+            if(unavailable>0) sub.Text+=T("   身份未核实 ","   Unknown ")+unavailable;
+            if(hints>0) sub.Text+=T("   仅服务配置匹配 ","   Service config only ")+hints;
+        }
         if(uncertain>0)
-            sub.Text=uncertain+T(" 个候选进程路径无法确认，请检查版本或安装位置。",
-                " candidates lack a known path. Check the installation.");
+            sub.Text=uncertain+T(" 个候选进程身份无法确认，请检查版本或安装位置。",
+                " processes need identity checks. Check the installation.");
         traffic.Text=T("代理路径","Route")+(routeTime==default(DateTime)?"":"  "+routeTime.ToString("HH:mm:ss"));
         if(r!=null && r.Adapter!=null && r.State!="UNKNOWN") traffic.Text+="     PROXY "+r.Via+"    DIRECT "+r.Direct+"    "+T("其他 ","Other ")+r.Other;
         detail.Text=r==null?"":RouteText(r.State);
