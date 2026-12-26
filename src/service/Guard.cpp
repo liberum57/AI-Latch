@@ -60,12 +60,15 @@ DWORD listener() {
 struct Policy {
     HANDLE engine=nullptr;
     FWP_BYTE_BLOB *app=nullptr;
+    FWP_BYTE_BLOB *proxy=nullptr;
     ~Policy() {
         if(engine) FwpmEngineClose0(engine);
+        if(proxy) FwpmFreeMemory0(reinterpret_cast<void**>(&proxy));
         if(app) FwpmFreeMemory0(reinterpret_cast<void**>(&app));
     }
     void open() {
         require(FwpmGetAppIdFromFileName0((home+L"GuardTestClient.exe").c_str(),&app));
+        require(FwpmGetAppIdFromFileName0((home+L"GuardLabProxy.exe").c_str(),&proxy));
         FWPM_SESSION0 options={};
         options.txnWaitTimeoutInMSec=2000;
         require(FwpmEngineOpen0(nullptr,RPC_C_AUTHN_WINNT,nullptr,&options,&engine));
@@ -94,7 +97,7 @@ struct Policy {
     bool sync(bool hold,bool apply,bool remove=false) {
         bool changed=false;
         if(apply) require(FwpmTransactionBegin0(engine,0));
-        for(unsigned char slot=0;slot<5;++slot) {
+        for(unsigned char slot=0;slot<7;++slot) {
             FWPM_FILTER_CONDITION0 c[2]={};
             c[0].fieldKey=FWPM_CONDITION_ALE_APP_ID;
             c[0].matchType=FWP_MATCH_EQUAL;
@@ -125,6 +128,16 @@ struct Policy {
             filter.weight.type=FWP_EMPTY;
             filter.numFilterConditions=slot==0 || slot==4?1:2;
             filter.filterCondition=c;
+            if(slot>=5) {
+                // Lab-only exclusive TCP port. Never apply to a shared user listener.
+                filter.layerKey=slot==5?FWPM_LAYER_ALE_AUTH_LISTEN_V4:FWPM_LAYER_ALE_AUTH_LISTEN_V6;
+                c[0].matchType=FWP_MATCH_NOT_EQUAL;
+                c[0].conditionValue.byteBlob=proxy;
+                c[1].fieldKey=FWPM_CONDITION_IP_LOCAL_PORT;
+                c[1].matchType=FWP_MATCH_EQUAL;
+                c[1].conditionValue.type=FWP_UINT16;
+                c[1].conditionValue.uint16=port;
+            }
             FWPM_FILTER0 *found=nullptr;
             DWORD result=FwpmFilterGetByKey0(engine,&filter.filterKey,&found);
             bool present=result==ERROR_SUCCESS;

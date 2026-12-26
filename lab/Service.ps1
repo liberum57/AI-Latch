@@ -47,8 +47,7 @@ try {
     Invoke-CheckedSc failureflag $name 1
     Start-Service $name
     Assert-Probe $client 38654 1
-    Assert-Probe $other 38654 0
-    Write-Host 'SERVICE wrong listener blocked; control reachable'
+    Write-Host 'SERVICE wrong listener blocked'
     $server.Kill(); $server.WaitForExit()
     $server=Start-Process $proxy -ArgumentList server -PassThru -WindowStyle Hidden
     Wait-Probe $client 0
@@ -58,6 +57,14 @@ try {
     Write-Host "SERVICE working bytes $($old.WorkingSet64) private commit $($old.PrivateMemorySize64)"
     $old.Kill(); $old.WaitForExit()
     Assert-Probe $client 38655 1
+    $server.Kill(); $server.WaitForExit()
+    foreach ($addr in '4','any','6') {
+        & $other listen-test $addr
+        if ($LASTEXITCODE -ne 1) { throw "Unexpected listener takeover result on $addr : $LASTEXITCODE" }
+    }
+    if (Get-LabProcess) { throw 'Restart occurred before takeover test completed' }
+    Write-Host 'SERVICE listener reservation survived crash, loopback + wildcards denied'
+    $server=Start-Process $proxy -ArgumentList server -PassThru -WindowStyle Hidden
     for($n=0;$n -lt 40;$n++) {
         Start-Sleep -Milliseconds 400
         $new=Get-LabProcess
@@ -84,6 +91,9 @@ try {
     & $exe cleanup
     if ($LASTEXITCODE) { throw 'Cleanup failed' }
     Assert-Probe $client 38654 0
+    $server.Kill(); $server.WaitForExit()
+    & $other listen-test 4
+    if ($LASTEXITCODE) { throw 'Port remained reserved after cleanup' }
     if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'Service still installed' }
     Write-Host 'SERVICE uninstall and connectivity restored'
 } finally {

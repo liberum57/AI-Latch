@@ -96,6 +96,16 @@ class Client {
         }
     }
     static int Main(string[] args) {
+        if(args[0]=="listen-test") {
+            var address=args[1]=="4"?IPAddress.Loopback:args[1]=="6"?IPAddress.IPv6Any:IPAddress.Any;
+            var listener=new TcpListener(address,38654);
+            listener.Server.ExclusiveAddressUse=true;
+            try {
+                listener.Start();
+                listener.Stop();
+                return 0;
+            } catch(SocketException e) {return e.SocketErrorCode==SocketError.AccessDenied?1:2;}
+        }
         if(args[0]=="server") {
             var listener=new TcpListener(IPAddress.Loopback,38654);
             listener.Server.ExclusiveAddressUse=true;
