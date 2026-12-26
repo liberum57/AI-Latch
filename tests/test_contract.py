@@ -27,3 +27,8 @@ class GuardTests(unittest.TestCase):
     def test_guard_mock_sync(self):
         subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                         "-File", str(ROOT / "tests/test_guard.ps1")], check=True, timeout=45)
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows PowerShell")
+    def test_update_coverage(self):
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(ROOT / "tests/test_updates.ps1")], check=True, timeout=30)

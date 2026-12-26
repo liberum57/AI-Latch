@@ -56,7 +56,7 @@ def scan(staged=False, base=None):
             meta, filename = entry.split(b"\t", 1)
             mode, kind, blob = meta.decode().split()
             if kind != "blob" or mode == "120000":
-                errors.add("No submodules or symlinks in this public rules repo")
+                errors.add("No submodules or symlinks in this public Guard repo")
                 continue
             if findings(filename.decode("utf8", "replace")):
                 errors.add("Sensitive-looking file name")
