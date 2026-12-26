@@ -28,9 +28,9 @@ try {
     $other = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1).InterfaceIndex
     if (!$loop -or !$other -or $loop -eq $other) { throw 'Interface setup unavailable' }
     Test-PathPolicy pass
-    foreach ($scenario in @('trusted','dynamic','persistent')) {
+    foreach ($scenario in @('trusted','dynamic','persistent','suffix')) {
         $index = if ($scenario -eq 'trusted') { $loop } else { $other }
-        $kind = if ($scenario -eq 'persistent') { 'persistent' } else { 'dynamic' }
+        $kind = if ($scenario -in 'persistent','suffix') { $scenario } else { 'dynamic' }
         Write-Host "Case: $scenario"
         $id = 'GuardLab' + [guid]::NewGuid().ToString('N')
         $signal = [Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,$id)
@@ -52,6 +52,20 @@ try {
             $proc.Dispose()
         }
         Write-Host "After controller exit: $scenario"
+        if ($scenario -eq 'suffix') {
+            # No watcher and no subsequent policy update. First run in a new directory.
+            New-Item -ItemType Directory vFuture | Out-Null
+            Copy-Item Control.exe vFuture\GuardTestClient.exe
+            Copy-Item Control.exe vFuture\OtherGuardTestClient.exe
+            & .\vFuture\GuardTestClient.exe block
+            if ($LASTEXITCODE) { throw 'Unseen version escaped suffix restriction' }
+            & .\vFuture\OtherGuardTestClient.exe pass
+            if ($LASTEXITCODE) { throw 'Name boundary failed' }
+            & .\Policy.exe 0 none cleanup
+            if ($LASTEXITCODE) { throw 'Suffix cleanup failed' }
+            & .\vFuture\GuardTestClient.exe pass
+            if ($LASTEXITCODE) { throw 'Suffix recovery failed' }
+        }
         if ($scenario -eq 'persistent') {
             Test-PathPolicy block
             # Same path after file replacement vs. an upgrade into a new version directory.

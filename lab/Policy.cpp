@@ -35,12 +35,18 @@ struct Session {
         session.flags = dynamic ? FWPM_SESSION_FLAG_DYNAMIC : 0;
         check(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, &session, &engine));
     }
-    void blockExcept(const GUID &layer, UINT64 trusted, const GUID *key) {
+    void blockExcept(const GUID &layer, UINT64 trusted, const GUID *key, bool suffix=false) {
         FWPM_FILTER_CONDITION0 c[2] = {};
         c[0].fieldKey = FWPM_CONDITION_ALE_APP_ID;
         c[0].matchType = FWP_MATCH_EQUAL;
         c[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;
         c[0].conditionValue.byteBlob = app;
+        wchar_t leaf[] = L"\\guardtestclient.exe";
+        FWP_BYTE_BLOB tail = {sizeof(leaf), reinterpret_cast<UINT8*>(leaf)};
+        if (suffix) {
+            c[0].matchType = FWP_MATCH_PREFIX; // Windows matches a string suffix
+            c[0].conditionValue.byteBlob = &tail;
+        }
         c[1].fieldKey = FWPM_CONDITION_IP_LOCAL_INTERFACE;
         c[1].matchType = FWP_MATCH_NOT_EQUAL;
         c[1].conditionValue.type = FWP_UINT64;
@@ -94,13 +100,14 @@ int wmain(int argc, wchar_t **argv) {
             }
             return 0;
         }
-        if (!transient && kind != L"persistent") return 2;
+        const bool suffix = kind == L"suffix";
+        if (!transient && !suffix && kind != L"persistent") return 2;
         NET_LUID luid = {};
         check(ConvertInterfaceIndexToLuid(static_cast<NET_IFINDEX>(_wtoi(argv[1])), &luid));
         // The initial baseline and ordinary control must remain reachable.
         check(FwpmTransactionBegin0(s.engine, 0));
-        s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V4, luid.Value, transient ? nullptr : &v4);
-        s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V6, luid.Value, transient ? nullptr : &v6);
+        s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V4, luid.Value, transient ? nullptr : &v4, suffix);
+        s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V6, luid.Value, transient ? nullptr : &v6, suffix);
         check(FwpmTransactionCommit0(s.engine));
         std::cout << "READY" << std::endl;
         HANDLE done = OpenEventW(SYNCHRONIZE, FALSE, argv[2]);
