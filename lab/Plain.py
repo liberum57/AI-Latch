@@ -211,6 +211,7 @@ def split(profile):
         path.parent.mkdir(exist_ok=True)
         shutil.copyfile(CLIENT, path)
         runtimes.append(path)
+    planned = subprocess.check_output([str(ROOT/"Paths.exe")], encoding="utf-8").rstrip()
     # Only this child gets the Go runtime settings. Keep the back end unchanged.
     env = os.environ.copy()
     name = "GuardLabFront"
@@ -255,13 +256,13 @@ listeners:
     inet4-address: [192.0.2.1/24]
     inet6-address: ['2001:db8:42::1/64']
 rules:
-  - 'PROCESS-PATH,AI_RUNTIME,Private'
+AI_RUNTIME
   - 'PROCESS-PATH,OTHER_RUNTIME,Ordinary'
   - PROCESS-NAME,GuardTestClient.exe,Private
   - PROCESS-NAME,Control.exe,Ordinary
   - MATCH,REJECT
 """.replace("stack: gvisor", "stack: system" if profile=="system" else "stack: gvisor")
-        .replace("GuardLabFront", name).replace("AI_RUNTIME", str(runtimes[0]).replace("'", "''"))
+        .replace("GuardLabFront", name).replace("AI_RUNTIME", planned)
         .replace("OTHER_RUNTIME", str(runtimes[1]).replace("'", "''")), encoding="utf-8")
     policy("hold")
     policy("local-only")

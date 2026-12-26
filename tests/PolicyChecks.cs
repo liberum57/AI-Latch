@@ -99,6 +99,44 @@ class PolicyChecks {
         if(Mihomo.Risk(config)!="UNKNOWN") throw new Exception("Incomplete configuration");
         config["mode"]="direct";
         if(Mihomo.Risk(config)!="DIRECT_MODE") throw new Exception("Direct mode missed");
+        var groups=new HashSet<string>[4];
+        for(int i=0;i<4;i++) groups[i]=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        groups[0].Add(@"C:\AI Suite\Node.exe");
+        groups[0].Add(@"C:\AI Suite\codex-windows-sandbox-service.exe");
+        groups[1].Add(@"C:\Vendor\v2\Claude.exe");
+        bool matched;
+        if(Running.Owner("node.exe",@"c:\ai suite\node.exe",groups,out matched)!=0 || !matched ||
+           Running.Owner("node.exe",@"C:\Other\node.exe",groups,out matched)!=-1 || matched ||
+           Running.Owner("CLAUDE.exe",@"C:\Vendor\v2\Claude.exe",groups,out matched)!=1 || !matched ||
+           Running.Owner("claude.exe",@"C:\Other\Claude.exe",groups,out matched)!=1 || matched ||
+           Running.Owner("Gemini.exe",null,groups,out matched)!=2 || matched ||
+           Running.Owner("Antigravity.exe",null,groups,out matched)!=3 || matched ||
+           Running.Owner("codex-command-runner-1.0-alpha.2.exe",null,groups,out matched)!=0 || matched ||
+           Running.Owner("notcodex.exe",null,groups,out matched)!=-1)
+            throw new Exception("Runtime ownership mismatch");
+        if(!Running.ConfiguredService("\"C:\\AI Suite\\codex-windows-sandbox-service.exe\" --test",groups[0]) ||
+           Running.ConfiguredService("\"C:\\AI Suite\\codex-windows-sandbox-service.exe\"extra",groups[0]) ||
+           Running.ConfiguredService(@"C:\AI Suite\codex-windows-sandbox-service.exe",groups[0]) ||
+           Running.ConfiguredService(@"C:\Other\codex-windows-sandbox-service.exe",groups[0]))
+            throw new Exception("Service configuration parsing");
+        var owned=new HashSet<string>(groups[0],StringComparer.OrdinalIgnoreCase);
+        owned.UnionWith(groups[1]);
+        var used=new object[]{Entry(@"c:\ai suite\NODE.EXE","PROXY"),Entry(@"C:\Other\node.exe","DIRECT"),
+            Entry(@"C:\Vendor\v2\Claude.exe","PROXY"),Entry(@"C:\Vendor\v2\Claude.exe","DIRECT")};
+        var aggregate=Mihomo.Evaluate("rule",true,true,"A",false,used,owned,groups);
+        if(aggregate.Connections[0]!=1 || aggregate.Connections[1]!=2 || aggregate.Connections[2]!=0 ||
+           aggregate.Direct!=1 || aggregate.Via!=2) throw new Exception("Cross-client flow attribution");
+        if(Mihomo.Evaluate("rule",true,true,"A",false,null,owned,groups).Connections!=null)
+            throw new Exception("Missing observations were counted as zero");
+        string[] resultRules=PathRules.ForPrivate(new[]{@"C:\AI's Suite\Node.exe",@"c:\ai's suite\node.EXE"});
+        if(resultRules.Length!=1 || resultRules[0]!=@"  - 'PROCESS-PATH,C:\AI''s Suite\Node.exe,Private'")
+            throw new Exception("Path rule quoting");
+        foreach(string invalid in new[]{"relative.exe",@"C:\safe\..\bad.exe",@"C:\*,DIRECT.exe",
+                @"C:\test,REJECT.exe","C:\\a\nb.exe",@"\\server\app.exe",@"C:\alt:app.exe"}) {
+            try { PathRules.ForPrivate(new[]{@"C:\safe.exe",invalid}); throw new Exception("Unsafe path accepted"); }
+            catch(System.IO.InvalidDataException) {}
+        }
+        Console.WriteLine("Runtime identity checks passed.");
         Console.WriteLine("5 quick checks, 6 policy graph, 13 route scenarios, 4 path and 5 adapter checks passed.");
         return 0;
     }

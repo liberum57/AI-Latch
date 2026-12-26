@@ -45,12 +45,20 @@ static class Mihomo {
         }
     }
     public static RouteInfo Evaluate(string mode,bool tun,bool strict,string selected,bool option,
-        object[] connections,HashSet<string> paths) {
+        object[] connections,HashSet<string> paths,HashSet<string>[] groups=null) {
         var info=new RouteInfo();
+        if(groups!=null && connections!=null) info.Connections=new int[groups.Length];
         if(connections!=null) foreach(Dictionary<string,object> c in connections) {
             var meta=(Dictionary<string,object>)c["metadata"];
             object source;
             if(!meta.TryGetValue("processPath",out source)||source==null||!paths.Contains((string)source)) continue;
+            if(groups!=null) {
+                for(int i=0;i<groups.Length;i++) {
+                    if(!groups[i].Contains((string)source)) continue;
+                    info.Connections[i]++;
+                    break;
+                }
+            }
             object inbound;
             if(meta.TryGetValue("type",out inbound) && String.Equals(inbound as string,"Tun",
                 StringComparison.OrdinalIgnoreCase)) info.TunSamples++;
@@ -113,7 +121,7 @@ static class Mihomo {
         try { return Risk(Query(FindPipe(),"configs")); }
         catch(Exception) { return "UNKNOWN"; }
     }
-    public static RouteInfo Read(HashSet<string> paths) {
+    public static RouteInfo Read(HashSet<string> paths,HashSet<string>[] groups) {
         try {
             string pipe=FindPipe();
             var core=Query(pipe,"configs");
@@ -129,7 +137,7 @@ static class Mihomo {
                 selected=Resolve(proxies,out option);
             } catch(Exception) {}
             try {connections=(object[])Query(pipe,"connections")["connections"];} catch(Exception) {}
-            var result=Evaluate(mode,true,(bool)tun["strict-route"]&&(bool)tun["auto-route"],selected,option,connections,paths);
+            var result=Evaluate(mode,true,(bool)tun["strict-route"]&&(bool)tun["auto-route"],selected,option,connections,paths,groups);
             result.Adapter=Interfaces.Read(tun);
             return result;
         } catch(Exception) {return new RouteInfo{State="UNKNOWN"};}

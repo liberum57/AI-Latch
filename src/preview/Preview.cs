@@ -7,15 +7,15 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-public class AppRow { public string App, Result; public int Paths, Matched, StableCandidates; }
-public class RouteInfo { public string State,Adapter; public int Via, Direct, Other, TunSamples; }
-public class Snapshot { internal HashSet<string> Known; public AppRow[] Apps; public string Firewall; public RouteInfo Route; }
+public class AppRow { public string App, Result; public int Paths, Matched, StableCandidates, Running, Unresolved, ServiceHints; public bool ScanFailed, PathPlanReady; }
+public class RouteInfo { public int[] Connections; public string State,Adapter; public int Via, Direct, Other, TunSamples; }
+public class Snapshot { internal HashSet<string> Known; internal HashSet<string>[] Groups; public AppRow[] Apps; public string Firewall; public RouteInfo Route; }
 
 class Preview : Form {
     bool zh = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
     readonly Button refresh = new Button(), locale = new Button();
-    readonly Label headline, sub, title, note, countHeading, pathHeading, updated, traffic, detail, adapter, foot;
-    readonly Label[,] rows = new Label[4,3];
+    readonly Label headline, sub, title, note, liveHeading, countHeading, pathHeading, updated, traffic, detail, adapter, foot;
+    readonly Label[,] rows = new Label[4,4];
     readonly Color ink = Color.FromArgb(27,45,59), muted = Color.FromArgb(77,99,116);
     readonly Color teal = Color.FromArgb(0,103,97), red = Color.FromArgb(171,55,35);
     bool pending, sawDirect;
@@ -55,14 +55,18 @@ class Preview : Form {
         locale.Click+=delegate {zh=!zh; Render();};
         headline=Line(28,73,550,37,23,teal,true);
         sub=Line(28,111,550,34,14,muted,false);
-        note=Line(28,151,230,28,13,muted,true);
-        countHeading=Line(258,151,162,28,13,muted,true);
+        note=Line(28,151,164,28,13,muted,true);
+        liveHeading=Line(185,151,95,28,13,muted,true);
+        liveHeading.TextAlign=ContentAlignment.MiddleCenter;
+        countHeading=Line(282,151,132,28,13,muted,true);
         countHeading.TextAlign=ContentAlignment.MiddleCenter;
         pathHeading=Line(420,151,156,28,13,muted,true);
         for (int i=0;i<4;i++) {
             int y=184+42*i;
-            rows[i,0]=Line(28,y,260,40,15,ink,true);
-            rows[i,1]=Line(258,y,162,40,14,muted,false);
+            rows[i,0]=Line(28,y,157,40,15,ink,true);
+            rows[i,3]=Line(185,y,95,40,14,muted,false);
+            rows[i,3].TextAlign=ContentAlignment.MiddleCenter;
+            rows[i,1]=Line(282,y,132,40,14,muted,false);
             rows[i,1].TextAlign=ContentAlignment.MiddleCenter;
             rows[i,2]=Line(420,y,156,40,14,teal,true);
         }
@@ -107,7 +111,7 @@ class Preview : Form {
     async Task CheckRoute() {
         var current=data;
         if(current==null || current.Known==null) return;
-        var route=await Task.Run(()=>Mihomo.Read(current.Known));
+        var route=await Task.Run(()=>Mihomo.Read(current.Known,current.Groups));
         if(IsDisposed || pending || current!=data) return;
         current.Route=route;
         routeTime=DateTime.Now;
@@ -135,31 +139,53 @@ class Preview : Form {
         locale.Text=T("English","中文");
         refresh.Text=pending?T("检查中…","Checking…"):T("重新检查","Refresh");
         refresh.Enabled=!pending;
-        updated.Text=last==default(DateTime)?"":T("路径检查  ","Path check  ")+last.ToString("yyyy-MM-dd HH:mm:ss");
+        updated.Text=last==default(DateTime)?"":T("进程与路径  ","Local scan  ")+last.ToString("yyyy-MM-dd HH:mm:ss");
         note.Text=T("应用","Application");
         countHeading.Text=T("匹配 / 发现","Matched / Found");
         pathHeading.Text=T("路径检查","Path check");
-        int all=0, hits=0;
+        liveHeading.Text=T("进程 / 连接","Procs / Flows");
+        int all=0, hits=0, uncertain=0, hints=0;
+        bool scanFailed=false;
         bool partial=false;
         for(int i=0;i<4;i++) {
             var a=data==null?null:data.Apps[i];
             rows[i,0].Text=a==null?new[]{"Codex / ChatGPT","Claude","Gemini","Antigravity"}[i]:a.App;
             rows[i,1].Text=a==null?"—":a.Matched+" / "+a.Paths;
+            rows[i,3].Text=a==null || a.ScanFailed?"—":a.Running.ToString();
+            if(a!=null) {
+                uncertain+=a.Unresolved;
+                hints+=a.ServiceHints;
+                scanFailed|=a.ScanFailed;
+                if(a.Unresolved>0 && !a.ScanFailed) rows[i,3].Text+=" + ?";
+            }
+            var flows=data==null || data.Route==null?null:data.Route.Connections;
+            rows[i,3].Text+=" / "+(flows==null || flows.Length<=i?"—":flows[i].ToString());
+            rows[i,3].ForeColor=a!=null && (a.Unresolved>0 || a.ScanFailed)?red:muted;
             var s=a==null?"":a.Result;
-            rows[i,2].Text=s=="MATCH"?T("路径已匹配","Matched"):s=="NOT FOUND"?T("未发现","Not found"):
+            bool incompatible=a!=null && s=="MATCH" && !a.PathPlanReady;
+            partial|=incompatible;
+            rows[i,2].Text=incompatible?T("不支持的路径","Unsupported path"):s=="MATCH"?T("路径已匹配","Matched"):s=="NOT FOUND"?T("未发现","Not found"):
                 s=="CHECK"?T("存在缺口","Check paths"):s=="UNKNOWN"?T("无法确认","Unknown"):"—";
-            rows[i,2].ForeColor=s=="MATCH"?teal:s=="NOT FOUND"?muted:red;
+            rows[i,2].ForeColor=s=="MATCH" && !incompatible?teal:s=="NOT FOUND"?muted:red;
             if(a!=null){all+=a.Paths;hits+=a.Matched;partial|=s=="UNKNOWN";}
         }
         var r=data==null?null:data.Route;
-        bool trouble=data==null||partial||all==0||hits!=all||data.Firewall!="ON";
+        bool trouble=data==null||uncertain>0||scanFailed||partial||all==0||hits!=all||data.Firewall!="ON";
         headline.ForeColor=pending?ink:trouble?red:teal;
         headline.Text=data==null?(pending?T("正在读取本机状态…","Reading local state…"):T("无法完成检查","Check unavailable")):
+            scanFailed?T("进程检查未完成","Process scan incomplete"):
+            uncertain>0?T("有待核实的同名进程","Review unverified process names"):
             partial?T("程序路径未能完整核验","Incomplete inventory"):data.Firewall!="ON"?T("请核验防火墙状态","Check firewall status"):
             T("活动阻断规则匹配  ","Active rule matches   ")+hits+" / "+all;
         sub.Text=data==null?T("仅检查本机，不会更改防护。","Local checks only. No changes to protection."):
             trouble?T("保持代理开启，使用 Verify-Guard 完整核验。","Keep TUN enabled and run Verify-Guard for a full check."):
             T("当前已知程序路径匹配。此结果不代表完整的防泄漏测试。","Known paths matched. This is not a full leak test.");
+        if(!trouble && hints>0)
+            sub.Text=T("另有服务仅核对到配置，未计入进程数。连接数来自代理快照。",
+                "Service config only. Unverified processes excluded. Flows are sampled.");
+        if(uncertain>0)
+            sub.Text=uncertain+T(" 个候选进程路径无法确认，请检查版本或安装位置。",
+                " candidates lack a known path. Check the installation.");
         traffic.Text=T("代理路径","Route")+(routeTime==default(DateTime)?"":"  "+routeTime.ToString("HH:mm:ss"));
         if(r!=null && r.Adapter!=null && r.State!="UNKNOWN") traffic.Text+="     PROXY "+r.Via+"    DIRECT "+r.Direct+"    "+T("其他 ","Other ")+r.Other;
         detail.Text=r==null?"":RouteText(r.State);

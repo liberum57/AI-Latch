@@ -139,10 +139,16 @@ static class Inventory {
         for(int i=0;i<Names.Length;i++) {
             result.Apps[i]=Report(Names[i],groups[i],active,warnings[i]||result.Firewall=="UNKNOWN");
             result.Apps[i].StableCandidates=groups[i].Count(path=>GuardPlan.Stable(i,path));
+            if(!warnings[i] && groups[i].Count>0) {
+                try { result.Apps[i].PathPlanReady=PathRules.ForPrivate(groups[i]).Length==groups[i].Count; }
+                catch(InvalidDataException) { result.Apps[i].PathPlanReady=false; }
+            }
             paths.UnionWith(groups[i]);
         }
+        Running.Read(groups,result.Apps);
         result.Known=paths;
-        result.Route=Mihomo.Read(paths);
+        result.Groups=groups;
+        result.Route=Mihomo.Read(paths,groups);
         return result;
     }
 }
