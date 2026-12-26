@@ -95,6 +95,41 @@ class Client {
             return 0;
         }
     }
+    // One long-lived connection by name or address. Every input line is one echo round trip.
+    static int Talk(string host,int port) {
+        using(var c=new TcpClient(AddressFamily.InterNetwork)) {
+            c.ReceiveTimeout=c.SendTimeout=3000;
+            try {
+                c.Connect(host,port);
+                var b=new byte[]{69};
+                do {
+                    c.GetStream().Write(b,0,1);
+                    if(c.GetStream().ReadByte()!=69) throw new System.IO.IOException();
+                    Console.WriteLine("ok");
+                } while(Console.ReadLine()!=null);
+                return 0;
+            } catch(SocketException e) { Console.WriteLine("closed "+e.SocketErrorCode); }
+            catch(System.IO.IOException) { Console.WriteLine("closed"); }
+            return 1;
+        }
+    }
+    static int Pull(string host,int port,int mib) {
+        using(var c=new TcpClient(AddressFamily.InterNetwork)) {
+            c.ReceiveTimeout=10000;
+            c.Connect(host,port);
+            c.GetStream().Write(new byte[]{80,(byte)mib},0,2);
+            var b=new byte[65536];
+            long left=(long)mib<<20;
+            var clock=System.Diagnostics.Stopwatch.StartNew();
+            while(left>0) {
+                int n=c.GetStream().Read(b,0,b.Length);
+                if(n<=0) return 1;
+                left-=n;
+            }
+            Console.WriteLine("{0:n0} MiB/s",mib/clock.Elapsed.TotalSeconds);
+            return 0;
+        }
+    }
     static IPAddress Physical() {
         foreach(var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()) {
             var ip=nic.GetIPProperties();
@@ -162,6 +197,8 @@ class Client {
                 catch(SocketException e) { return e.SocketErrorCode==SocketError.AccessDenied ? 1 : 2; }
             }
         }
+        if(args[0]=="talk") return Talk(args[1],int.Parse(args[2]));
+        if(args[0]=="pull") return Pull(args[1],int.Parse(args[2]),int.Parse(args[3]));
         if(args[0]=="stream") return StreamProbe(args[1]);
         if(args.Length==2 && args[0]=="tun") return Probe(int.Parse(args[1]));
         if(args[0]=="ingress") {

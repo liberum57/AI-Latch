@@ -6,6 +6,7 @@ using System.IO;
 using System.Reflection;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("AI-TUN-Guard")]
 [assembly: AssemblyProduct("AI-TUN-Guard")]
@@ -20,10 +21,19 @@ class MainWindow : Form {
     readonly Label[] apps=new Label[4];
     readonly Button primary=Make(true),secondary=Make(false),remove=Make(false),language=Make(false);
     readonly Timer timer=new Timer { Interval=2000 };
-    bool chinese=CultureInfo.CurrentUICulture.Name.StartsWith("zh"),busy;
+    bool chinese=Chinese(),busy;
     string outcome="";
     State state=new State();
 
+    const string Choice=@"HKEY_CURRENT_USER\Software\AITunGuard";
+    static bool Chinese() {
+        var chosen=Registry.GetValue(Choice,"Language",null) as string;
+        if(chosen!=null) return chosen=="zh";
+        // Many people run Windows in English and still list Chinese as a language they read.
+        var listed=Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\International\User Profile","Languages",null) as string[];
+        return CultureInfo.CurrentUICulture.Name.StartsWith("zh") ||
+            listed!=null && Array.Exists(listed,x=>x.StartsWith("zh"));
+    }
     string T(string zh,string en) { return chinese?zh:en; }
     static Label Say(float size,bool bold) {
         return new Label { AutoSize=true,Dock=DockStyle.Fill,ForeColor=Muted,Margin=new Padding(0,0,0,10),UseMnemonic=false,
@@ -34,6 +44,7 @@ class MainWindow : Form {
             ForeColor=filled?Color.White:Teal,BackColor=filled?Teal:Color.White,UseMnemonic=false,
             Font=new Font("Microsoft YaHei UI",14,GraphicsUnit.Pixel) };
         b.FlatAppearance.BorderColor=filled?Teal:Edge;
+        if(filled) b.EnabledChanged+=(s,e)=> { b.BackColor=b.Enabled?Teal:Edge; b.FlatAppearance.BorderColor=b.BackColor; };
         return b;
     }
     public MainWindow() {
@@ -87,7 +98,7 @@ class MainWindow : Form {
         primary.Click+=(s,e)=>Primary();
         secondary.Click+=(s,e)=>Secondary();
         remove.Click+=(s,e)=>Remove();
-        language.Click+=(s,e)=> { chinese=!chinese; Draw(); };
+        language.Click+=(s,e)=> { chinese=!chinese; Registry.SetValue(Choice,"Language",chinese?"zh":"en"); Draw(); };
         timer.Tick+=(s,e)=>Reload();
         Resize+=(s,e)=> { timer.Enabled=WindowState!=FormWindowState.Minimized; };
         Reload();
@@ -98,7 +109,8 @@ class MainWindow : Form {
         state=State.Read();
         Draw();
     }
-    static bool Supported { get { return Environment.OSVersion.Version.Build>=26100; } }
+    static readonly bool Supported=Convert.ToInt32(Registry.GetValue(
+        @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion","CurrentBuildNumber","0"))>=26100;
     static void Set(Control c,string text) { if(c.Text!=text) c.Text=text; }
 
     void Draw() {
@@ -148,7 +160,7 @@ class MainWindow : Form {
         for(int i=0;i<4;++i) {
             bool covered=state.Kind!=Kind.Missing && i<state.Apps.Length && state.Apps[i]>0;
             Set(apps[i],covered?T("已覆盖 "+state.Apps[i]+" 个位置，含后续更新","Covered in "+state.Apps[i]+" locations, updates included"):
-                state.Kind==Kind.Missing?T("未保护","Not protected"):T("未发现","Not found"));
+                state.Kind==Kind.Missing?Setup.LegacyPresent?T("由旧版管理","Managed by the previous edition"):T("未保护","Not protected"):T("未发现","Not found"));
             apps[i].ForeColor=covered?Teal:Muted;
         }
         string extra=outcome;

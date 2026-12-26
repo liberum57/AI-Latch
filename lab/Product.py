@@ -154,7 +154,7 @@ def main():
         before = status().get("repairs", 0)
         Steer.steer("drop-product", "-", 0)
         case("deleted rules restored", until, lambda: status().get("repairs", 0) > before, "filter repair")
-        case("every rule is back", rules, status()["filters"])
+        case("every rule is back", until, rules, "all rules")
         case("a broken version is refused", broken)
         case("after rollback: dedicated entry", retry, CLIENT)
         with_leak("upgrade in place", lambda: guard("install"))
@@ -184,10 +184,9 @@ def main():
         core.wait(timeout=10)
 
 
-def rules(expected):
+def rules():
     out = subprocess.run([str(ROOT / "Steer.exe"), "expect-none", "-", "0"], capture_output=True, text=True, timeout=15).stdout
-    if int(out.split()[-1]) != expected:
-        raise RuntimeError(f"{out.strip()}, expected {expected}")
+    return int(out.split()[-1]) == status().get("filters")
 
 
 def broken():
@@ -232,7 +231,7 @@ def gone():
 
 
 if __name__ == "__main__":
-    if os.environ.get("GUARD_PRODUCT_LAB") != "1" or INSTALLED.exists() or APP.exists():
+    if os.environ.get("GUARD_PRODUCT_LAB") != "Product" or INSTALLED.exists() or APP.exists():
         raise SystemExit("Only for a fresh disposable CI machine")
     prepare()
     shutil.copyfile("GuardLabCore.exe", "mihomo.exe")

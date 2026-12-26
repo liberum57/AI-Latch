@@ -145,5 +145,33 @@ jobs:
       - name: Install, break, repair, upgrade and remove the real service
         shell: powershell
         env:
-          GUARD_PRODUCT_LAB: '1'
+          GUARD_PRODUCT_LAB: Product
+        run: ./lab/Run.ps1
+
+  network-lab:
+    if: github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Full TUN takeover, names, long connections and network changes
+        shell: powershell
+        env:
+          GUARD_PRODUCT_LAB: Network
+        run: ./lab/Run.ps1
+
+  setup-lab:
+    if: github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the packaged program next to the previous edition, migrate and go back
+        shell: powershell
+        env:
+          GUARD_PRODUCT_LAB: Setup
         run: ./lab/Run.ps1

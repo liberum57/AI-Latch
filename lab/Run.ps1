@@ -27,13 +27,14 @@ try {
         if ($LASTEXITCODE) { throw 'Plain socket experiment failed' }
         return
     }
-    if ($env:GUARD_STEER_LAB -eq '1' -or $env:GUARD_PRODUCT_LAB -eq '1') {
+    if ($env:GUARD_STEER_LAB -eq '1' -or $env:GUARD_PRODUCT_LAB) {
         & cmd.exe /d /c "call ""$dev"" -arch=amd64 -no_logo && cl /nologo /EHsc /W4 /WX /std:c++17 ""$PSScriptRoot\Steer.cpp"""
         if ($LASTEXITCODE) { throw 'Steering build failed' }
-        if ($env:GUARD_PRODUCT_LAB -eq '1') {
+        if ($env:GUARD_PRODUCT_LAB) {
             & "$PSScriptRoot\..\src\service\Build.ps1" -OutDir $work
             & "$PSScriptRoot\..\src\service\Build.ps1" -OutDir $work -Source "$PSScriptRoot\Broken.cpp" -Name 'Broken.exe'
-            python -B "$PSScriptRoot\Product.py"
+            & "$PSScriptRoot\..\src\app\Build.ps1" -OutDir $work -Service AITunGuard.exe
+            python -B "$PSScriptRoot\$env:GUARD_PRODUCT_LAB.py"
             if ($LASTEXITCODE) { throw 'Product experiment failed' }
             return
         }

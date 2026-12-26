@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -20,7 +21,8 @@ static class Setup {
     static string ProgramFiles() {
         return Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles); // 64-bit process
     }
-    public static bool LegacyPresent { get { return File.Exists(Path.Combine(Legacy,"AiTunGuard.ps1")); } }
+    // Its folder is closed to ordinary users, so only its existence is visible here.
+    public static bool LegacyPresent { get { return Directory.Exists(Legacy); } }
     public static bool LegacySaved { get { return !LegacyPresent && File.Exists(Path.Combine(Saved,"AiTunGuard.ps1")); } }
     public static string LastResult() {
         try { return File.ReadAllText(Result).Trim(); } catch(Exception) { return ""; }
@@ -121,6 +123,15 @@ static class Setup {
     static void Retire() {
         if(!LegacyPresent) return;
         if(State.Read().Kind!=Kind.Protected) throw new IOException("The new protection is not active yet");
+        // Every program it still blocks must already be covered here.
+        var programs=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        dynamic firewall=Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2"));
+        foreach(dynamic rule in firewall.Rules)
+            if((string)rule.Grouping=="AI-TUN-Guard" && File.Exists((string)rule.ApplicationName))
+                programs.Add((string)rule.ApplicationName);
+        var rest=new List<string>(programs);
+        for(int i=0;i<rest.Count;i+=40)
+            Call(Service,"plan \""+String.Join("\" \"",rest.GetRange(i,Math.Min(40,rest.Count-i)))+"\"");
         Directory.CreateDirectory(Saved);
         foreach(var name in new[]{"AiTunGuard.ps1","config.json"})
             File.Copy(Path.Combine(Legacy,name),Path.Combine(Saved,name),true);

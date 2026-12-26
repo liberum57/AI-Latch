@@ -95,12 +95,14 @@ class Worker {
         FwpmFilterSubscribeChanges0(engine->raw(),&want,removed,nullptr,&changes);
     }
 public:
-    // One idempotent pass. Closing down always happens before opening up.
+    // One idempotent pass. The fence for an adapter admits nothing but that adapter, so it
+    // is safe to set before the route exists, and open connections survive a restart.
     void pass() {
         try {
             if(!engine) connect();
             bool rescanned=false;
-            if(spans.empty() || GetTickCount64()-scanned>=300000) {
+            const bool due=spans.empty() || GetTickCount64()-scanned>=300000;
+            if(due) {
                 auto fresh=catalog::discover();
                 if(fresh.empty()) throw filters::Failure("empty catalog",ERROR_NOT_FOUND);
                 rescanned=fresh.size()!=spans.size() || !std::equal(fresh.begin(),fresh.end(),spans.begin(),
@@ -117,15 +119,18 @@ public:
                 steered=0;
                 settled=false;
             }
-            auto change=engine->apply(spans,steered,ports);
-            if(luid) filters::require(entry::isolate(luid),"isolate entry");
-            if(luid && (!steered || rescanned)) {
-                routePolicies(true);
-                // A newly found location joins without interrupting open connections.
-                filters::Steering next;
-                next.start(spans,luid);
-                steering.swap(next);
-                if(!steered) change.total=engine->apply(spans,luid,ports).total;
+            const auto change=engine->apply(spans,luid,ports);
+            if(luid) {
+                filters::require(entry::isolate(luid),"isolate entry");
+                // Repeated now and then: when something turns the option off, protected
+                // applications go offline without any error to react to.
+                if(due || !steered) routePolicies(true);
+                if(!steered || rescanned) {
+                    // A newly found location joins without interrupting open connections.
+                    filters::Steering next;
+                    next.start(spans,luid);
+                    steering.swap(next);
+                }
                 steered=luid;
             }
             // Anything we had to restore after a settled pass was changed by someone else.
@@ -347,16 +352,18 @@ void install() {
     discard(previous);
 }
 // Read only. Counts per application, and whether one given program is covered.
-int plan(const wchar_t *program) {
+int plan(int programs,wchar_t **program) {
     auto spans=catalog::discover();
     int count[catalog::AppCount]={};
     for(const auto &s:spans) ++count[s.app];
     for(int i=0;i<catalog::AppCount;++i) printf("%ls: %d ranges\n",catalog::Names[i],count[i]);
     printf("Dedicated entry: %s, proxy ports: %zu\n",entry::find()?"present":"absent",entry::proxyPorts().size());
-    if(!program) return 0;
-    int app=catalog::find(spans,catalog::resolve(program));
-    printf("%s\n",app<0?"NOT COVERED":"COVERED");
-    return app<0?1:0;
+    int missing=0;
+    for(int i=0;i<programs;++i) if(catalog::find(spans,catalog::resolve(program[i]))<0) {
+        printf("NOT COVERED: %ls\n",program[i]);
+        ++missing;
+    }
+    return missing?1:0;
 }
 }
 
@@ -367,13 +374,13 @@ int wmain(int argc,wchar_t **argv) {
     }
     const std::wstring command=argv[1];
     try {
-        if(command==L"plan") return plan(argc>2?argv[2]:nullptr);
+        if(command==L"plan") return plan(argc-2,argv+2);
         if(command==L"install" || command==L"repair") { install(); puts("Installed. Protection is active."); return 0; }
         if(command==L"uninstall") { uninstall(); puts("Removed. Applications can connect directly again."); return 0; }
     } catch(const filters::Failure &e) {
         fprintf(stderr,"Failed: %s (%lu)\n",e.what(),e.code);
         return 1;
     }
-    puts("Usage: AITunGuard.exe install | repair | uninstall | plan [program]");
+    puts("Usage: AITunGuard.exe install | repair | uninstall | plan [program ...]");
     return 2;
 }
