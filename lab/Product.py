@@ -68,17 +68,33 @@ def sample(label):
 
 
 def refused_v6():
-    """Without public IPv6 there is nothing to capture, so compare what Windows answers."""
+    """No public IPv6 here, so nothing answers. But a packet that Windows lets through makes it
+    look for the neighbour first, and that attempt stays visible in the neighbour table."""
     nic = shell("(Get-NetIPInterface -AddressFamily IPv6 -ConnectionState Connected | "
                 "Where-Object InterfaceAlias -notlike 'Loopback*' | Select-Object -First 1).ifIndex")
     shell(f"New-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::/64 -PolicyStore ActiveStore | Out-Null")
+    seen = {}
     try:
-        for exe, refused in ((CLIENT, True), (CONTROL, False)):
-            out = subprocess.run([str(exe), "plain", "udp", "6"], capture_output=True, text=True, timeout=30).stdout.strip()
-            print("IPV6", exe.name, out, flush=True)
-            expect("AccessDenied" in out, refused)
+        for exe in (CLIENT, CONTROL):
+            for kind in ("tcp", "udp", "udpto"):
+                shell(f"Remove-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 -Confirm:$false "
+                      "-ErrorAction SilentlyContinue; exit 0")
+                proc = subprocess.Popen([str(exe), "plain", kind, "6"], stdout=subprocess.PIPE, text=True)
+                try:
+                    out = proc.communicate(timeout=7)[0].strip()
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    out = "still trying " + proc.communicate()[0].strip()
+                state = shell(f"(Get-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 "
+                              "-ErrorAction SilentlyContinue).State; exit 0")
+                print("IPV6", exe.name, kind, "|", out, "| neighbour:", state or "none", flush=True)
+                seen[exe.name, kind] = bool(state)
+        for kind in ("udp", "udpto"):  # the same refusal on IPv4, where packets are captured
+            out = subprocess.run([str(CLIENT), "plain", kind, "4"], capture_output=True, text=True, timeout=30).stdout.strip()
+            print("IPV4", CLIENT.name, kind, "|", out, flush=True)
     finally:
         shell(f"Remove-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::/64 -Confirm:$false")
+    expect(seen, {(exe.name, kind): exe is CONTROL for exe in (CLIENT, CONTROL) for kind in ("tcp", "udp", "udpto")})
 
 
 def flows(name, exe):
