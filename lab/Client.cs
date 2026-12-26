@@ -44,28 +44,11 @@ class Client {
             return 1;
         }
     }
-    static int Pull(string host,int port,int mib) {
-        using(var c=new TcpClient(AddressFamily.InterNetwork)) {
-            c.ReceiveTimeout=10000;
-            c.Connect(host,port);
-            c.GetStream().Write(new byte[]{80,(byte)mib},0,2);
-            var b=new byte[65536];
-            long left=(long)mib<<20;
-            var clock=System.Diagnostics.Stopwatch.StartNew();
-            while(left>0) {
-                int n=c.GetStream().Read(b,0,b.Length);
-                if(n<=0) return 1;
-                left-=n;
-            }
-            Console.WriteLine("{0:n0} MiB/s",mib/clock.Elapsed.TotalSeconds);
-            return 0;
-        }
-    }
     static IPAddress Physical() {
         foreach(var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()) {
             var ip=nic.GetIPProperties();
             if(nic.OperationalStatus!=System.Net.NetworkInformation.OperationalStatus.Up ||
-               nic.Name.StartsWith("Lab") || nic.Name=="AI-Guard" || ip.GatewayAddresses.Count==0) continue;
+               nic.Description.StartsWith("Meta Tunnel") || ip.GatewayAddresses.Count==0) continue;
             foreach(var a in ip.UnicastAddresses)
                 if(a.Address.AddressFamily==AddressFamily.InterNetwork) return a.Address;
         }
@@ -73,7 +56,7 @@ class Client {
     }
     static int Main(string[] args) {
         if(args[0]=="plain") {
-            // udpto never calls connect. *-bound picks the physical source address first.
+            // udpto never calls connect. *-bound and *-tunnel pick the source address first.
             bool udp=args[1].StartsWith("udp"), to=args[1]=="udpto";
             var ip=IPAddress.Parse(args[2]=="6"?"2001:db8:42::42":"192.0.2.42");
             using(var s=new Socket(ip.AddressFamily,udp?SocketType.Dgram:SocketType.Stream,
@@ -81,7 +64,7 @@ class Client {
                 s.ReceiveTimeout=s.SendTimeout=5000;
                 try {
                     if(args[1].EndsWith("-bound")) s.Bind(new IPEndPoint(Physical(),0));
-                    if(args[1].EndsWith("-entry")) s.Bind(new IPEndPoint(IPAddress.Parse("198.19.255.1"),0));
+                    if(args[1].EndsWith("-tunnel")) s.Bind(new IPEndPoint(IPAddress.Parse("198.18.0.1"),0));
                     if(to) s.SendTo(new byte[]{71},new IPEndPoint(ip,38659));
                     else {
                         s.Connect(ip,38659);
@@ -102,7 +85,6 @@ class Client {
             }
         }
         if(args[0]=="talk") return Talk(args[1],int.Parse(args[2]));
-        if(args[0]=="pull") return Pull(args[1],int.Parse(args[2]),int.Parse(args[3]));
         bool expected = args[0] == "pass";
         int failures = 0;
         foreach (var ip in new [] {IPAddress.Loopback, IPAddress.IPv6Loopback})

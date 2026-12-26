@@ -4,12 +4,11 @@ from ctypes import wintypes
 import os
 import secrets
 import shutil
-import subprocess
 import time
 
 from Core import prepare
 from Product import APP, CLIENT, INSTALLED, guard, pid, retry, status, until
-import Steer
+import Common
 
 
 class Memory(ctypes.Structure):
@@ -42,7 +41,7 @@ def main():
     CLIENT.parent.mkdir(parents=True)
     shutil.copyfile("GuardTestClient.exe", CLIENT)
     guard("install")
-    core = Steer.core(secrets.token_hex(24), "AI-Guard", "mihomo.exe")
+    core = Common.core(secrets.token_hex(24))
     try:
         until(lambda: status().get("state") == "protected", "core to protected", 40)
         retry(CLIENT)
@@ -71,7 +70,7 @@ if __name__ == "__main__":
         raise SystemExit("Only for a fresh disposable CI machine")
     prepare()
     shutil.copyfile("GuardLabCore.exe", "mihomo.exe")
-    with Steer.upstreams():
+    with Common.upstreams():
         try:
             main()
         finally:

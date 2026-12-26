@@ -66,12 +66,11 @@ struct Change { int added=0,removed=0,total=0; };
 
 class Engine {
     HANDLE handle=nullptr;
-    // Fence: everything except the entry and loopback. Allow and Reserve together keep
-    // other programs, the core included, from using or looping through the entry.
-    // Path repeats the fence for the real next hop. "Local interface" only means the
-    // owner of the source address: a weak-host adapter can still send elsewhere.
-    enum Kind { Fence, Path, Port, Allow, Reserve, ReservePath };
-    struct Rule { GUID layer; const catalog::Span *span; Kind kind; UINT16 port; };
+    // Fence: everything except the tunnel adapter and loopback. Path repeats it for the
+    // real next hop, because "local interface" only means the owner of the source
+    // address: the core enables forwarding on its adapter, which can then send elsewhere.
+    enum Kind { Fence, Path };
+    struct Rule { GUID layer; const catalog::Span *span; Kind kind; };
 
     struct Transaction {
         HANDLE engine;
@@ -114,26 +113,17 @@ class Engine {
         return out;
     }
     void insert(const GUID &key,const Rule &rule,UINT64 luid) {
-        const catalog::Span none{};
-        Image image(rule.span?*rule.span:none);
-        FWPM_FILTER_CONDITION0 c[4]={};
+        Image image(*rule.span);
+        FWPM_FILTER_CONDITION0 c[3]={};
         UINT32 n=0;
-        if(rule.span) image.set(c[n++]);
-        if(rule.kind==Fence || rule.kind==Path || rule.kind==Port) {
-            c[n].fieldKey=FWPM_CONDITION_FLAGS;
-            c[n].matchType=rule.kind==Port?FWP_MATCH_FLAGS_ALL_SET:FWP_MATCH_FLAGS_NONE_SET;
-            c[n].conditionValue.type=FWP_UINT32;
-            c[n++].conditionValue.uint32=FWP_CONDITION_FLAG_IS_LOOPBACK;
-        }
-        if(rule.kind==Port) {
-            c[n].fieldKey=FWPM_CONDITION_IP_REMOTE_PORT;
-            c[n].matchType=FWP_MATCH_EQUAL;
-            c[n].conditionValue.type=FWP_UINT16;
-            c[n++].conditionValue.uint16=rule.port;
-        } else if(luid) {
-            c[n].fieldKey=rule.kind==Path || rule.kind==ReservePath?
-                FWPM_CONDITION_IP_NEXTHOP_INTERFACE:FWPM_CONDITION_IP_LOCAL_INTERFACE;
-            c[n].matchType=rule.kind==Fence || rule.kind==Path?FWP_MATCH_NOT_EQUAL:FWP_MATCH_EQUAL;
+        image.set(c[n++]);
+        c[n].fieldKey=FWPM_CONDITION_FLAGS;
+        c[n].matchType=FWP_MATCH_FLAGS_NONE_SET;
+        c[n].conditionValue.type=FWP_UINT32;
+        c[n++].conditionValue.uint32=FWP_CONDITION_FLAG_IS_LOOPBACK;
+        if(luid) {
+            c[n].fieldKey=rule.kind==Path?FWPM_CONDITION_IP_NEXTHOP_INTERFACE:FWPM_CONDITION_IP_LOCAL_INTERFACE;
+            c[n].matchType=FWP_MATCH_NOT_EQUAL;
             c[n].conditionValue.type=FWP_UINT64;
             c[n++].conditionValue.uint64=&luid;
         }
@@ -145,10 +135,10 @@ class Engine {
         f.layerKey=rule.layer;
         f.subLayerKey=Sublayer;
         // A hard block: no permit from another product can override it.
-        f.flags=FWPM_FILTER_FLAG_PERSISTENT|(rule.kind==Allow?0:FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT);
-        f.action.type=rule.kind==Allow?FWP_ACTION_PERMIT:FWP_ACTION_BLOCK;
+        f.flags=FWPM_FILTER_FLAG_PERSISTENT|FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT;
+        f.action.type=FWP_ACTION_BLOCK;
         f.weight.type=FWP_UINT8;
-        f.weight.uint8=static_cast<UINT8>(rule.kind==Reserve || rule.kind==ReservePath?1:rule.kind==Allow?4:8);
+        f.weight.uint8=8;
         f.numFilterConditions=n;
         f.filterCondition=c;
         require(FwpmFilterAdd0(handle,&f,nullptr,nullptr),"add filter");
@@ -184,23 +174,14 @@ public:
     Engine &operator=(const Engine&)=delete;
     HANDLE raw() const { return handle; }
 
-    // luid 0 means no verified entry: only loopback stays reachable.
-    // proxies are local proxy ports, which would bypass the dedicated entry.
-    Change apply(const std::vector<catalog::Span> &spans,UINT64 luid,const std::set<UINT16> &proxies) {
+    // luid 0 means the proxy core has no adapter: only loopback stays reachable.
+    Change apply(const std::vector<catalog::Span> &spans,UINT64 luid) {
         std::map<GUID,Rule,Less> wanted;
         for(const auto &span:spans) for(int i=0;i<4;++i) {
             std::wstring base=std::to_wstring(i)+L"|"+span.low+L"|";
-            wanted[identity(base+std::to_wstring(luid))]={layers()[i],&span,Fence,0};
-            if(i<2 && luid) {
-                wanted[identity(base+L"path "+std::to_wstring(luid))]={layers()[i],&span,Path,0};
-                wanted[identity(base+L"allow "+std::to_wstring(luid))]={layers()[i],&span,Allow,0};
-            }
-            if(i<2) for(UINT16 port:proxies)
-                wanted[identity(base+L"port "+std::to_wstring(port))]={layers()[i],&span,Port,port};
+            wanted[identity(base+std::to_wstring(luid))]={layers()[i],&span,Fence};
+            if(i<2 && luid) wanted[identity(base+L"path "+std::to_wstring(luid))]={layers()[i],&span,Path};
         }
-        if(luid) for(int i=0;i<2;++i) for(Kind kind:{Reserve,ReservePath})
-            wanted[identity(L"reserve "+std::to_wstring(i)+L"|"+std::to_wstring(kind)+L"|"+std::to_wstring(luid))]=
-                {layers()[i],nullptr,kind,0};
         Transaction transaction(handle);
         owner();
         auto present=existing();
@@ -224,63 +205,6 @@ public:
             if(status!=static_cast<DWORD>(FWP_E_SUBLAYER_NOT_FOUND) &&
                status!=static_cast<DWORD>(FWP_E_PROVIDER_NOT_FOUND)) require(status,"remove owner");
         transaction.commit();
-    }
-};
-
-// Per-application routing through FwpmConnectionPolicyAdd0. No driver, and the system
-// routing table stays as it is, so other programs are unaffected.
-// The objects live in a dynamic session. If this process dies they vanish, protected
-// programs fall back to the shared path and the persistent filters above stop them.
-class Steering {
-    HANDLE handle=nullptr;
-public:
-    ~Steering() { stop(); }
-    void swap(Steering &other) { std::swap(handle,other.handle); }
-    void stop() {
-        if(handle) FwpmEngineClose0(handle);
-        handle=nullptr;
-    }
-    void start(const std::vector<catalog::Span> &spans,UINT64 luid) {
-        stop();
-        FWPM_SESSION0 options={};
-        options.flags=FWPM_SESSION_FLAG_DYNAMIC;
-        options.txnWaitTimeoutInMSec=3000;
-        require(FwpmEngineOpen0(nullptr,RPC_C_AUTHN_WINNT,nullptr,&options,&handle),"open steering");
-        try {
-            // Everything but loopback. The loopback flag is not evaluated at this layer and
-            // one policy accepts a single address range, so IPv4 needs one on each side.
-            for(const auto &span:spans) for(int part=0;part<3;++part) {
-                const bool v6=part==2;
-                Image image(span);
-                FWP_BYTE_ARRAY16 first6={},last6={};
-                first6.byteArray16[15]=2;
-                memset(&last6,0xff,sizeof last6);
-                FWP_RANGE0 range={};
-                range.valueLow.type=range.valueHigh.type=v6?FWP_BYTE_ARRAY16_TYPE:FWP_UINT32;
-                if(v6) { range.valueLow.byteArray16=&first6; range.valueHigh.byteArray16=&last6; }
-                else { range.valueLow.uint32=part?0x80000000:0; range.valueHigh.uint32=part?0xffffffff:0x7effffff; }
-                FWPM_FILTER_CONDITION0 c[2]={};
-                image.set(c[0]);
-                c[1].fieldKey=FWPM_CONDITION_IP_REMOTE_ADDRESS;
-                c[1].matchType=FWP_MATCH_RANGE;
-                c[1].conditionValue.type=FWP_RANGE_TYPE;
-                c[1].conditionValue.rangeValue=&range;
-                FWPM_NETWORK_CONNECTION_POLICY_SETTING0 hop={};
-                hop.type=FWP_NETWORK_CONNECTION_POLICY_NEXT_HOP_INTERFACE;
-                hop.value.type=FWP_UINT64;
-                hop.value.uint64=&luid;
-                FWPM_NETWORK_CONNECTION_POLICY_SETTINGS0 settings={1,&hop};
-                wchar_t name[]=L"AI-TUN-Guard";
-                FWPM_PROVIDER_CONTEXT3 context={};
-                context.providerContextKey=identity(L"steer|"+std::to_wstring(GetTickCount64())+L"|"+
-                                                    std::to_wstring(part)+L"|"+span.low);
-                context.displayData.name=name;
-                context.type=FWPM_NETWORK_CONNECTION_POLICY_CONTEXT;
-                context.networkConnectionPolicy=&settings;
-                require(FwpmConnectionPolicyAdd0(handle,&context,v6?FWP_IP_VERSION_V6:FWP_IP_VERSION_V4,
-                                                 0x10000000,2,c,nullptr),"steer");
-            }
-        } catch(...) { stop(); throw; }
     }
 };
 

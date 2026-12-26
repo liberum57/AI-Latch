@@ -10,7 +10,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("AI-TUN-Guard")]
 [assembly: AssemblyProduct("AI-TUN-Guard")]
-[assembly: AssemblyVersion("0.2.0.0")]
+[assembly: AssemblyVersion("0.3.0.0")]
 
 // Opened on demand. Closing it changes nothing: protection lives in the service.
 class MainWindow : Form {
@@ -120,15 +120,14 @@ class MainWindow : Form {
         switch(state.Kind) {
         case Kind.Protected:
             title=T("保护中","Protected");
-            about=T("AI 应用只能经专用代理入口联网。代理断开时自动停网，不会改走直连。",
-                    "AI applications can only use the dedicated proxy entry. If the proxy stops, they go offline instead of connecting directly.");
+            about=T("AI 应用只能经 Clash 的虚拟网卡联网，Clash 退出或崩溃时自动停网。请勿把 Clash 切到 Direct（直连）模式，那时 Clash 会直接发出流量。",
+                    "AI applications can only use the Clash virtual adapter and go offline if Clash stops. Do not switch Clash to Direct mode: Clash itself would then send traffic directly.");
             break;
         case Kind.Waiting:
-            title=T("已阻断，等待代理入口","Blocked, waiting for the proxy entry");
-            about=T("AI 应用目前离线，其他软件不受影响。启动代理后会自动恢复。首次使用需要在 Clash Verge 中加入专用入口。",
-                    "AI applications are offline. Other software is unaffected. They reconnect once the proxy runs. On first use, add the dedicated entry to Clash Verge.");
+            title=T("已阻断，等待 Clash","Blocked, waiting for Clash");
+            about=T("AI 应用目前离线，其他软件不受影响。请打开 Clash Verge，并启用 Tun Mode（虚拟网卡模式），之后会自动恢复。",
+                    "AI applications are offline. Other software is unaffected. Open Clash Verge and turn on Tun Mode. They reconnect automatically.");
             color=Amber;
-            main=T("设置代理入口","Set up the entry");
             break;
         case Kind.Stopped:
             title=T("后台服务未运行","Background service is not running");
@@ -196,7 +195,6 @@ class MainWindow : Form {
         Reload();
     }
     void Primary() {
-        if(state.Kind==Kind.Waiting) { Entry(); return; }
         if(state.Kind==Kind.Missing) Do("--install",T("安装完成。","Installed."));
         else Do("--repair",T("修复完成。","Repaired."));
     }
@@ -211,20 +209,6 @@ class MainWindow : Form {
         if(Ask(T("卸载后，AI 应用将不再受限，可能直接联网。确定卸载？",
                  "After removal, AI applications are no longer restricted and may connect directly. Uninstall?")))
             Do("--uninstall",T("已卸载。","Uninstalled."));
-    }
-    void Entry() {
-        string script;
-        using(var data=Assembly.GetExecutingAssembly().GetManifestResourceStream("entry"))
-        using(var reader=new StreamReader(data)) script=reader.ReadToEnd();
-        // The previous edition only lets a few fixed source addresses through.
-        string call="addGuardEntry(config"+(Setup.LegacyPresent?", undefined, \"172.19.0.1/30\"":"")+")";
-        Clipboard.SetText(script+"\r\nfunction main(config, profileName) {\r\n  return "+call+";\r\n}\r\n");
-        MessageBox.Show(this,T(
-            "入口脚本已复制。\n\n1. 打开 Clash Verge，进入 Profiles（订阅）。\n2. 右键 Global Extend Script（全局扩展脚本），选择 Edit File（编辑文件）。\n"+
-            "3. 粘贴并保存，然后重新激活当前订阅。\n\n如果你已有自己的脚本，请保留原 main 函数，只在它返回前加入 config = "+call+"。",
-            "The entry script was copied.\n\n1. Open Clash Verge and go to Profiles.\n2. Right-click Global Extend Script and choose Edit File.\n"+
-            "3. Paste, save, then reactivate your profile.\n\nIf you already have a script, keep its main function and add config = "+call+" before it returns."),
-            "AI-TUN-Guard",MessageBoxButtons.OK,MessageBoxIcon.Information);
     }
     [STAThread]
     static int Main(string[] args) {

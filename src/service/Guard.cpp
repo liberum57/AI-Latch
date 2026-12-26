@@ -1,6 +1,6 @@
 // AI-TUN-Guard background service. One small process, driven by Windows events.
 #include "Filters.h"
-#include "Entry.h"
+#include "Tunnel.h"
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -10,7 +10,7 @@
 namespace {
 constexpr wchar_t Service[]=L"AITunGuard";
 constexpr wchar_t Title[]=L"AI-TUN-Guard";
-constexpr char Version[]="0.2.0";
+constexpr char Version[]="0.3.0";
 SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;
@@ -22,37 +22,10 @@ std::wstring self() {
     return std::wstring(path.data(),n);
 }
 std::wstring folder(const std::wstring &file) { return file.substr(0,file.find_last_of(L'\\')+1); }
-std::wstring system(const wchar_t *file) {
-    wchar_t dir[MAX_PATH]={};
-    GetSystemDirectoryW(dir,MAX_PATH);
-    return std::wstring(dir)+L"\\"+file;
-}
-DWORD execute(const std::wstring &file,const std::wstring &arguments) {
-    std::wstring line=L"\""+file+L"\" "+arguments;
-    STARTUPINFOW start={sizeof start};
-    PROCESS_INFORMATION child={};
-    if(!CreateProcessW(file.c_str(),&line[0],nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&start,&child))
-        return GetLastError();
-    DWORD code=ERROR_TIMEOUT;
-    if(WaitForSingleObject(child.hProcess,15000)==WAIT_OBJECT_0) GetExitCodeProcess(child.hProcess,&code);
-    CloseHandle(child.hThread);
-    CloseHandle(child.hProcess);
-    return code;
-}
-// Windows accepts connection policies but ignores them unless this option is on.
-// "active" keeps the change out of the stored configuration: a reboot clears it.
-void routePolicies(bool on) {
-    for(const wchar_t *family:{L"ipv4",L"ipv6"}) {
-        DWORD code=execute(system(L"netsh.exe"),std::wstring(L"interface ")+family+
-            L" set global routepolicies="+(on?L"enabled":L"disabled")+L" store=active");
-        if(on) filters::require(code,"route policies");
-    }
-}
 
 struct Report {
     std::string state="starting",problem;
     int filters=0,repairs=0,spans[catalog::AppCount]={};
-    size_t ports=0;
     long long changed=0;
 };
 // Readable by everyone, writable only by administrators and the service.
@@ -61,9 +34,9 @@ void publish(const Report &r) {
     static std::string last;
     char body[640];
     int n=snprintf(body,sizeof body,
-        "{\"version\":\"%s\",\"state\":\"%s\",\"filters\":%d,\"repairs\":%d,\"proxyPorts\":%zu,"
+        "{\"version\":\"%s\",\"state\":\"%s\",\"filters\":%d,\"repairs\":%d,"
         "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"problem\":\"%s\"}\n",
-        Version,r.state.c_str(),r.filters,r.repairs,r.ports,r.spans[0],r.spans[1],r.spans[2],r.spans[3],
+        Version,r.state.c_str(),r.filters,r.repairs,r.spans[0],r.spans[1],r.spans[2],r.spans[3],
         r.changed,r.problem.c_str());
     if(n<=0 || n>=static_cast<int>(sizeof body) || last==body) return;
     std::wstring file=folder(self())+L"status.json",fresh=file+L".new";
@@ -77,10 +50,8 @@ void publish(const Report &r) {
 
 class Worker {
     std::unique_ptr<filters::Engine> engine;
-    filters::Steering steering;
     std::vector<catalog::Span> spans;
-    std::set<UINT16> known;
-    UINT64 steered=0;
+    UINT64 current=0;
     ULONGLONG scanned=0;
     bool settled=false;
     HANDLE changes=nullptr;
@@ -95,14 +66,12 @@ class Worker {
         FwpmFilterSubscribeChanges0(engine->raw(),&want,removed,nullptr,&changes);
     }
 public:
-    // One idempotent pass. The fence for an adapter admits nothing but that adapter, so it
-    // is safe to set before the route exists, and open connections survive a restart.
+    // One idempotent pass. Rules that are already right stay, so open connections survive.
     void pass() {
         try {
             if(!engine) connect();
             bool rescanned=false;
-            const bool due=spans.empty() || GetTickCount64()-scanned>=300000;
-            if(due) {
+            if(spans.empty() || GetTickCount64()-scanned>=300000) {
                 auto fresh=catalog::discover();
                 if(fresh.empty()) throw filters::Failure("empty catalog",ERROR_NOT_FOUND);
                 rescanned=fresh.size()!=spans.size() || !std::equal(fresh.begin(),fresh.end(),spans.begin(),
@@ -112,40 +81,18 @@ public:
                 for(int &n:report.spans) n=0;
                 for(const auto &s:spans) ++report.spans[s.app];
             }
-            const UINT64 luid=entry::find();
-            const auto ports=entry::proxyPorts();
-            if(luid!=steered) {
-                steering.stop();
-                steered=0;
-                settled=false;
-            }
-            const auto change=engine->apply(spans,luid,ports);
-            if(luid) {
-                filters::require(entry::isolate(luid),"isolate entry");
-                // Repeated now and then: when something turns the option off, protected
-                // applications go offline without any error to react to.
-                if(due || !steered) routePolicies(true);
-                if(!steered || rescanned) {
-                    // A newly found location joins without interrupting open connections.
-                    filters::Steering next;
-                    next.start(spans,luid);
-                    steering.swap(next);
-                }
-                steered=luid;
-            }
+            const UINT64 luid=tunnel::find();
+            const auto change=engine->apply(spans,luid);
             // Anything we had to restore after a settled pass was changed by someone else.
-            if(settled && !rescanned && ports==known && change.added) ++report.repairs;
-            known=ports;
+            if(settled && !rescanned && luid==current && change.added) ++report.repairs;
+            current=luid;
             settled=true;
             report.filters=change.total;
-            report.ports=ports.size();
-            std::string state=steered?"protected":"waiting";
+            std::string state=luid?"protected":"waiting";
             if(state!=report.state) { report.state=state; report.changed=static_cast<long long>(time(nullptr)); }
             report.problem.clear();
         } catch(const filters::Failure &e) {
-            // Persistent filters stay as they are. Withdraw the route, then start over.
-            steering.stop();
-            steered=0;
+            // Persistent filters stay as they are. Start over with a new connection.
             settled=false;
             engine.reset();
             changes=nullptr;
@@ -257,7 +204,7 @@ bool begin(SC_HANDLE service,const std::wstring &dir) {
 void configure(SC_HANDLE service,const std::wstring &command) {
     last(ChangeServiceConfigW(service,SERVICE_WIN32_OWN_PROCESS,SERVICE_AUTO_START,SERVICE_ERROR_NORMAL,command.c_str(),
                               nullptr,nullptr,L"BFE\0nsi\0",L"LocalSystem",nullptr,nullptr)!=0,"update service");
-    wchar_t about[]=L"Keeps selected AI applications offline unless they use the dedicated proxy entry.";
+    wchar_t about[]=L"Keeps selected AI applications offline unless they use the adapter of the local proxy core.";
     SERVICE_DESCRIPTIONW description={about};
     ChangeServiceConfig2W(service,SERVICE_CONFIG_DESCRIPTION,&description);
     SC_ACTION restart[3]={{SC_ACTION_RESTART,1000},{SC_ACTION_RESTART,3000},{SC_ACTION_RESTART,10000}};
@@ -300,7 +247,6 @@ void uninstall() {
     Handle service(OpenServiceW(manager,Service,SERVICE_ALL_ACCESS));
     if(service.h) { halt(service); last(DeleteService(service)!=0,"delete service"); }
     filters::Engine().remove();
-    routePolicies(false);
     RegDeleteKeyExW(HKEY_LOCAL_MACHINE,(std::wstring(Windows)+L"\\Uninstall\\AITunGuard").c_str(),KEY_WOW64_64KEY,0);
     DeleteFileW((setting(std::wstring(Windows)+L"\\Explorer\\Shell Folders",L"Common Programs")+L"\\AI-TUN-Guard.lnk").c_str());
     clear(target());
@@ -357,7 +303,7 @@ int plan(int programs,wchar_t **program) {
     int count[catalog::AppCount]={};
     for(const auto &s:spans) ++count[s.app];
     for(int i=0;i<catalog::AppCount;++i) printf("%ls: %d ranges\n",catalog::Names[i],count[i]);
-    printf("Dedicated entry: %s, proxy ports: %zu\n",entry::find()?"present":"absent",entry::proxyPorts().size());
+    printf("Proxy adapter: %s\n",tunnel::find()?"present":"absent");
     int missing=0;
     for(int i=0;i<programs;++i) if(catalog::find(spans,catalog::resolve(program[i]))<0) {
         printf("NOT COVERED: %ls\n",program[i]);

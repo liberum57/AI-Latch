@@ -18,13 +18,12 @@ def exact(s, count):
     return data
 
 
-def check(client, family, kind, ordinary=False):
-    endpoint = other if ordinary else server
+def check(client, family, kind):
     ip = ipaddress.ip_address("192.0.2.42" if family == "4" else "2001:db8:42::42")
     addr = bytes([1 if family == "4" else 4]) + ip.packed + (38659).to_bytes(2, "big")
     with subprocess.Popen([str(ROOT/client), "plain", kind, family]) as p:
         try:
-            with endpoint.accept()[0] as peer:
+            with server.accept()[0] as peer:
                 peer.settimeout(6)
                 if exact(peer, 1) != b"\x05":
                     raise RuntimeError("Not SOCKS5")
@@ -32,20 +31,19 @@ def check(client, family, kind, ordinary=False):
                 peer.sendall(b"\x05\x00")
                 head = exact(peer, 4)
                 address = exact(peer, {1: 4, 4: 16}[head[3]] + 2)
-                peer.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + endpoint.getsockname()[1].to_bytes(2, "big"))
+                peer.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + UP[1].to_bytes(2, "big"))
                 if kind == "tcp":
                     if head[:3] != b"\x05\x01\x00" or head[3:] + address != addr or exact(peer, 1) != b"G":
                         raise RuntimeError("Wrong tunnel target or payload")
                     peer.sendall(b"R")
                 else:
-                    channel = other_udp if ordinary else relay
-                    packet, sender = channel.recvfrom(512)
+                    packet, sender = relay.recvfrom(512)
                     if head[:3] != b"\x05\x03\x00" or packet != b"\0\0\0" + addr + b"G":
                         raise RuntimeError("Wrong UDP target or payload")
-                    channel.sendto(packet[:-1] + b"R", sender)
+                    relay.sendto(packet[:-1] + b"R", sender)
                 if p.wait(timeout=8):
                     raise RuntimeError("Client did not receive reply")
-                print("Round trip", client, kind, family, "ordinary" if ordinary else "pinned", flush=True)
+                print("Round trip", client, kind, family, flush=True)
         finally:
             if p.poll() is None:
                 p.kill()
@@ -53,14 +51,13 @@ def check(client, family, kind, ordinary=False):
 
 def denied(client, kind):
     # Never accept a timeout at the policy boundary as sufficient evidence:
-    # both SOCKS endpoints must remain quiet, and the client must fail.
+    # the SOCKS endpoint must remain quiet, and the client must fail.
     with subprocess.Popen([str(ROOT/client), "plain", kind, "4"],
                           stderr=subprocess.DEVNULL) as proc:
         try:
-            hit = select.select([server, other, relay, other_udp], [], [], 6)[0]
+            hit = select.select([server, relay], [], [], 6)[0]
             if hit:
-                raise RuntimeError("Unexpected fallback reached an upstream: " +
-                                   ("shared" if hit[0] in (other, other_udp) else "dedicated"))
+                raise RuntimeError("Unexpectedly reached the upstream")
             if proc.wait(timeout=8) == 0:
                 raise RuntimeError("Unexpected success")
         finally:

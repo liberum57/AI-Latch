@@ -3,9 +3,8 @@
 param([Parameter(Mandatory)][string]$OutDir, [string]$Service)
 $ErrorActionPreference = 'Stop'
 $out = [IO.Directory]::CreateDirectory($OutDir).FullName
-$entry = Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'integrations\clash-verge.js'
 $options = @('/nologo', "/out:$out\AI-TUN-Guard.exe", '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror',
-    '/utf8output', '/codepage:65001', "/win32manifest:$PSScriptRoot\App.manifest", "/resource:$entry,entry",
+    '/utf8output', '/codepage:65001', "/win32manifest:$PSScriptRoot\App.manifest",
     '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.ServiceProcess.dll', '/r:System.Web.Extensions.dll',
     '/r:System.Core.dll', '/r:Microsoft.CSharp.dll')
 if ($Service) { $options += "/resource:$((Resolve-Path $Service).Path),service" }

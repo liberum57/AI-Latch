@@ -4,12 +4,11 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
-import time
 
 from Core import prepare, ROOT
 from Product import APP, CLIENT, INSTALLED, gone, guard, retry, status, until
-import Steer
-from Steer import case
+import Common
+from Common import case, expect, finish, rules, upstreams
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 MENU = Path(os.environ["ProgramData"]) / "Microsoft/Windows/Start Menu/Programs/AI-TUN-Guard.lnk"
@@ -35,11 +34,6 @@ def registered(expected):
         raise RuntimeError(f"registered {key}, start menu {MENU.exists()}")
 
 
-def expect(value, wanted):
-    if value != wanted:
-        raise RuntimeError(f"{value}, expected {wanted}")
-
-
 def main():
     CLIENT.parent.mkdir(parents=True)
     shutil.copyfile("GuardTestClient.exe", CLIENT)
@@ -56,18 +50,14 @@ def main():
     case("install the package", app, "--install")
     case("registered in Windows", registered, True)
     case("previous edition untouched", lambda: expect(previous_rules(), before))
-    case("no migration without an active entry", app, "--retire-previous", None, 1)
+    case("no migration without a running proxy", app, "--retire-previous", None, 1)
     case("previous edition still untouched", lambda: expect(previous_rules(), before))
 
-    # Both editions at once: the entry must use an address the previous one accepts.
-    # The runner's own virtual switch may already occupy one of them.
-    taken = subprocess.check_output(["ipconfig"], text=True, errors="replace")
-    address = next(f"172.{n}.0.1" for n in (19, 18) if f" 172.{n}." not in taken)
-    core = Steer.core(secrets.token_hex(24), "AI-Guard", "mihomo.exe", address)
+    core = Common.core(secrets.token_hex(24))
     window = subprocess.Popen([str(INSTALLED / "AI-TUN-Guard.exe")])  # stays open during the upgrade
     try:
-        case("entry ready", until, lambda: status().get("state") == "protected", "core to protected", 40)
-        case("both editions active: dedicated entry works", retry, CLIENT)
+        case("proxy adapter noticed", until, lambda: status().get("state") == "protected", "core to protected", 40)
+        case("both editions active: proxy works", retry, CLIENT)
         installed = INSTALLED / "AI-TUN-Guard.exe"
         case("upgrade with the window open", app, "--install")
         case("retire the previous edition", app, "--retire-previous", installed)
@@ -82,7 +72,7 @@ def main():
         case("window kept running", lambda: expect(window.poll(), None))
         case("remove", app, "--uninstall", installed)
         case("nothing registered", registered, False)
-        case("no rules remain", Steer.steer, "expect-none", "-", 0)
+        case("no rules remain", lambda: expect(rules(), 0))
         case("service and files removed", gone)
         case("folder removed", lambda: expect(INSTALLED.exists(), False))
     finally:
@@ -96,9 +86,9 @@ if __name__ == "__main__":
         raise SystemExit("Only for a fresh disposable CI machine")
     prepare()
     shutil.copyfile("GuardLabCore.exe", "mihomo.exe")
-    with Steer.upstreams():
+    with upstreams():
         try:
             main()
         finally:
             guard("uninstall", ok=False)
-    Steer.finish()
+    finish()

@@ -9,20 +9,19 @@ import os
 from pathlib import Path
 import secrets
 import shutil
-import socket
 import subprocess
-import threading
 import time
 
-import Core
+import Common
 import Plain
-import Steer
+from Common import ADAPTER, Wire, case, denied, drain, expect, finish, prepare_v6, results, rules, shell, upstreams, watched
 from Core import ROOT, prepare, switch
-from Steer import case, results
 
 INSTALLED = Path(os.environ["ProgramFiles"]) / "AITunGuard"
 APP = Path(os.environ["LOCALAPPDATA"]) / "Google" / "Gemini"
 CLIENT = APP / "app-1.0" / "GuardTestClient.exe"
+SIBLING = APP.with_name("Gemini 2") / "GuardTestClient.exe"
+CONTROL = ROOT / "Control.exe"
 LATER = APP / "app-2.0.0-beta" / "resources" / "renamed background helper.exe"
 
 
@@ -55,44 +54,8 @@ def pid():
     return next(int(line.split(":")[1]) for line in out.splitlines() if "PID" in line)
 
 
-def loopback(exe, port, allowed):
-    code = subprocess.run([str(exe), "reach", str(port)], timeout=10).returncode
-    if code != (0 if allowed else 1):
-        raise RuntimeError(f"Loopback port {port} returned {code}")
-
-
-class Leak:
-    """Keeps opening protected connections. Anything on the shared upstream is a leak."""
-    def __enter__(self):
-        self.stop, self.hits, self.tries = threading.Event(), 0, 0
-        self.threads = [threading.Thread(target=target) for target in (self.push, self.push, self.push, self.watch)]
-        for thread in self.threads:
-            thread.start()
-        return self
-
-    def push(self):
-        while not self.stop.is_set():
-            proc = subprocess.Popen([str(CLIENT), "plain", "tcp", "4"], stdout=subprocess.DEVNULL)
-            try:
-                proc.wait(timeout=0.4)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            self.tries += 1
-
-    def watch(self):
-        while not self.stop.is_set():
-            for sock in Steer.select.select([Plain.other, Plain.server], [], [], 0.2)[0]:
-                sock.accept()[0].close()
-                self.hits += sock is Plain.other
-
-    def __exit__(self, *_):
-        self.stop.set()
-        for thread in self.threads:
-            thread.join()
-        Steer.drain()
-        print(f"LEAK attempts {self.tries} shared-path hits {self.hits}", flush=True)
-        if self.hits or not self.tries:
-            raise RuntimeError(f"{self.hits} protected connections used the shared path")
+def reachable(exe, port):
+    subprocess.run([str(exe), "reach", str(port)], check=True, timeout=10)
 
 
 def sample(label):
@@ -104,89 +67,106 @@ def sample(label):
                                                      text=True, timeout=40).strip(), flush=True)
 
 
-def flows(name, families=("4", "6"), kinds=("tcp", "udp")):
-    for family in families:
-        for kind in kinds:
-            case(f"{name}: {kind} v{family} uses the dedicated entry", Plain.check, CLIENT, family, kind)
+def flows(name, exe):
+    for family in ("4", "6"):
+        for kind in ("tcp", "udp", "udpto"):
+            case(f"{name}: {kind} v{family} through the proxy", Plain.check, exe, family, kind)
 
 
 def main():
-    CLIENT.parent.mkdir(parents=True)
-    shutil.copyfile("GuardTestClient.exe", CLIENT)
+    wire = Wire()
+    for path in (CLIENT, SIBLING):
+        path.parent.mkdir(parents=True)
+        shutil.copyfile("GuardTestClient.exe", path)
     token = secrets.token_hex(24)
+    case("control: without the product the application connects directly", wire.expect, CLIENT, True)
 
     guard("install")
     case("waits without a proxy core", until, lambda: status().get("state") == "waiting", "first install")
-    case("no proxy: application stays offline", Steer.denied, CLIENT, "tcp")
+    LATER.parent.mkdir(parents=True)
+    shutil.copyfile("GuardTestClient.exe", LATER)  # its rule exists before the file does
+    for label, exe in (("application", CLIENT), ("later version with a new name", LATER)):
+        for kind in ("tcp", "udp", "udpto"):
+            case(f"no proxy: {label} stays offline, {kind}", denied, wire, exe, kind)
     case("no proxy: application loopback works", subprocess.run, [str(CLIENT), "pass"], check=True, timeout=15)
-    case("no proxy: ordinary loopback works", subprocess.run, [str(ROOT / "Control.exe"), "pass"], check=True, timeout=15)
+    case("no proxy: ordinary program connects directly", wire.expect, CONTROL, True)
+    case("no proxy: similar folder name is not restricted", wire.expect, SIBLING, True)
 
-    core = Steer.core(token, "AI-Guard", "mihomo.exe")
+    core = Common.core(token)
     try:
-        case("entry appears", until, lambda: status().get("state") == "protected", "core start to protected", 40)
+        case("proxy adapter noticed", until, lambda: status().get("state") == "protected", "core start to protected", 40)
         if results[-1][1] != "ok":
-            raise RuntimeError("Entry never became ready")  # everything below depends on it
+            raise RuntimeError("The adapter never became ready")  # everything below depends on it
         # The core creates the adapter about two seconds before it accepts traffic.
         case("first connection after the core start", retry, CLIENT)
-        flows("rule mode")
-        case("ordinary program keeps the shared path", Plain.check, "Control.exe", "4", "tcp", ordinary=True)
-        case("ordinary datagrams keep the shared path", Plain.check, "Control.exe", "4", "udp", ordinary=True)
-        case("ordinary program cannot use the entry", Steer.denied, "Control.exe", "tcp-entry")
-        case("ordinary proxy port closed to the application", loopback, CLIENT, 38650, False)
-        case("ordinary proxy port open to others", loopback, ROOT / "Control.exe", 38650, True)
-        LATER.parent.mkdir(parents=True)
-        shutil.copyfile("GuardTestClient.exe", LATER)
-        case("update with a new directory and name", Plain.check, LATER, "4", "tcp")
-        switch(token, "direct")
-        flows("direct mode", families=("4",))
-        switch(token, "rule")
-        case("physical source address refused", Steer.denied, CLIENT, "tcp-bound")
+        prepare_v6()
+        flows("application", CLIENT)
+        flows("ordinary program", CONTROL)
+        case("later version with a new name", Plain.check, LATER, "4", "tcp")
+        case("local proxy port usable by the application", reachable, CLIENT, 38650)
 
-        with_leak("forwarding re-enabled on the entry", lambda: [weaken() for _ in range(6)])
-        case("forwarding repaired: dedicated entry", retry, CLIENT)
+        case("control: an ordinary program can pick the physical address", wire.expect, CONTROL, True, "tcp-bound")
+        case("physical source address refused, tcp", denied, wire, CLIENT, "tcp-bound")
+        case("physical source address refused, udp", denied, wire, CLIENT, "udp-bound")
+        hop = shell(f"(Get-NetRoute -InterfaceAlias {ADAPTER} -DestinationPrefix 192.0.2.0/24).NextHop")
+        shell(f"Remove-NetRoute -InterfaceAlias {ADAPTER} -DestinationPrefix 192.0.2.0/24 -Confirm:$false")
+        case("control: without the proxy route ordinary traffic leaves directly", wire.expect, CONTROL, True)
+        case("control: the adapter address can leave through another adapter", wire.expect, CONTROL, True, "tcp-tunnel")
+        case("proxy route missing: application stays offline", denied, wire, CLIENT)
+        case("proxy route missing: adapter address refused, tcp", denied, wire, CLIENT, "tcp-tunnel")
+        case("proxy route missing: adapter address refused, udp", denied, wire, CLIENT, "udp-tunnel")
+        shell(f"New-NetRoute -InterfaceAlias {ADAPTER} -DestinationPrefix 192.0.2.0/24 -NextHop {hop} "
+              "-RouteMetric 0 -PolicyStore ActiveStore | Out-Null")
+        case("proxy route back", retry, CLIENT)
+
+        switch(token, "direct")
+        case("known limit: in Direct mode the core itself connects directly", wire.expect, CLIENT, True)
+        switch(token, "rule")
+        case("rule mode again", retry, CLIENT)
+
         sample("protected idle")
         old = pid()
         subprocess.run(["taskkill", "/F", "/PID", str(old)], check=True, timeout=10, capture_output=True)
-        with_leak("service killed", lambda: until(lambda: pid() not in (0, old) and status().get("state") == "protected",
-                                                  "service crash to restart"))
-        case("after crash: dedicated entry again", retry, CLIENT)
+        breaking("service killed", wire, lambda: until(
+            lambda: pid() not in (0, old) and status().get("state") == "protected", "service crash to restart"))
+        case("after crash: proxy", retry, CLIENT)
 
         before = status().get("repairs", 0)
-        Steer.steer("drop-product", "-", 0)
+        rules("drop")
         case("deleted rules restored", until, lambda: status().get("repairs", 0) > before, "filter repair")
-        case("every rule is back", until, rules, "all rules")
+        case("every rule is back", until, lambda: rules() == status().get("filters"), "all rules")
         case("a broken version is refused", broken)
-        case("after rollback: dedicated entry", retry, CLIENT)
-        with_leak("upgrade in place", lambda: guard("install"))
+        case("after rollback: proxy", retry, CLIENT)
+        breaking("upgrade in place", wire, lambda: guard("install"))
         case("after upgrade: protected", until, lambda: status().get("state") == "protected", "upgrade to protected")
-        case("after upgrade: dedicated entry", retry, CLIENT)
-    finally:
-        core.terminate()
-        core.wait(timeout=10)
-    case("core exit noticed", until, lambda: status().get("state") == "waiting", "core exit to waiting")
-    case("core exit: application stays offline", Steer.denied, CLIENT, "tcp")
-    core = Steer.core(token, "AI-Guard", "mihomo.exe")
-    try:
+        case("after upgrade: proxy", retry, CLIENT)
+
+        breaking("core killed", wire, lambda: (core.kill(), core.wait(timeout=10)))
+        case("core exit noticed", until, lambda: status().get("state") == "waiting", "core exit to waiting")
+        case("core exit: application stays offline", denied, wire, CLIENT)
+        case("core exit: ordinary program connects directly", wire.expect, CONTROL, True)
+
+        core = Common.core(token)
         case("core restart noticed", until, lambda: status().get("state") == "protected", "core restart to protected", 40)
-        case("core restart: dedicated entry", retry, CLIENT)
+        case("core restart: proxy", retry, CLIENT)
         subprocess.run(["sc.exe", "stop", "AITunGuard"], check=True, timeout=20, capture_output=True)
         time.sleep(1)
-        case("stopped service still blocks", Steer.denied, CLIENT, "tcp")
+        case("service stopped: proxy still works", retry, CLIENT)
+        breaking("core killed while the service is stopped", wire, lambda: (core.kill(), core.wait(timeout=10)))
+        case("service and core stopped: application stays offline", denied, wire, CLIENT)
+        core = Common.core(token)
         guard("repair")
-        case("repair starts it again", until, lambda: status().get("state") == "protected", "repair")
+        case("repair starts it again", until, lambda: status().get("state") == "protected", "repair", 40)
+        case("after repair: proxy", retry, CLIENT)
         guard("uninstall")
-        case("uninstall restores the shared path", Plain.check, CLIENT, "4", "tcp", ordinary=True)
-        case("uninstall leaves no rules", Steer.steer, "expect-none", "-", 0)
+        case("uninstall leaves no rules", lambda: expect(rules(), 0))
         case("uninstall removes the service", gone)
+        case("after removal: Clash works as before", retry, CLIENT)
         guard("uninstall")
     finally:
-        core.terminate()
+        core.kill()
         core.wait(timeout=10)
-
-
-def rules():
-    out = subprocess.run([str(ROOT / "Steer.exe"), "expect-none", "-", "0"], capture_output=True, text=True, timeout=15).stdout
-    return int(out.split()[-1]) == status().get("filters")
+    case("everything removed: the application connects directly again", wire.expect, CLIENT, True)
 
 
 def broken():
@@ -198,19 +178,13 @@ def broken():
         raise RuntimeError("The broken version stayed installed")
 
 
-def weaken():
-    """What the core does whenever it rebuilds its adapter."""
-    Steer.shell("Get-NetIPInterface -InterfaceAlias AI-Guard -AddressFamily IPv4 | "
-                "Set-NetIPInterface -Forwarding Enabled -WeakHostSend Enabled -PolicyStore ActiveStore")
-
-
-def with_leak(name, action):
+def breaking(name, wire, action):
+    """The upstream answers nobody here. Only the physical adapter matters."""
     def body():
-        with Leak():
-            time.sleep(1)
+        with watched(name, wire, lambda _: [str(CLIENT), "plain", "tcp", "4"]):
             action()
-            time.sleep(2)
-    case(f"{name}: no shared-path connection", body)
+        drain()
+    case(f"{name}: nothing escapes", body)
 
 
 def retry(client):
@@ -218,7 +192,7 @@ def retry(client):
         try:
             return Plain.check(client, "4", "tcp")
         except Exception:  # noqa: BLE001 - only the final state matters here
-            Steer.drain()
+            drain()
             if attempt == 3:
                 raise
 
@@ -235,9 +209,9 @@ if __name__ == "__main__":
         raise SystemExit("Only for a fresh disposable CI machine")
     prepare()
     shutil.copyfile("GuardLabCore.exe", "mihomo.exe")
-    with Steer.upstreams():
+    with upstreams():
         try:
             main()
         finally:
             guard("uninstall", ok=False)
-    Steer.finish()
+    finish()
