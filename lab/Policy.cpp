@@ -23,12 +23,13 @@ struct Session {
         if (engine) FwpmEngineClose0(engine);
         if (app) FwpmFreeMemory0(reinterpret_cast<void**>(&app));
     }
-    void open(bool dynamic) {
+    void open(bool dynamic, bool next) {
         wchar_t file[MAX_PATH] = {};
         DWORD n = GetModuleFileNameW(nullptr, file, MAX_PATH);
         if (!n || n >= MAX_PATH) throw std::runtime_error("Unexpected path");
         std::wstring dir(file);
         dir.resize(dir.find_last_of(L'\\')+1);
+        if (next) dir += L"vNext\\";
         check(FwpmGetAppIdFromFileName0((dir + L"GuardTestClient.exe").c_str(), &app));
         FWPM_SESSION0 session = {};
         session.flags = dynamic ? FWPM_SESSION_FLAG_DYNAMIC : 0;
@@ -55,7 +56,7 @@ struct Session {
         rule.subLayerKey = FWPM_SUBLAYER_UNIVERSAL;
         rule.action.type = FWP_ACTION_BLOCK;
         rule.weight.type = FWP_EMPTY;
-        rule.numFilterConditions = 2;
+        rule.numFilterConditions = trusted ? 2 : 1;
         rule.filterCondition = c;
         check(FwpmFilterAdd0(engine, &rule, nullptr, nullptr));
     }
@@ -70,12 +71,23 @@ int wmain(int argc, wchar_t **argv) {
         Session s;
         const std::wstring kind(argv[3]);
         const bool transient = kind == L"dynamic";
-        s.open(transient);
+        s.open(transient, kind == L"refresh");
         GUID v4 = {0x22f01eaa,0x185a,0x469e,{0x8a,0x89,0x14,0x20,0x25,0x51,0x7a,0x31}};
         GUID v6 = v4;
         v6.Data4[7]++;
+        GUID next4 = v4, next6 = v6;
+        next4.Data4[7] += 2;
+        next6.Data4[7] += 2;
+        if (kind == L"refresh") {
+            check(FwpmTransactionBegin0(s.engine, 0));
+            // No verified interface during migration. Keep the old pair until validation.
+            s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V4, 0, &next4);
+            s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V6, 0, &next6);
+            check(FwpmTransactionCommit0(s.engine));
+            return 0;
+        }
         if (kind == L"cleanup") {
-            for (auto key : {v4, v6}) {
+            for (auto key : {v4, v6, next4, next6}) {
                 DWORD status = FwpmFilterDeleteByKey0(s.engine, &key);
                 if (status != ERROR_SUCCESS && status != static_cast<DWORD>(FWP_E_FILTER_NOT_FOUND))
                     check(status);

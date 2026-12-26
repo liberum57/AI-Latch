@@ -50,8 +50,24 @@ try {
         Write-Host "After controller exit: $scenario"
         if ($scenario -eq 'persistent') {
             Test-PathPolicy block
+            # Same path after file replacement vs. an upgrade into a new version directory.
+            Copy-Item Control.exe GuardTestClient.exe -Force
+            Write-Host 'Replaced binary at original path'
+            Test-PathPolicy block
+            New-Item -ItemType Directory vNext | Out-Null
+            Copy-Item GuardTestClient.exe vNext
+            Write-Host 'New path before policy refresh: expected uncovered control'
+            & .\vNext\GuardTestClient.exe pass
+            if ($LASTEXITCODE) { throw 'Update control did not behave as expected' }
+            & .\Policy.exe 0 none refresh
+            if ($LASTEXITCODE) { throw 'Failed to protect new version' }
+            & .\vNext\GuardTestClient.exe block
+            if ($LASTEXITCODE) { throw 'New version was not covered after refresh' }
+            Test-PathPolicy block
             & .\Policy.exe 0 none cleanup
             if ($LASTEXITCODE) { throw 'Filter cleanup failed' }
+            & .\vNext\GuardTestClient.exe pass
+            if ($LASTEXITCODE) { throw 'New path remained blocked after cleanup' }
         }
         Test-PathPolicy pass
     }
