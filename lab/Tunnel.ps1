@@ -30,7 +30,16 @@ function Start-Helper($Name, $Arguments) {
     return $proc
 }
 function Set-LabPeer($Index) {
-    $adapter = Get-NetAdapter -InterfaceIndex $Index
+    # Windows CIM may still enumerate the just-released adapter (ERROR_KEY_DELETED).
+    for ($attempt=0; $attempt -lt 8; $attempt++) {
+        try {
+            $adapter = Get-NetAdapter -InterfaceIndex $Index -ErrorAction Stop
+            break
+        } catch {
+            if ($attempt -eq 7 -or $_.FullyQualifiedErrorId -notmatch 'Error 1018,') { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
     if ($adapter.Name -notmatch '^GuardLab[a-f0-9]{8}$') { throw 'Unrecognized lab device' }
     New-NetIPAddress -InterfaceIndex $Index -IPAddress '192.0.2.1' -PrefixLength 30 -PolicyStore ActiveStore | Out-Null
     New-NetIPAddress -InterfaceIndex $Index -IPAddress '2001:db8:1::1' -PrefixLength 64 -PolicyStore ActiveStore | Out-Null

@@ -1,4 +1,6 @@
 """Hosted CI only. No real subscriptions, TUN, system proxy or public targets."""
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import contextlib
 import hashlib
 import http.client
@@ -36,10 +38,10 @@ def prepare():
         Path("GuardLabCore.exe").write_bytes(z.read(exe))
 
 
-def probe(target, expected):
+def probe(target, expected, entrance=IN):
     host, port = target
     authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    with socket.create_connection(IN, timeout=4) as client:
+    with socket.create_connection(entrance, timeout=6) as client:
         client.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\nprobe".encode())
         ready, _, _ = select.select([client, *listeners.values()], [], [], 6)
         # Mihomo may acknowledge CONNECT before dialing, so observe the actual sink.
@@ -94,7 +96,7 @@ def policy(kind):
 
 @contextlib.contextmanager
 def flow(name, kind):
-    with subprocess.Popen([str(ROOT / name), "stream", kind], stdin=subprocess.PIPE) as proc:
+    with subprocess.Popen([str(ROOT / name), "stream", kind], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
             if kind == "udp":
                 yield proc, udp
@@ -126,6 +128,8 @@ def marker(pair, byte, expect):
     proc, peer = pair
     proc.stdin.write(byte + b"\n")
     proc.stdin.flush()
+    if proc.stdout.readline().strip() != b"attempted " + byte:
+        raise RuntimeError("Missing send confirmation")
     peer.settimeout(4 if expect else 1.2)
     try:
         data = peer.recv(10)
@@ -134,6 +138,48 @@ def marker(pair, byte, expect):
     print("marker", byte, "received", data, flush=True)
     if data != (byte if expect else b"") or proc.poll() is not None:
         raise RuntimeError("Unexpected established-flow delivery")
+
+
+def monitor(token, ready):
+    # Independent reader. No notification from switch(). Timeouts fail the test.
+    deadline = time.perf_counter() + 8
+    while time.perf_counter() < deadline:
+        conn = http.client.HTTPConnection("127.0.0.1", 38653, timeout=2)
+        try:
+            conn.request("GET", "/configs", headers={"Authorization": "Bearer " + token})
+            mode = json.load(conn.getresponse())["mode"]
+        finally:
+            conn.close()
+        if mode == "direct":
+            seen = time.perf_counter()
+            policy("hold")
+            return seen, time.perf_counter()
+        if mode != "rule":
+            raise RuntimeError("Unrecognized lab mode")
+        ready.set()
+        time.sleep(0.25)
+    raise RuntimeError("Direct mode not detected")
+
+
+def latency(token, delay):
+    client = "GuardTestClient.exe"
+    policy("pin")
+    with ThreadPoolExecutor(max_workers=1) as pool, flow(client, "pin") as existing:
+        marker(existing, b"N", True)
+        ready = threading.Event()
+        event = pool.submit(monitor, token, ready)
+        if not ready.wait(3):
+            raise RuntimeError("No baseline")
+        time.sleep(delay)
+        start = time.perf_counter()
+        switch(token, "direct")
+        seen, held = event.result(timeout=10)
+        print("LAB ms request-to-detection %.2f detection-to-hold %.2f total %.2f" %
+                  ((seen-start)*1000, (held-seen)*1000, (held-start)*1000), flush=True)
+        ingress(client, "block")
+        marker(existing, b"O", False)
+        switch(token, "rule")
+    policy("cleanup")
 
 
 def continuous(token):
@@ -168,6 +214,20 @@ def continuous(token):
                 marker(ordinary, b"M", True)
     policy("cleanup")
     switch(token, "rule")
+
+
+def upstream_failure(token):
+    # Deliberately close only the mock upstream on the disposable test host.
+    switch(token, "direct")
+    listeners.pop(UP).close()
+    try:
+        probe(TARGETS[0], None, ("127.0.0.1", 38654))
+        probe(TARGETS[0], TARGETS[0])
+    finally:
+        listeners[UP] = socket.create_server(UP)
+    probe(TARGETS[0], UP, ("127.0.0.1", 38654))
+    switch(token, "rule")
+    print("Pinned upstream outage and recovery passed")
 
 
 def shared(token):
@@ -221,8 +281,11 @@ rules:
         else:
             raise RuntimeError("Core failed to listen")
         if shared_test:
+            for delay in [0, 0.08, 0.17]:
+                latency(token, delay)
             continuous(token)
             shared(token)
+            upstream_failure(token)
             return
         for current in (["rule", "direct", "rule"] if mode == "rule" else [mode]):
             switch(token, current)

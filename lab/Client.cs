@@ -73,8 +73,11 @@ class Client {
                 try {
                     if(s.Send(System.Text.Encoding.ASCII.GetBytes(cmd))!=cmd.Length) return 4;
                 } catch(SocketException e) {
-                    Console.WriteLine("socket {0}",e.SocketErrorCode);
+                    if(e.SocketErrorCode!=SocketError.AccessDenied && e.SocketErrorCode!=SocketError.ConnectionReset &&
+                       e.SocketErrorCode!=SocketError.ConnectionAborted && e.SocketErrorCode!=SocketError.Shutdown)
+                        throw;
                 }
+                Console.WriteLine("attempted "+cmd);
             }
             return 0;
         }
