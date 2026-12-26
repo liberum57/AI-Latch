@@ -111,6 +111,12 @@ class MainWindow : Form {
     }
     static readonly bool Supported=Convert.ToInt32(Registry.GetValue(
         @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion","CurrentBuildNumber","0"))>=26100;
+    static readonly Version Current=Assembly.GetExecutingAssembly().GetName().Version;
+    bool Newer { get {
+        Version installed;
+        return state.Kind!=Kind.Missing && Version.TryParse(state.Version,out installed) &&
+            new Version(Current.Major,Current.Minor,Current.Build)>installed;
+    } }
     static void Set(Control c,string text) { if(c.Text!=text) c.Text=text; }
 
     void Draw() {
@@ -151,6 +157,8 @@ class MainWindow : Form {
             main=T("安装","Install");
             break;
         }
+        // Opened from a newer package. Updating replaces a damaged version as well, so it comes first.
+        if(Newer) main=T("更新到 "+Current.ToString(3),"Update to "+Current.ToString(3));
         if(Setup.LegacyPresent && state.Kind==Kind.Protected) second=T("停用旧版","Retire the previous edition");
         else if(Setup.LegacySaved) second=T("恢复旧版","Restore the previous edition");
         Set(headline,busy?T("正在处理…","Working…"):title);
@@ -196,6 +204,7 @@ class MainWindow : Form {
     }
     void Primary() {
         if(state.Kind==Kind.Missing) Do("--install",T("安装完成。","Installed."));
+        else if(Newer) Do("--install",T("更新完成。","Updated."));
         else Do("--repair",T("修复完成。","Repaired."));
     }
     void Secondary() {

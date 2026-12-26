@@ -1,4 +1,7 @@
 """The packaged single file: install, live beside the previous edition, migrate, go back, remove."""
+import ctypes
+from ctypes import wintypes
+import json
 import os
 from pathlib import Path
 import secrets
@@ -6,7 +9,7 @@ import shutil
 import subprocess
 
 from Core import prepare, ROOT
-from Product import APP, CLIENT, INSTALLED, gone, guard, retry, status, until
+from Product import APP, CLIENT, INSTALLED, gone, guard, pid, retry, status, until
 import Common
 from Common import case, expect, finish, rules, upstreams
 
@@ -21,6 +24,54 @@ def app(command, program=None, code=0):
     print("APP", command, done, note.read_text("utf8").strip() if note.exists() else "", flush=True)
     if done != code:
         raise RuntimeError(f"{command} returned {done}")
+
+
+def buttons(process):
+    """Visible controls of a program's window, by text."""
+    user, found = ctypes.WinDLL("user32"), {}
+    kind = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def text(handle):
+        out = ctypes.create_unicode_buffer(512)
+        user.GetWindowTextW(handle, out, 512)
+        return out.value
+
+    @kind
+    def child(handle, _):
+        if user.IsWindowVisible(handle):
+            found[text(handle)] = handle
+        return True
+
+    @kind
+    def top(handle, _):
+        owner = wintypes.DWORD()
+        user.GetWindowThreadProcessId(handle, ctypes.byref(owner))
+        if owner.value == process.pid and user.IsWindowVisible(handle):
+            user.EnumChildWindows(handle, child, 0)
+        return True
+
+    user.EnumWindows(top, 0)
+    return found
+
+
+def update_button(same):
+    """A newer package offers the update in its window, and one click performs it."""
+    until(lambda: "Uninstall" in buttons(same), "window of the installed version")
+    if any(text.startswith("Update to") for text in buttons(same)):
+        raise RuntimeError("Offers an update to the same version")
+    version, old = status()["version"], pid()
+    file = INSTALLED / "status.json"
+    file.write_text(json.dumps({**status(), "version": "0.2.9"}), "utf8")  # as an older service would report
+    package = subprocess.Popen([str(ROOT / "AI-TUN-Guard.exe")])
+    try:
+        until(lambda: f"Update to {version}" in buttons(package), "update button")
+        ctypes.WinDLL("user32").PostMessageW(wintypes.HWND(buttons(package)[f"Update to {version}"]), 0x00F5, 0, 0)
+        until(lambda: pid() not in (0, old) and status().get("version") == version
+              and status().get("state") == "protected", "click to updated", 60)
+        until(lambda: any("Updated." in text for text in buttons(package)), "message")
+        expect(any(text.startswith("Update to") for text in buttons(package)), False)
+    finally:
+        package.kill()
 
 
 def previous_rules():
@@ -60,6 +111,9 @@ def main():
         case("both editions active: proxy works", retry, CLIENT)
         installed = INSTALLED / "AI-TUN-Guard.exe"
         case("upgrade with the window open", app, "--install")
+        case("after the upgrade: protected", until, lambda: status().get("state") == "protected", "upgrade to protected")
+        case("a newer package updates with one click", update_button, window)
+        case("after the update: proxy works", retry, CLIENT)
         case("retire the previous edition", app, "--retire-previous", installed)
         case("previous rules are gone", lambda: expect(previous_rules(), 0))
         case("still protected", retry, CLIENT)
