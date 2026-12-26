@@ -4,7 +4,7 @@
 
 [中文](README.md) · [Architecture (Chinese)](docs/ARCHITECTURE.md) · [Validation (Chinese)](docs/VALIDATION.md)
 
-> 0.3.0 is a test release. It passes automated checks on disposable Windows machines. It has not been validated with the real applications, real proxy nodes or a daily-use computer.
+> 0.3.1 is a test release. It passes automated checks on disposable Windows machines. It has not been validated with the real applications, real proxy nodes or a daily-use computer.
 
 - One native service that starts with Windows, about 2.3 MiB working set. No window needs to stay open.
 - Protects whole installation folders, so updates and renamed helpers are covered before they first run.

@@ -4,7 +4,7 @@
 
 [English](README.en.md) · [架构](docs/ARCHITECTURE.md) · [验证记录](docs/VALIDATION.md) · [旧版 PowerShell Guard](docs/LEGACY.md)
 
-> 0.3.0 为测试版，已通过一次性 Windows 测试机的自动化验收，尚未在真实客户端、真实节点和日用电脑上验收。日用请继续使用[旧版](docs/LEGACY.md)。
+> 0.3.1 为测试版，已通过一次性 Windows 测试机的自动化验收，尚未在真实客户端、真实节点和日用电脑上验收。日用请继续使用[旧版](docs/LEGACY.md)。
 
 ## 特点
 
