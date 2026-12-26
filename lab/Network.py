@@ -220,6 +220,11 @@ def pull(label, exe, port):
     print("SPEED", label, out, flush=True)
 
 
+def online():
+    shell("for($i=0;$i -lt 5;$i++){try{Invoke-WebRequest https://github.com -UseBasicParsing -TimeoutSec 4|Out-Null;exit 0}"
+          "catch{sleep 1}};exit 1")
+
+
 def main():
     wire = Wire()
     CLIENT.parent.mkdir(parents=True)
@@ -266,8 +271,7 @@ def main():
         breaking("network adapter restart", other, wire, lambda: shell(
             "Get-NetAdapter -Physical | Where-Object Status -eq Up | Restart-NetAdapter; Start-Sleep 6"))
         case("after adapter restart: dedicated entry", once, CLIENT, NAME, AI, node, NAME)
-        case("after adapter restart: ordinary direct access", shell,
-             "for($i=0;$i -lt 5;$i++){try{Invoke-WebRequest https://github.com -UseBasicParsing -TimeoutSec 8|Out-Null;exit 0}catch{sleep 2}};exit 1")
+        case("after adapter restart: ordinary direct access", online)
 
         breaking("dedicated adapter disabled", other, wire, lambda: shell("Disable-NetAdapter -Name AI-Guard -Confirm:$false"))
         case("disabled entry noticed", until, lambda: status().get("state") == "waiting", "entry disabled to waiting")
@@ -309,6 +313,13 @@ def main():
     finally:
         again_core[0].kill()
         again_core[0].wait(timeout=10)
+    # Product removed and core gone: the machine must be exactly as usable as before.
+    case("everything removed: ordinary direct access", online)
+    left = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+        "Get-NetAdapter | Format-Table Name,Status,ifIndex; Get-NetRoute -DestinationPrefix 0.0.0.0/0,::/0 "
+        "-ErrorAction SilentlyContinue | Format-Table InterfaceAlias,NextHop,RouteMetric; "
+        "netsh interface ipv4 show global | Select-String -Pattern polic"], capture_output=True, text=True, timeout=30).stdout
+    print("\n".join("LEFT " + line for line in left.splitlines() if line.strip()), flush=True)
 
 
 if __name__ == "__main__":
