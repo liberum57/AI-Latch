@@ -124,6 +124,8 @@ def main():
     core = Steer.core(token, "AI-Guard", "mihomo.exe")
     try:
         case("entry appears", until, lambda: status().get("state") == "protected", "core start to protected", 40)
+        if results[-1][1] != "ok":
+            raise RuntimeError("Entry never became ready")  # everything below depends on it
         flows("rule mode")
         case("ordinary program keeps the shared path", Plain.check, "Control.exe", "4", "tcp", ordinary=True)
         case("ordinary datagrams keep the shared path", Plain.check, "Control.exe", "4", "udp", ordinary=True)

@@ -247,28 +247,24 @@ public:
         options.txnWaitTimeoutInMSec=3000;
         require(FwpmEngineOpen0(nullptr,RPC_C_AUTHN_WINNT,nullptr,&options,&handle),"open steering");
         try {
-            for(const auto &span:spans) for(int v6=0;v6<2;++v6) {
+            // Everything but loopback. The loopback flag is not evaluated at this layer and
+            // one policy accepts a single address range, so IPv4 needs one on each side.
+            for(const auto &span:spans) for(int part=0;part<3;++part) {
+                const bool v6=part==2;
                 Image image(span);
-                // Everything but loopback. The loopback flag is not evaluated at this layer,
-                // so use address ranges. Conditions on the same field are alternatives.
-                FWPM_FILTER_CONDITION0 c[3]={};
-                image.set(c[0]);
-                FWP_RANGE0 part[2]={};
                 FWP_BYTE_ARRAY16 first6={},last6={};
                 first6.byteArray16[15]=2;
                 memset(&last6,0xff,sizeof last6);
-                for(int k=0;k<2;++k) {
-                    c[1+k].fieldKey=FWPM_CONDITION_IP_REMOTE_ADDRESS;
-                    c[1+k].matchType=FWP_MATCH_RANGE;
-                    c[1+k].conditionValue.type=FWP_RANGE_TYPE;
-                    c[1+k].conditionValue.rangeValue=&part[k];
-                    part[k].valueLow.type=part[k].valueHigh.type=v6?FWP_BYTE_ARRAY16_TYPE:FWP_UINT32;
-                }
-                if(v6) { part[0].valueLow.byteArray16=&first6; part[0].valueHigh.byteArray16=&last6; }
-                else {
-                    part[0].valueLow.uint32=0; part[0].valueHigh.uint32=0x7effffff;
-                    part[1].valueLow.uint32=0x80000000; part[1].valueHigh.uint32=0xffffffff;
-                }
+                FWP_RANGE0 range={};
+                range.valueLow.type=range.valueHigh.type=v6?FWP_BYTE_ARRAY16_TYPE:FWP_UINT32;
+                if(v6) { range.valueLow.byteArray16=&first6; range.valueHigh.byteArray16=&last6; }
+                else { range.valueLow.uint32=part?0x80000000:0; range.valueHigh.uint32=part?0xffffffff:0x7effffff; }
+                FWPM_FILTER_CONDITION0 c[2]={};
+                image.set(c[0]);
+                c[1].fieldKey=FWPM_CONDITION_IP_REMOTE_ADDRESS;
+                c[1].matchType=FWP_MATCH_RANGE;
+                c[1].conditionValue.type=FWP_RANGE_TYPE;
+                c[1].conditionValue.rangeValue=&range;
                 FWPM_NETWORK_CONNECTION_POLICY_SETTING0 hop={};
                 hop.type=FWP_NETWORK_CONNECTION_POLICY_NEXT_HOP_INTERFACE;
                 hop.value.type=FWP_UINT64;
@@ -277,12 +273,12 @@ public:
                 wchar_t name[]=L"AI-TUN-Guard";
                 FWPM_PROVIDER_CONTEXT3 context={};
                 context.providerContextKey=identity(L"steer|"+std::to_wstring(GetTickCount64())+L"|"+
-                                                    std::to_wstring(v6)+L"|"+span.low);
+                                                    std::to_wstring(part)+L"|"+span.low);
                 context.displayData.name=name;
                 context.type=FWPM_NETWORK_CONNECTION_POLICY_CONTEXT;
                 context.networkConnectionPolicy=&settings;
                 require(FwpmConnectionPolicyAdd0(handle,&context,v6?FWP_IP_VERSION_V6:FWP_IP_VERSION_V4,
-                                                 0x10000000,v6?2:3,c,nullptr),"steer");
+                                                 0x10000000,2,c,nullptr),"steer");
             }
         } catch(...) { stop(); throw; }
     }

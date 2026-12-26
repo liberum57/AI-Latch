@@ -2,8 +2,9 @@
 // Call addGuardEntry(config) at the end of main() in the Global Extend Script.
 // It adds one more virtual adapter to the core that is already running. Only the
 // protected applications are routed there, and the bound policy applies in Rule,
-// Global and Direct mode alike.
-function addGuardEntry(config, preferred) {
+// Global and Direct mode alike. The address avoids 172.16.0.0/12, which Docker,
+// WSL and Hyper-V pick from at random; a clash would keep the entry from starting.
+function addGuardEntry(config, preferred, address) {
   const ENTRY = "AI-Guard";
   const groups = config["proxy-groups"] || (config["proxy-groups"] = []);
   const byName = Object.create(null);
@@ -46,7 +47,7 @@ function addGuardEntry(config, preferred) {
     "auto-route": false,
     "auto-detect-interface": false,
     "dns-hijack": ["any:53", "tcp://any:53"],
-    "inet4-address": ["172.19.0.1/30"],
+    "inet4-address": [address || "198.19.255.1/30"],
     "inet6-address": ["fdfe:dcba:9877::1/126"]
   });
   return config;

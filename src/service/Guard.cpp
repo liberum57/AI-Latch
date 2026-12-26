@@ -77,6 +77,7 @@ class Worker {
     std::unique_ptr<filters::Engine> engine;
     filters::Steering steering;
     std::vector<catalog::Span> spans;
+    std::set<UINT16> known;
     UINT64 steered=0;
     ULONGLONG scanned=0;
     bool settled=false;
@@ -124,7 +125,8 @@ public:
                 change.total=opened.total;
             }
             // Anything we had to restore after a settled pass was changed by someone else.
-            if(settled && change.added) ++report.repairs;
+            if(settled && ports==known && change.added) ++report.repairs;
+            known=ports;
             settled=true;
             report.filters=change.total;
             report.ports=ports.size();

@@ -60,14 +60,14 @@ static void notLoopback(FWPM_FILTER_CONDITION0 &c) {
 }
 int wmain(int argc,wchar_t **argv) {
     wchar_t runner[64]={};
-    if(argc<4 || argc>6 || (!wcscmp(argv[1],L"steer") && argc!=6) || !GetEnvironmentVariableW(L"RUNNER_ENVIRONMENT",runner,64) ||
+    if(argc!=4 || !GetEnvironmentVariableW(L"RUNNER_ENVIRONMENT",runner,64) ||
        std::wstring(runner)!=L"github-hosted") return 2;
     HANDLE engine=nullptr;
     try {
         const std::wstring kind(argv[1]);
         check(FwpmEngineOpen0(nullptr,RPC_C_AUTHN_WINNT,nullptr,nullptr,&engine),"engine");
         if(kind==L"cleanup" || kind==L"cleanup-steer") {
-            for(unsigned char i=kind==L"cleanup"?0:6;i<8;++i) {
+            for(unsigned char i=kind==L"cleanup"?0:6;i<9;++i) {
                 GUID k=key(i);
                 DWORD s=i<6?FwpmFilterDeleteByKey0(engine,&k):FwpmConnectionPolicyDeleteByKey0(engine,&k);
                 if(s && s!=static_cast<DWORD>(FWP_E_FILTER_NOT_FOUND) && s!=static_cast<DWORD>(FWP_E_NOT_FOUND) &&
@@ -100,96 +100,52 @@ int wmain(int argc,wchar_t **argv) {
         if(_wtoi(argv[3])) check(ConvertInterfaceIndexToLuid(_wtoi(argv[3]),&luid),"interface");
         std::cout << "luid " << luid.Value << std::endl;
         if(kind==L"steer") {
-            // Letters choose the variant: i interface, h next hop, s source,
-            // e exact image, f loopback flag condition, a loopback address condition.
-            const std::wstring how(argv[4]);
-            auto has=[&](wchar_t c) { return how.find(c)!=std::wstring::npos; };
-            FWP_BYTE_BLOB *exact=nullptr;
-            if(has(L'e')) check(FwpmGetAppIdFromFileName0(argv[5],&exact),"app id");
-            for(int v6=0;v6<2;++v6) {
-                FWP_BYTE_ARRAY16 own6={},peer6={};
-                InetPtonW(AF_INET6,L"fdfe:dcba:9877::1",&own6);
-                InetPtonW(AF_INET6,L"fdfe:dcba:9877::2",&peer6);
-                FWPM_NETWORK_CONNECTION_POLICY_SETTING0 set[3]={};
-                UINT32 n=0;
-                if(has(L's')) {
-                    set[n].type=FWP_NETWORK_CONNECTION_POLICY_SOURCE_ADDRESS;
-                    if(v6) { set[n].value.type=FWP_BYTE_ARRAY16_TYPE; set[n].value.byteArray16=&own6; }
-                    else { set[n].value.type=FWP_UINT32; set[n].value.uint32=0xac130001; }
-                    ++n;
-                }
-                if(has(L'i')) {
-                    set[n].type=FWP_NETWORK_CONNECTION_POLICY_NEXT_HOP_INTERFACE;
-                    set[n].value.type=FWP_UINT64;
-                    set[n++].value.uint64=&luid.Value;
-                }
-                if(has(L'h')) {
-                    set[n].type=FWP_NETWORK_CONNECTION_POLICY_NEXT_HOP;
-                    if(v6) { set[n].value.type=FWP_BYTE_ARRAY16_TYPE; set[n].value.byteArray16=&peer6; }
-                    else { set[n].value.type=FWP_UINT32; set[n].value.uint32=0xac130002; }
-                    ++n;
-                }
-                FWPM_NETWORK_CONNECTION_POLICY_SETTINGS0 all={n,set};
+            // Everything but loopback. One policy accepts a single range per field.
+            for(int part=0;part<3;++part) {
+                const bool v6=part==2;
+                FWPM_NETWORK_CONNECTION_POLICY_SETTING0 hop={};
+                hop.type=FWP_NETWORK_CONNECTION_POLICY_NEXT_HOP_INTERFACE;
+                hop.value.type=FWP_UINT64;
+                hop.value.uint64=&luid.Value;
+                FWPM_NETWORK_CONNECTION_POLICY_SETTINGS0 all={1,&hop};
                 wchar_t name[]=L"Guard isolated steering test";
                 FWPM_PROVIDER_CONTEXT3 context={};
-                context.providerContextKey=key(static_cast<unsigned char>(6+v6));
+                context.providerContextKey=key(static_cast<unsigned char>(6+part));
                 context.displayData.name=name;
                 context.flags=FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT;
                 context.type=FWPM_NETWORK_CONNECTION_POLICY_CONTEXT;
                 context.networkConnectionPolicy=&all;
-                FWPM_FILTER_CONDITION0 c[3]={};
+                FWP_BYTE_ARRAY16 first6={},last6={};
+                first6.byteArray16[15]=2;
+                memset(&last6,0xff,sizeof last6);
+                FWP_RANGE0 range={};
+                range.valueLow.type=range.valueHigh.type=v6?FWP_BYTE_ARRAY16_TYPE:FWP_UINT32;
+                if(v6) { range.valueLow.byteArray16=&first6; range.valueHigh.byteArray16=&last6; }
+                else { range.valueLow.uint32=part?0x80000000:0; range.valueHigh.uint32=part?0xffffffff:0x7effffff; }
+                FWPM_FILTER_CONDITION0 c[2]={};
                 app.set(c[0]);
-                if(exact) {
-                    c[0].matchType=FWP_MATCH_EQUAL;
-                    c[0].conditionValue.type=FWP_BYTE_BLOB_TYPE;
-                    c[0].conditionValue.byteBlob=exact;
-                }
-                UINT32 count=1;
-                if(has(L'f')) { notLoopback(c[1]); count=2; }
-                FWP_RANGE0 part[2]={};
-                if(has(L'a')) {
-                    static FWP_BYTE_ARRAY16 first6={{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2}},last6;
-                    memset(&last6,0xff,sizeof last6);
-                    for(int k=0;k<2;++k) {
-                        c[1+k].fieldKey=FWPM_CONDITION_IP_REMOTE_ADDRESS;
-                        c[1+k].matchType=FWP_MATCH_RANGE;
-                        c[1+k].conditionValue.type=FWP_RANGE_TYPE;
-                        c[1+k].conditionValue.rangeValue=&part[k];
-                        part[k].valueLow.type=part[k].valueHigh.type=v6?FWP_BYTE_ARRAY16_TYPE:FWP_UINT32;
-                    }
-                    if(v6) { part[0].valueLow.byteArray16=&first6; part[0].valueHigh.byteArray16=&last6; }
-                    else {
-                        part[0].valueHigh.uint32=0x7effffff;
-                        part[1].valueLow.uint32=0x80000000; part[1].valueHigh.uint32=0xffffffff;
-                    }
-                    count=v6?2:3;
-                }
-                if(has(L'r')) {
-                    if(v6) continue;
-                    c[0].fieldKey=FWPM_CONDITION_IP_REMOTE_ADDRESS;
-                    c[0].matchType=FWP_MATCH_EQUAL;
-                    c[0].conditionValue.type=FWP_UINT32;
-                    c[0].conditionValue.uint32=0xc000022a;
-                    count=1;
-                }
-                if(has(L'n')) context.flags=0;
+                c[1].fieldKey=FWPM_CONDITION_IP_REMOTE_ADDRESS;
+                c[1].matchType=FWP_MATCH_RANGE;
+                c[1].conditionValue.type=FWP_RANGE_TYPE;
+                c[1].conditionValue.rangeValue=&range;
                 check(FwpmConnectionPolicyAdd0(engine,&context,v6?FWP_IP_VERSION_V6:FWP_IP_VERSION_V4,
-                                               1000,count,c,nullptr),v6?"steer v6":"steer v4");
+                                               1000,2,c,nullptr),"steer");
             }
         } else if(kind==L"fence" || kind==L"deny") {
             check(FwpmTransactionBegin0(engine,0),"begin");
-            for(int v6=0;v6<2;++v6) {
+            for(int n=0;n<(kind==L"deny"?2:4);++n) {
+                const int v6=n&1;
                 FWPM_FILTER_CONDITION0 c[3]={};
                 app.set(c[0]);
                 notLoopback(c[1]);
-                c[2].fieldKey=FWPM_CONDITION_IP_LOCAL_INTERFACE;
+                c[2].fieldKey=n<2?FWPM_CONDITION_IP_LOCAL_INTERFACE:FWPM_CONDITION_IP_NEXTHOP_INTERFACE;
                 c[2].matchType=FWP_MATCH_NOT_EQUAL;
                 c[2].conditionValue.type=FWP_UINT64;
                 c[2].conditionValue.uint64=&luid.Value;
                 FWPM_FILTER0 f={};
                 wchar_t name[]=L"Guard isolated fence test";
                 f.displayData.name=name;
-                f.filterKey=key(static_cast<unsigned char>((kind==L"deny"?0:2)+v6));
+                f.filterKey=key(static_cast<unsigned char>((kind==L"deny"?0:2)+n));
                 f.flags=FWPM_FILTER_FLAG_PERSISTENT;
                 f.layerKey=v6?FWPM_LAYER_ALE_AUTH_CONNECT_V6:FWPM_LAYER_ALE_AUTH_CONNECT_V4;
                 f.subLayerKey=FWPM_SUBLAYER_UNIVERSAL;
@@ -201,7 +157,6 @@ int wmain(int argc,wchar_t **argv) {
             }
             check(FwpmTransactionCommit0(engine),"commit");
         } else return 2;
-        if(kind==L"steer" && argv[4][0]==L'w') Sleep(12000); // hold a non-persistent policy open
         FwpmEngineClose0(engine);
         return 0;
     } catch(const std::exception &e) {

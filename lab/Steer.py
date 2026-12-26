@@ -89,7 +89,7 @@ def explore(app, client, guard, token):
         if how == "strong":
             isolate(guard)
         if how != "control":
-            steer("steer", app, guard, "ia", exact)
+            steer("steer", app, guard)
         where, seen, before = "nowhere", None, received()
         with subprocess.Popen([str(exact), "plain", "tcp", "4"]) as proc:
             hit = select.select([Plain.server, Plain.other], [], [], 3)[0]
@@ -114,7 +114,6 @@ def explore(app, client, guard, token):
         found = how if where == "dedicated entry" and not found else found
     if found != "strong":
         raise RuntimeError(f"Unexpected host model behaviour: {found}")
-    return "ia", exact
 
 
 def isolate(guard):
@@ -192,7 +191,7 @@ listeners:
     proxy: LabNode
     auto-route: false
     auto-detect-interface: false
-    inet4-address: [172.19.0.1/30]
+    inet4-address: [198.19.255.1/30]
     inet6-address: ['fdfe:dcba:9877::1/126']
 rules:
   - MATCH,OtherNode
@@ -230,10 +229,10 @@ def main():
         prepare_v6(shared)
         for name in (rel[0], "Control.exe"):
             case(f"before steering {name} uses shared path", Plain.check, name, "4", "tcp", ordinary=True)
-        choice = explore(app, rel[0], guard, token)
+        explore(app, rel[0], guard, token)
         steer("fence", app, guard)
         case("fence alone denies the shared path", Plain.denied, rel[0], "tcp")
-        steer("steer", app, guard, *choice)
+        steer("steer", app, guard)
         for mode in ("rule", "direct"):
             switch(token, mode)
             for family in ("4", "6"):
