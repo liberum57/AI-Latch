@@ -56,7 +56,7 @@ struct Session {
         c[1].conditionValue.uint64 = &trusted;
         add(layer, c, trusted ? 2 : 1, key);
     }
-    void restrictEndpoint(bool pinnedClient) {
+    void restrictEndpoint(bool pinnedClient, bool loopbackOnly=false) {
         // Independent blocks implement AND for the allowed tuple. No permit overrides.
         FWPM_FILTER_CONDITION0 c[2] = {};
         c[0].fieldKey = FWPM_CONDITION_ALE_APP_ID;
@@ -76,6 +76,8 @@ struct Session {
         c[1].conditionValue.type = FWP_UINT32;
         c[1].conditionValue.uint32 = 0x7f000001;
         add(FWPM_LAYER_ALE_AUTH_CONNECT_V4, c, 2, &keys[1]);
+        // The two mock upstreams and the dedicated listener share one IPv4 host.
+        if (loopbackOnly) return;
         c[1].fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
         c[1].conditionValue.type = FWP_UINT16;
         c[1].conditionValue.uint16 = pinnedClient ? 38654 : 38651;
@@ -112,7 +114,7 @@ int wmain(int argc, wchar_t **argv) {
         Session s;
         const std::wstring kind(argv[3]);
         const bool transient = kind == L"dynamic" || kind == L"moving";
-        const bool core = kind == L"core";
+        const bool core = kind == L"core" || kind == L"local-only";
         s.open(transient, kind == L"refresh", core);
         GUID v4 = {0x22f01eaa,0x185a,0x469e,{0x8a,0x89,0x14,0x20,0x25,0x51,0x7a,0x31}};
         GUID v6 = v4;
@@ -158,7 +160,7 @@ int wmain(int argc, wchar_t **argv) {
         if (!core) check(ConvertInterfaceIndexToLuid(static_cast<NET_IFINDEX>(_wtoi(argv[1])), &luid));
         // The initial baseline and ordinary control must remain reachable.
         check(FwpmTransactionBegin0(s.engine, 0));
-        if (core) s.restrictEndpoint(false);
+        if (core) s.restrictEndpoint(false, kind == L"local-only");
         else {
             s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V4, luid.Value, transient ? nullptr : &v4, suffix);
             s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V6, luid.Value, transient ? nullptr : &v6, suffix);

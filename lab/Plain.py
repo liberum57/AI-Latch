@@ -9,6 +9,7 @@ import socket
 import subprocess
 import time
 
+import Core
 from Core import prepare, ROOT, ingress, switch, policy
 
 CLIENT = "GuardTestClient.exe"
@@ -92,6 +93,28 @@ def denied(client, kind):
     print("No fallback", client, kind, flush=True)
 
 
+def direct_failure(token):
+    # Observe the real DIRECT dial at an independent local sink, before and after
+    # locking the lab core. No external IP or physical adapter is used.
+    target = ("127.0.0.2", 38659)
+    with socket.create_server(target) as sink:
+        Core.listeners = {target: sink}
+        switch(token, "direct")
+        Core.probe(target, target)
+        switch(token, "rule")
+        policy("local-only")
+        check(CLIENT, "4", "tcp")
+        check("Control.exe", "4", "tcp", ordinary=True)
+        switch(token, "direct")
+        Core.probe(target, None)
+        denied(CLIENT, "tcp")
+        denied("Control.exe", "udp")
+        switch(token, "rule")
+        check(CLIENT, "6", "udp")
+        check("Control.exe", "6", "udp", ordinary=True)
+        print("Direct egress blocked; ordinary traffic also affected until Rule returned", flush=True)
+
+
 def experiment(selective, unavailable=False):
     pin = "" if selective else "proxy: LabNode"
     rules = ("PROCESS-NAME,GuardTestClient.exe,PrivateIngress\n  - PROCESS-NAME,Control.exe,OtherNode"
@@ -152,6 +175,7 @@ rules:
                         check(future, family, kind)
                 shutil.copyfile(CLIENT, "Unknown.exe")
                 denied("Unknown.exe", "tcp")
+                direct_failure(token)
             else:
                 # Document the collateral routing inherent in a destination-only tunnel.
                 check("Control.exe", "4", "tcp")
