@@ -204,11 +204,18 @@ rules:
 
 
 def split(profile):
+    # Three copies with the same basename: two explicit paths, one unknown.
+    runtimes = []
+    for folder_name in ("AI Suite", "Other Suite", "AI Suite Copy"):
+        path = ROOT/folder_name/"SharedRuntime.exe"
+        path.parent.mkdir(exist_ok=True)
+        shutil.copyfile(CLIENT, path)
+        runtimes.append(path)
     # Only this child gets the Go runtime settings. Keep the back end unchanged.
     env = os.environ.copy()
     name = "GuardLabFront"
-    if profile == "lean":
-        name = "GuardLabLean"
+    if profile in ("lean", "system"):
+        name = "GuardLabLean" if profile == "lean" else "GuardLabSys"
         env.update(GOMAXPROCS="2", GOMEMLIMIT="24MiB", GOGC="50")
     # Only the isolated front end is egress-restricted. The shared back end
     # owns the two listeners. No control port on the front end.
@@ -248,10 +255,14 @@ listeners:
     inet4-address: [192.0.2.1/24]
     inet6-address: ['2001:db8:42::1/64']
 rules:
+  - 'PROCESS-PATH,AI_RUNTIME,Private'
+  - 'PROCESS-PATH,OTHER_RUNTIME,Ordinary'
   - PROCESS-NAME,GuardTestClient.exe,Private
   - PROCESS-NAME,Control.exe,Ordinary
   - MATCH,REJECT
-""".replace("GuardLabFront", name), encoding="ascii")
+""".replace("stack: gvisor", "stack: system" if profile=="system" else "stack: gvisor")
+        .replace("GuardLabFront", name).replace("AI_RUNTIME", str(runtimes[0]).replace("'", "''"))
+        .replace("OTHER_RUNTIME", str(runtimes[1]).replace("'", "''")), encoding="utf-8")
     policy("hold")
     policy("local-only")
     with subprocess.Popen([str(backend), "-d", str(folder)]) as shared:
@@ -264,6 +275,10 @@ rules:
                     ingress(CLIENT, "block")
                     check("Control.exe", "4", "tcp", ordinary=True)
                     check(CLIENT, "4", "tcp")
+                    for kind in ("tcp","udp"):
+                        check(runtimes[0].relative_to(ROOT), "4", kind)
+                        check(runtimes[1].relative_to(ROOT), "4", kind, ordinary=True)
+                    denied(runtimes[2].relative_to(ROOT), "tcp")
                     target = ("127.0.0.2", 38659)
                     with socket.create_server(target) as sink:
                         Core.listeners = {target: sink}
@@ -309,3 +324,4 @@ if __name__ == "__main__":
             experiment(True, unavailable=True)
             split("baseline")
             split("lean")
+            split("system")
