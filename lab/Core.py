@@ -140,6 +140,21 @@ def marker(pair, byte, expect):
         raise RuntimeError("Unexpected established-flow delivery")
 
 
+def downlink(pair, byte, expect):
+    proc, peer = pair
+    try:
+        peer.sendall(byte)
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+        if expect:
+            raise
+    proc.stdin.write(b"read\n")
+    proc.stdin.flush()
+    observed = proc.stdout.readline().strip()
+    print("downlink", byte, observed, flush=True)
+    if observed != (b"received " + byte if expect else b"closed"):
+        raise RuntimeError("Unexpected established download")
+
+
 def monitor(token, ready):
     # Independent reader. No notification from switch(). Timeouts fail the test.
     deadline = time.perf_counter() + 8
@@ -188,11 +203,15 @@ def continuous(token):
     with flow(client, "mixed") as old, flow("Control.exe", "mixed") as ordinary:
         marker(old, b"A", True)
         marker(ordinary, b"B", True)
+        downlink(old, b"a", True)
+        downlink(ordinary, b"b", True)
         with flow(client, "udp") as datagram:
             marker(datagram, b"C", True)
             start = time.perf_counter()
             policy("hold")
             print("Hold command to exit ms", round((time.perf_counter()-start)*1000, 2))
+            downlink(old, b"d", False)
+            downlink(ordinary, b"f", True)
             marker(old, b"D", False)
             marker(datagram, b"E", False)
             marker(ordinary, b"F", True)
@@ -200,6 +219,7 @@ def continuous(token):
     switch(token, "rule")
     policy("pin")
     ingress(client, "block")
+    subprocess.run([str(ROOT / client), "ingress", "block", "target"], check=True, timeout=5)
     with flow(client, "pin") as existing:
         marker(existing, b"G", True)
         switch(token, "direct")
@@ -208,7 +228,11 @@ def continuous(token):
             marker(existing, b"I", True)
             with flow(client, "pin") as fresh:
                 marker(fresh, b"J", True)
+                downlink(existing, b"i", True)
+                downlink(fresh, b"j", True)
                 policy("hold")
+                downlink(fresh, b"k", False)
+                downlink(existing, b"l", False)
                 marker(fresh, b"K", False)
                 marker(existing, b"L", False)
                 marker(ordinary, b"M", True)

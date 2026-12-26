@@ -70,6 +70,19 @@ class Client {
             }
             string cmd;
             while((cmd=Console.ReadLine())!=null) {
+                if(cmd=="read") {
+                    s.ReceiveTimeout=1200;
+                    try {
+                        var one=new byte[1];
+                        Console.WriteLine(s.Receive(one)==1?"received "+(char)one[0]:"closed");
+                    } catch(SocketException e) {
+                        if(e.SocketErrorCode!=SocketError.TimedOut && e.SocketErrorCode!=SocketError.AccessDenied &&
+                           e.SocketErrorCode!=SocketError.ConnectionReset && e.SocketErrorCode!=SocketError.ConnectionAborted &&
+                           e.SocketErrorCode!=SocketError.Shutdown) throw;
+                        Console.WriteLine("closed");
+                    }
+                    continue;
+                }
                 try {
                     if(s.Send(System.Text.Encoding.ASCII.GetBytes(cmd))!=cmd.Length) return 4;
                 } catch(SocketException e) {
@@ -89,7 +102,7 @@ class Client {
             bool blocked=args[1]=="block";
             using(var socket=new TcpClient(AddressFamily.InterNetwork)) {
                 try {
-                    socket.Connect(IPAddress.Loopback,38650);
+                    socket.Connect(IPAddress.Loopback,args.Length==3?38652:38650);
                     return blocked?1:0;
                 } catch(SocketException e) {
                     if(e.SocketErrorCode!=SocketError.AccessDenied) throw;
