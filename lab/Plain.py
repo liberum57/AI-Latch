@@ -85,7 +85,7 @@ def denied(client, kind):
         try:
             if select.select([server, other, relay, other_udp], [], [], 6)[0]:
                 raise RuntimeError("Unexpected fallback reached an upstream")
-            if proc.wait(timeout=4) == 0:
+            if proc.wait(timeout=8) == 0:
                 raise RuntimeError("Unexpected success")
         finally:
             if proc.poll() is None:

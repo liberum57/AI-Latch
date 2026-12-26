@@ -95,6 +95,16 @@ class Client {
             return 0;
         }
     }
+    static IPAddress Physical() {
+        foreach(var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()) {
+            var ip=nic.GetIPProperties();
+            if(nic.OperationalStatus!=System.Net.NetworkInformation.OperationalStatus.Up ||
+               ip.GatewayAddresses.Count==0) continue;
+            foreach(var a in ip.UnicastAddresses)
+                if(a.Address.AddressFamily==AddressFamily.InterNetwork) return a.Address;
+        }
+        throw new InvalidOperationException("No physical address");
+    }
     static int Main(string[] args) {
         if(args[0]=="listen-test") {
             var address=args[1]=="4"?IPAddress.Loopback:args[1]=="6"?IPAddress.IPv6Any:IPAddress.Any;
@@ -124,15 +134,25 @@ class Client {
             }
         }
         if(args[0]=="plain") {
-            bool udp=args[1]=="udp";
+            // udpto never calls connect. *-bound picks the physical source address first.
+            bool udp=args[1].StartsWith("udp"), to=args[1]=="udpto";
             var ip=IPAddress.Parse(args[2]=="6"?"2001:db8:42::42":"192.0.2.42");
             using(var s=new Socket(ip.AddressFamily,udp?SocketType.Dgram:SocketType.Stream,
                                    udp?ProtocolType.Udp:ProtocolType.Tcp)) {
                 s.ReceiveTimeout=s.SendTimeout=5000;
-                s.Connect(ip,38659);
-                s.Send(new byte[]{71});
-                var b=new byte[1];
-                return s.Receive(b)==1 && b[0]==82 ? 0 : 1;
+                try {
+                    if(args[1].EndsWith("-bound")) s.Bind(new IPEndPoint(Physical(),0));
+                    if(to) s.SendTo(new byte[]{71},new IPEndPoint(ip,38659));
+                    else {
+                        s.Connect(ip,38659);
+                        s.Send(new byte[]{71});
+                    }
+                    var b=new byte[1];
+                    return s.Receive(b)==1 && b[0]==82 ? 0 : 1;
+                } catch(SocketException e) {
+                    Console.WriteLine("client error "+e.SocketErrorCode);
+                    return 1;
+                }
             }
         }
         if(args[0]=="stream") return StreamProbe(args[1]);

@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - 'feat/**'
   pull_request:
     branches:
       - main
@@ -103,4 +104,18 @@ jobs:
         shell: powershell
         env:
           GUARD_SERVICE_LAB: '1'
+        run: ./lab/Run.ps1
+
+  steer-lab:
+    if: github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Steer one application directory into a dedicated entry of a shared core
+        shell: powershell
+        env:
+          GUARD_STEER_LAB: '1'
         run: ./lab/Run.ps1

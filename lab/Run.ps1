@@ -27,6 +27,13 @@ try {
         if ($LASTEXITCODE) { throw 'Plain socket experiment failed' }
         return
     }
+    if ($env:GUARD_STEER_LAB -eq '1') {
+        & cmd.exe /d /c "call ""$dev"" -arch=amd64 -no_logo && cl /nologo /EHsc /W4 /WX /std:c++17 ""$PSScriptRoot\Steer.cpp"""
+        if ($LASTEXITCODE) { throw 'Steering build failed' }
+        python -B "$PSScriptRoot\Steer.py"
+        if ($LASTEXITCODE) { throw 'Steering experiment failed' }
+        return
+    }
     if ($env:GUARD_CORE_LAB -eq '1') {
         python -B "$PSScriptRoot\Core.py"
         if ($LASTEXITCODE) { throw 'Core experiment failed' }
