@@ -1,4 +1,4 @@
-"""The packaged single file: install, live beside the previous edition, migrate, go back, remove."""
+"""The packaged single file: install, live beside the previous edition, migrate, update, remove."""
 import ctypes
 from ctypes import wintypes
 import json
@@ -14,6 +14,7 @@ import Common
 from Common import case, expect, finish, rules, upstreams
 
 REPOSITORY = Path(__file__).resolve().parent.parent
+PREVIOUS = Path(os.environ["ProgramFiles"]) / "AI-TUN-Guard"
 MENU = Path(os.environ["ProgramData"]) / "Microsoft/Windows/Start Menu/Programs/AI-TUN-Guard.lnk"
 KEY = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AITunGuard"
 
@@ -110,16 +111,19 @@ def main():
         case("proxy adapter noticed", until, lambda: status().get("state") == "protected", "core to protected", 40)
         case("both editions active: proxy works", retry, CLIENT)
         installed = INSTALLED / "AI-TUN-Guard.exe"
+        saved = INSTALLED / "previous-edition"  # what versions before 1.0 left behind
+        saved.mkdir()
+        (saved / "config.json").write_text("{}")
         case("upgrade with the window open", app, "--install")
+        case("the copy kept by older versions is gone", lambda: expect(saved.exists(), False))
         case("after the upgrade: protected", until, lambda: status().get("state") == "protected", "upgrade to protected")
         case("a newer package updates with one click", update_button, window)
         case("after the update: proxy works", retry, CLIENT)
         case("retire the previous edition", app, "--retire-previous", installed)
         case("previous rules are gone", lambda: expect(previous_rules(), 0))
         case("still protected", retry, CLIENT)
-        case("restore the previous edition", app, "--restore-previous", installed)
-        case("previous rules are back", lambda: expect(previous_rules(), before))
-        case("retire it again", app, "--retire-previous", installed)
+        case("previous edition is removed", lambda: expect(PREVIOUS.exists(), False))
+        case("nothing left to retire", app, "--retire-previous", installed)
         (INSTALLED / "AITunGuard.exe").rename(INSTALLED / "lost.exe")
         case("offline repair of a missing program", app, "--repair", installed)
         case("repaired", until, lambda: status().get("state") == "protected", "repair")

@@ -10,7 +10,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("AI-TUN-Guard")]
 [assembly: AssemblyProduct("AI-TUN-Guard")]
-[assembly: AssemblyVersion("0.3.1.0")]
+[assembly: AssemblyVersion("1.0.0.0")]
 
 // Opened on demand. Closing it changes nothing: protection lives in the service.
 class MainWindow : Form {
@@ -160,7 +160,6 @@ class MainWindow : Form {
         // Opened from a newer package. Updating replaces a damaged version as well, so it comes first.
         if(Newer) main=T("更新到 "+Current.ToString(3),"Update to "+Current.ToString(3));
         if(Setup.LegacyPresent && state.Kind==Kind.Protected) second=T("停用旧版","Retire the previous edition");
-        else if(Setup.LegacySaved) second=T("恢复旧版","Restore the previous edition");
         Set(headline,busy?T("正在处理…","Working…"):title);
         headline.ForeColor=busy?Ink:color;
         Set(detail,about);
@@ -208,11 +207,9 @@ class MainWindow : Form {
         else Do("--repair",T("修复完成。","Repaired."));
     }
     void Secondary() {
-        if(Setup.LegacyPresent) {
-            if(Ask(T("将移除旧版的防火墙规则和计划任务，由新版继续保护。旧版文件会保留备份，可随时恢复。",
-                     "This removes the previous edition's firewall rules and scheduled tasks. The new edition keeps protecting. A copy is kept so you can restore it.")))
-                Do("--retire-previous",T("旧版已停用。","The previous edition was retired."));
-        } else Do("--restore-previous",T("旧版已恢复。","The previous edition was restored."));
+        if(Ask(T("将移除旧版的防火墙规则、计划任务和程序，由新版继续保护。",
+                 "This removes the previous edition with its firewall rules and scheduled tasks. The new edition keeps protecting.")))
+            Do("--retire-previous",T("旧版已停用。","The previous edition was retired."));
     }
     void Remove() {
         if(Ask(T("卸载后，AI 应用将不再受限，可能直接联网。确定卸载？",

@@ -4,7 +4,7 @@
 
 [中文](README.md) · [Architecture (Chinese)](docs/ARCHITECTURE.md) · [Validation (Chinese)](docs/VALIDATION.md)
 
-> 0.3.1 is a test release. It passes automated checks on disposable Windows machines. It has not been validated with the real applications, real proxy nodes or a daily-use computer.
+> Checked automatically on disposable Windows machines, including the current official applications without an account. Long signed-in use, sleep and network changes are still being validated in daily use.
 
 - One native service that starts with Windows, about 2.3 MiB working set. No window needs to stay open.
 - Protects whole installation folders, so updates and renamed helpers are covered before they first run.
@@ -13,7 +13,7 @@
 
 **Requirements**: 64-bit Windows 11 24H2 or later, and Clash Verge Rev or another client with a Mihomo core, with Tun Mode on.
 
-**Use**: open `AI-TUN-Guard.exe`, choose Install. Once the window shows Protected, close it. If it shows Blocked, open Clash Verge and turn on Tun Mode. To upgrade, open the newer file and install again. A version that does not start is rolled back.
+**Use**: download `AI-TUN-Guard.exe` from [Releases](https://github.com/liberum57/AI-TUN-Guard/releases/latest), open it, choose Install. Once the window shows Protected, close it. If it shows Blocked, open Clash Verge and turn on Tun Mode. To upgrade, open the newer file and choose Update. Do not uninstall first. A version that does not start is rolled back.
 
 **Repair or remove without the window**, in an administrator terminal:
 

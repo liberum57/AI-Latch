@@ -16,14 +16,12 @@ static class Setup {
     static readonly string Result=Path.Combine(Folder,"setup.txt");
     // The earlier PowerShell edition. Kept until the user retires it.
     static readonly string Legacy=Path.Combine(ProgramFiles(),"AI-TUN-Guard");
-    static readonly string Saved=Path.Combine(Folder,"previous-edition");
 
     static string ProgramFiles() {
         return Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles); // 64-bit process
     }
     // Its folder is closed to ordinary users, so only its existence is visible here.
     public static bool LegacyPresent { get { return Directory.Exists(Legacy); } }
-    public static bool LegacySaved { get { return !LegacyPresent && File.Exists(Path.Combine(Saved,"AiTunGuard.ps1")); } }
     public static string LastResult() {
         try { return File.ReadAllText(Result).Trim(); } catch(Exception) { return ""; }
     }
@@ -48,7 +46,6 @@ static class Setup {
             else if(command=="--repair") Repair();
             else if(command=="--uninstall") { Call(Service,"uninstall"); return 0; }
             else if(command=="--retire-previous") Retire();
-            else if(command=="--restore-previous") Restore();
             else return 2;
             Note("OK");
             return 0;
@@ -80,6 +77,9 @@ static class Setup {
             }
             Call(fresh,"install");
         } finally { if(File.Exists(fresh)) File.Delete(fresh); }
+        // Versions before 1.0 kept a copy of the PowerShell edition here.
+        string saved=Path.Combine(Folder,"previous-edition");
+        try { if(Directory.Exists(saved)) Directory.Delete(saved,true); } catch(Exception) { } // harmless if it stays
         Register();
     }
     static void Repair() {
@@ -115,11 +115,7 @@ static class Setup {
             return output;
         }
     }
-    static void Script(string file,string action) {
-        Call(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),
-            "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \""+file+"\" -Action "+action);
-    }
-    // Only after the new protection is confirmed active, and with a way back.
+    // Only after the new protection is confirmed active.
     static void Retire() {
         if(!LegacyPresent) return;
         if(State.Read().Kind!=Kind.Protected) throw new IOException("The new protection is not active yet");
@@ -132,12 +128,7 @@ static class Setup {
         var rest=new List<string>(programs);
         for(int i=0;i<rest.Count;i+=40)
             Call(Service,"plan \""+String.Join("\" \"",rest.GetRange(i,Math.Min(40,rest.Count-i)))+"\"");
-        Directory.CreateDirectory(Saved);
-        foreach(var name in new[]{"AiTunGuard.ps1","config.json"})
-            File.Copy(Path.Combine(Legacy,name),Path.Combine(Saved,name),true);
-        Script(Path.Combine(Saved,"AiTunGuard.ps1"),"uninstall");
-    }
-    static void Restore() {
-        if(LegacySaved) Script(Path.Combine(Saved,"AiTunGuard.ps1"),"enable");
+        Call(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \""+Path.Combine(Legacy,"AiTunGuard.ps1")+"\" -Action uninstall");
     }
 }

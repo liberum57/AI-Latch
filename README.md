@@ -4,7 +4,7 @@
 
 [English](README.en.md) · [架构](docs/ARCHITECTURE.md) · [验证记录](docs/VALIDATION.md) · [旧版 PowerShell Guard](docs/LEGACY.md)
 
-> 0.3.1 为测试版，已通过一次性 Windows 测试机的自动化验收，尚未在真实客户端、真实节点和日用电脑上验收。日用请继续使用[旧版](docs/LEGACY.md)。
+> 已通过一次性 Windows 测试机的自动化验收，并用未登录的官方客户端验证断线不直连。登录后的长时间使用、睡眠唤醒和换网仍在日常使用中验证，见[验证记录](docs/VALIDATION.md)。
 
 ## 特点
 
@@ -20,7 +20,7 @@
 
 ## 快速开始
 
-1. 打开 `AI-TUN-Guard.exe`，选择 Install（安装），在 User Account Control（用户账户控制）中选择 Yes（是）。
+1. 从 [Releases（发布）](https://github.com/liberum57/AI-TUN-Guard/releases/latest) 下载并打开 `AI-TUN-Guard.exe`，选择 Install（安装），在 User Account Control（用户账户控制）中选择 Yes（是）。程序没有代码签名，会显示 Unknown publisher（未知发布者）。
 2. 显示 Protected（保护中）即完成，可以关闭窗口。显示“已阻断，等待 Clash”时，打开 Clash Verge 并启用 Tun Mode（虚拟网卡模式）。
 
 | 状态 | 含义 |
@@ -30,7 +30,7 @@
 | Background service is not running 后台服务未运行 | 阻断规则仍在，AI 应用离线，选择 Repair（修复） |
 | Needs attention 需要处理 | 服务正在重试，AI 应用离线 |
 
-**升级**：打开新版文件，再次选择安装。新版不能正常工作时自动退回原版，期间阻断不中断。
+**升级**：打开新版文件，选择 Update（更新），不要先卸载。新版不能正常工作时自动退回原版，期间阻断不中断。
 
 **离线修复与卸载**：窗口里的 Repair（修复）和 Uninstall（卸载）都不需要网络。窗口无法打开时，在管理员终端运行：
 
@@ -42,7 +42,7 @@
 & "$env:ProgramFiles\AITunGuard\AITunGuard.exe" uninstall
 ```
 
-**从旧版迁移**：新版与旧版可以同时运行。新版显示保护中之后，窗口会出现 Retire the previous edition（停用旧版）。停用前会确认旧版管理的每个程序都已被新版覆盖，并保留备份，之后可随时恢复。
+**从旧版迁移**：新版与旧版可以同时运行。新版显示保护中之后，窗口会出现 Retire the previous edition（停用旧版）。停用前会确认旧版管理的每个程序都已被新版覆盖，然后删除旧版的规则、任务和程序。
 
 ## 不能保护什么
 

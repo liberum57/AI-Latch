@@ -76,7 +76,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install the packaged program next to the previous edition, migrate and go back
+      - name: Install the packaged program next to the previous edition, migrate and update
         shell: powershell
         run: ./lab/Run.ps1 -Test Setup
 
