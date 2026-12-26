@@ -203,6 +203,90 @@ rules:
     print("TUN exit and cleanup verified", flush=True)
 
 
+def split():
+    # Only the isolated front end is egress-restricted. The shared back end
+    # owns the two listeners. No control port on the front end.
+    token = secrets.token_hex(24)
+    folder = ROOT/"backend"
+    folder.mkdir()
+    backend = folder/"SharedTest.exe"
+    shutil.copyfile("GuardLabCore.exe", backend)
+    (folder/"config.yaml").write_text(f"""mixed-port: 38650
+allow-lan: false
+external-controller: 127.0.0.1:38653
+secret: "{token}"
+mode: rule
+ipv6: true
+proxies:
+  - {{name: LabNode, type: socks5, server: 127.0.0.1, port: 38657, udp: true}}
+  - {{name: OtherNode, type: socks5, server: 127.0.0.1, port: 38658, udp: true}}
+listeners:
+  - {{name: GuardEntry, type: mixed, listen: 127.0.0.1, port: 38654, proxy: LabNode}}
+rules:
+  - MATCH,OtherNode
+""", encoding="ascii")
+    Path("config.yaml").write_text("""mode: rule
+find-process-mode: strict
+ipv6: true
+proxies:
+  - {name: Private, type: socks5, server: 127.0.0.1, port: 38654, udp: true}
+  - {name: Ordinary, type: socks5, server: 127.0.0.1, port: 38650, udp: true}
+listeners:
+  - name: Front
+    type: tun
+    device: GuardLabFront
+    stack: gvisor
+    dns-mode: disabled
+    auto-route: false
+    auto-detect-interface: false
+    inet4-address: [192.0.2.1/24]
+    inet6-address: ['2001:db8:42::1/64']
+rules:
+  - PROCESS-NAME,GuardTestClient.exe,Private
+  - PROCESS-NAME,Control.exe,Ordinary
+  - MATCH,REJECT
+""", encoding="ascii")
+    policy("hold")
+    policy("local-only")
+    with subprocess.Popen([str(backend), "-d", str(folder)]) as shared:
+        try:
+            with subprocess.Popen([str(ROOT/"GuardLabCore.exe"), "-d", str(ROOT)]) as front:
+                try:
+                    index = adapter("GuardLabFront")
+                    switch(token, "rule")
+                    subprocess.run([str(ROOT/"Policy.exe"), str(index), "none", "activate"], check=True)
+                    ingress(CLIENT, "block")
+                    check("Control.exe", "4", "tcp", ordinary=True)
+                    check(CLIENT, "4", "tcp")
+                    target = ("127.0.0.2", 38659)
+                    with socket.create_server(target) as sink:
+                        Core.listeners = {target: sink}
+                        switch(token, "direct")
+                        Core.probe(target, target)
+                        for family in ("4", "6"):
+                            for kind in ("tcp", "udp"):
+                                check("future/"+CLIENT, family, kind)
+                        Core.probe(target, target)
+                        switch(token, "rule")
+                    check("Control.exe", "6", "udp", ordinary=True)
+                    cmd = "$p=Get-Process -Id %d; $p.WorkingSet64; $p.PrivateMemorySize64" % front.pid
+                    ws, private = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command", cmd]).split()
+                    print("Front sample MiB working %.2f private commit %.2f" %
+                          (int(ws)/1048576, int(private)/1048576), flush=True)
+                    shared.terminate()
+                    shared.wait(timeout=6)
+                    denied(CLIENT, "tcp")
+                    print("Shared core exit failed closed", flush=True)
+                finally:
+                    if front.poll() is None:
+                        front.terminate()
+        finally:
+            if shared.poll() is None:
+                shared.terminate()
+    subprocess.run([str(ROOT/CLIENT), "block"], check=True, timeout=10)
+    policy("cleanup")
+
+
 if __name__ == "__main__":
     if os.environ.get("GUARD_PLAIN_LAB") != "1":
         raise SystemExit("Only for disposable CI")
@@ -218,3 +302,4 @@ if __name__ == "__main__":
             experiment(False)
             experiment(True)
             experiment(True, unavailable=True)
+            split()
