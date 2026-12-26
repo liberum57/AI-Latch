@@ -26,7 +26,33 @@ class Client {
             }
         }
     }
+    // Bind both source and interface. Only the isolated test prefixes are used.
+    static int Probe(int index) {
+        if(index<=0 || Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted") return 2;
+        foreach(bool ipv6 in new[]{false,true})
+        foreach(bool udp in new[]{false,true}) {
+            var local=IPAddress.Parse(ipv6?"2001:db8:1::1":"192.0.2.1");
+            var peer=IPAddress.Parse(ipv6?"2001:db8:1::2":"192.0.2.2");
+            using(var s=new Socket(local.AddressFamily,udp?SocketType.Dgram:SocketType.Stream,
+                                    udp?ProtocolType.Udp:ProtocolType.Tcp)) {
+                s.SetSocketOption(ipv6?SocketOptionLevel.IPv6:SocketOptionLevel.IP,
+                    (SocketOptionName)31,ipv6?index:IPAddress.HostToNetworkOrder(index));
+                s.Bind(new IPEndPoint(local,0));
+                s.Blocking=false;
+                try {
+                    s.Connect(new IPEndPoint(peer,38641));
+                    if(udp) s.Send(new byte[]{42});
+                } catch(SocketException e) {
+                    if(e.SocketErrorCode!=SocketError.AccessDenied &&
+                       (udp||e.SocketErrorCode!=SocketError.WouldBlock)) throw;
+                }
+                System.Threading.Thread.Sleep(100);
+            }
+        }
+        return 0;
+    }
     static int Main(string[] args) {
+        if(args.Length==2 && args[0]=="tun") return Probe(int.Parse(args[1]));
         bool expected = args[0] == "pass";
         int failures = 0;
         foreach (var ip in new [] {IPAddress.Loopback, IPAddress.IPv6Loopback})

@@ -48,3 +48,17 @@ jobs:
       - name: Exercise per-app WFP interface filters on loopback only
         shell: powershell
         run: ./lab/Run.ps1
+
+  tunnel-lab:
+    if: github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify virtual interface identity on isolated documentation prefixes
+        shell: powershell
+        env:
+          GUARD_TUN_LAB: '1'
+        run: ./lab/Run.ps1

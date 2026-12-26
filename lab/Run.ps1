@@ -14,6 +14,10 @@ try {
     & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /out:GuardTestClient.exe "$PSScriptRoot\Client.cs"
     if ($LASTEXITCODE) { throw 'Client build failed' }
     Copy-Item GuardTestClient.exe Control.exe
+    if ($env:GUARD_TUN_LAB -eq '1') {
+        & "$PSScriptRoot\Tunnel.ps1"
+        return
+    }
     function Test-PathPolicy($Expected) {
         & .\Control.exe pass
         if ($LASTEXITCODE) { throw 'Control path failed' }
