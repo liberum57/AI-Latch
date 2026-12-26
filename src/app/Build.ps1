@@ -1,6 +1,6 @@
 # One file: window, installer and embedded service. Uses the compiler that ships with Windows.
 # Without -Service the result is a window for development that refuses to install.
-param([Parameter(Mandatory)][string]$OutDir, [string]$Service)
+param([Parameter(Mandatory)][string]$OutDir, [string]$Service, [switch]$TestWindow)
 $ErrorActionPreference = 'Stop'
 $out = [IO.Directory]::CreateDirectory($OutDir).FullName
 $compiler = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -14,6 +14,14 @@ $options = @('/nologo', "/out:$out\AI-TUN-Guard.exe", '/target:winexe', '/platfo
     '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.ServiceProcess.dll', '/r:System.Web.Extensions.dll',
     '/r:System.Core.dll', '/r:Microsoft.CSharp.dll')
 if ($Service) { $options += "/resource:$((Resolve-Path $Service).Path),service" }
-& $compiler $options "$PSScriptRoot\Main.cs" "$PSScriptRoot\State.cs" "$PSScriptRoot\Setup.cs"
+$sources = 'Main.cs','State.cs','Setup.cs','Checks.cs','CheckView.cs','Look.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+& $compiler $options $sources
 if ($LASTEXITCODE) { throw 'Build failed' }
 Get-Item "$out\AI-TUN-Guard.exe" | Select-Object Name,Length
+if ($TestWindow) {
+    $tests = $options | Where-Object { $_ -notmatch '^/(out:|target:|resource:)' }
+    & $compiler $tests "/out:$out\AppTests.exe" /main:AppTests $sources "$PSScriptRoot\..\..\tests\AppTests.cs"
+    if ($LASTEXITCODE) { throw 'Window test build failed' }
+    & "$out\AppTests.exe"
+    if ($LASTEXITCODE) { throw 'Window tests failed' }
+}

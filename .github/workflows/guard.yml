@@ -72,6 +72,8 @@ jobs:
           persist-credentials: false
       - name: Full TUN takeover, names, long connections and network changes
         shell: powershell
+        env:
+          GUARD_EXIT_SMOKE: ${{ contains(github.event.head_commit.message, '[exit]') }}
         run: ./lab/Run.ps1 -Test Network
 
   setup-lab:

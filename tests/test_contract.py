@@ -3,12 +3,20 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class GuardTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Requires Windows PowerShell")
+    def test_window_offline(self):
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                            "-File", str(ROOT / "src/app/Build.ps1"), "-OutDir", folder, "-TestWindow"],
+                           check=True, timeout=60)
+
     def test_guard_install_contract(self):
         folder = ROOT
         ps = (folder / "AiTunGuard.ps1").read_text("utf8")

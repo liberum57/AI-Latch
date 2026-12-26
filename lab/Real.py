@@ -140,10 +140,10 @@ def decisions(since, extra):
     return out, direct, refused
 
 
-def phase(label, seconds, action=None, launch=True):
+def phase(label, seconds, action=None, launch=True, since=None):
     if launch:
         stop()
-    since, extra = now(), {}
+    since, extra = since or now(), {}
     if launch:
         start()
     if action:
@@ -211,12 +211,23 @@ def main():
         out = phase("core killed under running applications", 20, crash, launch=False)
         case("Clash killed under running applications: nothing direct",
              lambda: Common.expect({name: count["direct"] for name, count in out.items()}, dict.fromkeys(APPS, 0)))
+        # Start the audit before restarting the core. An app may reconnect
+        # immediately, including during the three seconds allowed for startup.
+        recovery = now()
         proc = core(token, ways)
         case("core back", protected, "core restart to protected")
         time.sleep(3)
-        out = phase("core back, applications kept running", 25, launch=False)
-        for name in ("Claude desktop", "Antigravity", "ChatGPT and Codex from the Store"):
-            case(f"Clash back, reconnects by itself: {name}", lambda name=name: out[name]["proxy"] or 1 / 0)
+        out = phase("core back, applications kept running", 25, launch=False, since=recovery)
+        expected = ("Claude desktop", "Antigravity", "ChatGPT and Codex from the Store")
+        if any(not out[name]["proxy"] for name in expected):
+            # A silent client may be backing off. Leave it running and retain
+            # the original direct-connection evidence across the entire wait.
+            later = phase("extended reconnect window", 45, launch=False, since=recovery)
+            for name in out:
+                out[name] |= later[name]
+        for name in expected:
+            case(f"Clash back, reconnects by itself: {name}",
+                 lambda name=name: Common.expect(out[name]["proxy"] > 0, True))
         case("Clash back: nothing direct",
              lambda: Common.expect({name: count["direct"] for name, count in out.items()}, dict.fromkeys(APPS, 0)))
     finally:

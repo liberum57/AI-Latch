@@ -150,6 +150,32 @@ def online():
           "catch{sleep 1}};exit 1")
 
 
+def exit_check(online):
+    # Call the real entry point, without a test bypass in the product. Never log
+    # IPs, location, untrusted remote content or credentials.
+    program = r"""
+    $ErrorActionPreference='Stop'
+    $asm=[Reflection.Assembly]::LoadFile((Resolve-Path 'AI-TUN-Guard.exe').Path)
+    $check=$asm.GetType('ExitCheck').GetMethod('Run')
+    $timer=New-Object Threading.CancellationTokenSource
+    $timer.CancelAfter(12000)
+    try {
+        $where=$check.Invoke($null,@($timer.Token))
+        if(!$where.Address -or !$where.Country -or !$where.WindowsZone){exit 3}
+        Write-Output 'OK'
+        if($where.Chat){Write-Host 'ChatGPT web trace returned an IP' -ForegroundColor Green}
+        if($where.Claude){Write-Host 'Claude web trace returned an IP' -ForegroundColor Green}
+    } catch {
+        Write-Output ($_.Exception.GetBaseException().GetType().Name)
+    }
+    """
+    result = shell(program)
+    if online and result.startswith("OK"):
+        print("EXIT", result.replace("\n", " "), flush=True)
+        return
+    Common.expect(result, "OK" if online else "InvalidOperationException")
+
+
 def main():
     wire = Wire()
     CLIENT.parent.mkdir(parents=True)
@@ -174,6 +200,9 @@ def main():
         case("address through the proxy", once, CLIENT, ADDRESS, AI, node, ADDRESS)
         case("ordinary program through the proxy", once, CONTROL, NAME, ORDINARY, node, NAME)
         case("ordinary direct access works", online)
+        if os.getenv("GUARD_EXIT_SMOKE") == "true":
+            # A single opt-in external check through the hosted machine's TUN.
+            case("exit probe with hosted TUN, location parsed", exit_check, True)
         case("control: the observer works beside the full takeover", wire.expect, CONTROL, True, "tcp-bound")
 
         held = talk(CLIENT, NAME, AI)
@@ -203,6 +232,7 @@ def main():
         breaking("Tun Mode switched off", wire, lambda: tun(False))
         case("Tun Mode off noticed", until, lambda: status().get("state") == "waiting", "Tun Mode off to waiting")
         case("Tun Mode off: application offline", offline)
+        case("no TUN: exit probe refuses to start", exit_check, False)
         case("Tun Mode off: ordinary direct access", online)
         breaking("Tun Mode switched on", wire, lambda: tun(True))
         case("Tun Mode on noticed", protected, "Tun Mode on to protected")
