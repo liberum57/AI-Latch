@@ -75,7 +75,7 @@ def sent_v6(exe):
         (ROOT / name).unlink(missing_ok=True)
     monitor("filter", "remove")
     monitor("filter", "add", "lab", "-i", "2001:db8:42::42")
-    begun = monitor("start", "--capture", "--comp", "nics", "--type", "flow", "--pkt-size", "0", "--file-name", str(ROOT / "v6.etl"))
+    begun = monitor("start", "--capture", "--type", "flow", "--pkt-size", "0", "--file-name", str(ROOT / "v6.etl"))
     procs = [subprocess.Popen([str(exe), "plain", kind, "6"], stdout=subprocess.DEVNULL) for kind in ("tcp", "udp", "udpto")]
     time.sleep(4)
     for proc in procs:
@@ -88,19 +88,20 @@ def sent_v6(exe):
     lines, seen = (ROOT / "v6.txt").read_text("utf8", "replace").splitlines(), {"tcp": 0, "udp": 0}
     for line in lines:
         if "> 2001:db8:42::42.38659" in line:
-            print("IPV6", exe.name, line.strip()[-110:], flush=True)
             seen["udp" if "udp" in line.lower() else "tcp"] += 1
     print("IPV6", exe.name, seen, "of", len(lines), "lines", flush=True)
     return seen
 
 
 def refused_v6():
-    """There is no public IPv6 here. A fixed neighbour makes the packets really leave the stack."""
-    nic = shell("(Get-NetIPInterface -AddressFamily IPv6 -ConnectionState Connected | "
-                "Where-Object InterfaceAlias -notlike 'Loopback*' | Select-Object -First 1).ifIndex")
-    shell(f"New-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::/64 -PolicyStore ActiveStore | Out-Null; "
-          f"New-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 -LinkLayerAddress 02-00-00-00-00-42 "
-          "-State Permanent -PolicyStore ActiveStore | Out-Null")
+    """There is no public IPv6 here. An address, a route that wins over the proxy adapter and a
+    fixed neighbour make packets really leave. The ordinary program proves that they do."""
+    nic = shell(f"(Get-NetIPInterface -AddressFamily IPv6 -ConnectionState Connected | Where-Object {{ $_.InterfaceAlias "
+                f"-notlike 'Loopback*' -and $_.InterfaceAlias -ne '{ADAPTER}' }} | Select-Object -First 1).ifIndex")
+    shell(f"New-NetIPAddress -InterfaceIndex {nic} -IPAddress 2001:db8:43::1 -PrefixLength 64 -PolicyStore ActiveStore | Out-Null; "
+          f"New-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::42/128 -PolicyStore ActiveStore | Out-Null; "
+          f"New-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 -LinkLayerAddress 020000000042 "
+          "-State Permanent -PolicyStore ActiveStore | Out-Null; Start-Sleep 3")
     try:
         ordinary, application = sent_v6(CONTROL), sent_v6(CLIENT)
         if not ordinary["tcp"] or not ordinary["udp"]:
@@ -108,7 +109,8 @@ def refused_v6():
         expect(application, {"tcp": 0, "udp": 0})
     finally:
         shell(f"Remove-NetNeighbor -InterfaceIndex {nic} -IPAddress 2001:db8:42::42 -Confirm:$false; "
-              f"Remove-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::/64 -Confirm:$false")
+              f"Remove-NetRoute -InterfaceIndex {nic} -DestinationPrefix 2001:db8:42::42/128 -Confirm:$false; "
+              "Remove-NetIPAddress -IPAddress 2001:db8:43::1 -Confirm:$false")
 
 
 def flows(name, exe):
@@ -163,6 +165,8 @@ def main():
         shell(f"New-NetRoute -InterfaceAlias {ADAPTER} -DestinationPrefix 192.0.2.0/24 -NextHop {hop} "
               "-RouteMetric 0 -PolicyStore ActiveStore | Out-Null")
         case("proxy route back", retry, CLIENT)
+
+        case("proxy running, IPv6 route around it: only the ordinary program leaves", refused_v6)
 
         switch(token, "direct")
         case("known limit: in Direct mode the core itself connects directly", wire.expect, CLIENT, True)
