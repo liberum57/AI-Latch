@@ -9,6 +9,8 @@
 #include <set>
 #include <string>
 #include <vector>
+#pragma comment(lib,"Advapi32.lib")
+#pragma comment(lib,"User32.lib")
 
 namespace catalog {
 

@@ -4,8 +4,6 @@
 #include <cstdio>
 #include <ctime>
 #include <memory>
-#pragma comment(lib,"Advapi32.lib")
-#pragma comment(lib,"User32.lib")
 
 namespace {
 constexpr wchar_t Service[]=L"AITunGuard";
