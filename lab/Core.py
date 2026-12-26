@@ -1,4 +1,5 @@
 """Hosted CI only. No real subscriptions, TUN, system proxy or public targets."""
+import contextlib
 import hashlib
 import http.client
 import json
@@ -91,6 +92,84 @@ def policy(kind):
     subprocess.run([str(ROOT / "Policy.exe"), "0", "none", kind], check=True, timeout=8)
 
 
+@contextlib.contextmanager
+def flow(name, kind):
+    with subprocess.Popen([str(ROOT / name), "stream", kind], stdin=subprocess.PIPE) as proc:
+        try:
+            if kind == "udp":
+                yield proc, udp
+            else:
+                sink = UP if kind == "pin" else TARGETS[0]
+                ready = select.select(list(listeners.values()), [], [], 6)[0]
+                if ready != [listeners[sink]]:
+                    raise RuntimeError("Wrong or missing stream endpoint")
+                with listeners[sink].accept()[0] as peer:
+                    peer.settimeout(4)
+                    if sink == UP:
+                        header = b""
+                        while b"\r\n\r\n" not in header:
+                            chunk = peer.recv(4096)
+                            if not chunk or len(header) > 8192:
+                                raise RuntimeError("Incomplete proxy handshake")
+                            header += chunk
+                        if not header.startswith(b"CONNECT 127.0.0.1:38652 "):
+                            raise RuntimeError("Unexpected proxy target")
+                        peer.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                    yield proc, peer
+        finally:
+            proc.stdin.close()
+            if proc.wait(timeout=6):
+                raise RuntimeError("Stream client failed")
+
+
+def marker(pair, byte, expect):
+    proc, peer = pair
+    proc.stdin.write(byte + b"\n")
+    proc.stdin.flush()
+    peer.settimeout(4 if expect else 1.2)
+    try:
+        data = peer.recv(10)
+    except (ConnectionResetError, TimeoutError):
+        data = b""
+    print("marker", byte, "received", data, flush=True)
+    if data != (byte if expect else b"") or proc.poll() is not None:
+        raise RuntimeError("Unexpected established-flow delivery")
+
+
+def continuous(token):
+    client = "GuardTestClient.exe"
+    switch(token, "direct")
+    with flow(client, "mixed") as old, flow("Control.exe", "mixed") as ordinary:
+        marker(old, b"A", True)
+        marker(ordinary, b"B", True)
+        with flow(client, "udp") as datagram:
+            marker(datagram, b"C", True)
+            start = time.perf_counter()
+            policy("hold")
+            print("Hold command to exit ms", round((time.perf_counter()-start)*1000, 2))
+            marker(old, b"D", False)
+            marker(datagram, b"E", False)
+            marker(ordinary, b"F", True)
+    policy("cleanup")
+    switch(token, "rule")
+    policy("pin")
+    ingress(client, "block")
+    with flow(client, "pin") as existing:
+        marker(existing, b"G", True)
+        switch(token, "direct")
+        with flow("Control.exe", "mixed") as ordinary:
+            marker(ordinary, b"H", True)
+            marker(existing, b"I", True)
+            with flow(client, "pin") as fresh:
+                marker(fresh, b"J", True)
+                policy("hold")
+                marker(fresh, b"K", False)
+                marker(existing, b"L", False)
+                marker(ordinary, b"M", True)
+    policy("cleanup")
+    switch(token, "rule")
+
+
 def shared(token):
     client = "GuardTestClient.exe"
     future = "next/GuardTestClient.exe"
@@ -124,6 +203,8 @@ ipv6: true
 log-level: warning
 proxies:
   - {{name: TestNode, type: http, server: 127.0.0.1, port: 38651}}
+listeners:
+  - {{name: GuardTestIn, type: mixed, listen: 127.0.0.1, port: 38654, proxy: TestNode}}
 rules:
   - MATCH,TestNode
 """, encoding="ascii")
@@ -140,6 +221,7 @@ rules:
         else:
             raise RuntimeError("Core failed to listen")
         if shared_test:
+            continuous(token)
             shared(token)
             return
         for current in (["rule", "direct", "rule"] if mode == "rule" else [mode]):
@@ -157,6 +239,8 @@ rules:
 
 if __name__ == "__main__":
     prepare()
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(("127.0.0.1", 38655))
     listeners = {ep: socket.create_server(ep, family=socket.AF_INET6 if ":" in ep[0] else socket.AF_INET)
                  for ep in [UP, *TARGETS]}
     run("direct", False)

@@ -56,13 +56,19 @@ struct Session {
         c[1].conditionValue.uint64 = &trusted;
         add(layer, c, trusted ? 2 : 1, key);
     }
-    void restrictCore() {
+    void restrictEndpoint(bool pinnedClient) {
         // Independent blocks implement AND for the allowed tuple. No permit overrides.
         FWPM_FILTER_CONDITION0 c[2] = {};
         c[0].fieldKey = FWPM_CONDITION_ALE_APP_ID;
         c[0].matchType = FWP_MATCH_EQUAL;
         c[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;
         c[0].conditionValue.byteBlob = app;
+        wchar_t leaf[] = L"\\guardtestclient.exe";
+        FWP_BYTE_BLOB tail = {sizeof(leaf), reinterpret_cast<UINT8*>(leaf)};
+        if (pinnedClient) {
+            c[0].matchType = FWP_MATCH_PREFIX;
+            c[0].conditionValue.byteBlob = &tail;
+        }
         GUID keys[] = {coreKey(0),coreKey(1),coreKey(2),coreKey(3)};
         add(FWPM_LAYER_ALE_AUTH_CONNECT_V6, c, 1, &keys[0]);
         c[1].matchType = FWP_MATCH_NOT_EQUAL;
@@ -72,7 +78,7 @@ struct Session {
         add(FWPM_LAYER_ALE_AUTH_CONNECT_V4, c, 2, &keys[1]);
         c[1].fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
         c[1].conditionValue.type = FWP_UINT16;
-        c[1].conditionValue.uint16 = 38651;
+        c[1].conditionValue.uint16 = pinnedClient ? 38654 : 38651;
         add(FWPM_LAYER_ALE_AUTH_CONNECT_V4, c, 2, &keys[2]);
         c[1].fieldKey = FWPM_CONDITION_IP_PROTOCOL;
         c[1].conditionValue.type = FWP_UINT8;
@@ -122,6 +128,12 @@ int wmain(int argc, wchar_t **argv) {
             check(FwpmTransactionCommit0(s.engine));
             return 0;
         }
+        if (kind == L"pin") {
+            check(FwpmTransactionBegin0(s.engine, 0));
+            s.restrictEndpoint(true);
+            check(FwpmTransactionCommit0(s.engine));
+            return 0;
+        }
         if (kind == L"hold") {
             check(FwpmTransactionBegin0(s.engine, 0));
             s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V4, 0, &next4, true);
@@ -145,7 +157,7 @@ int wmain(int argc, wchar_t **argv) {
         if (!core) check(ConvertInterfaceIndexToLuid(static_cast<NET_IFINDEX>(_wtoi(argv[1])), &luid));
         // The initial baseline and ordinary control must remain reachable.
         check(FwpmTransactionBegin0(s.engine, 0));
-        if (core) s.restrictCore();
+        if (core) s.restrictEndpoint(false);
         else {
             s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V4, luid.Value, transient ? nullptr : &v4, suffix);
             s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V6, luid.Value, transient ? nullptr : &v6, suffix);

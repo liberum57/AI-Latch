@@ -51,7 +51,36 @@ class Client {
         }
         return 0;
     }
+    // Maintain one flow across policy changes. Only the receiver decides delivery.
+    static int StreamProbe(string mode) {
+        bool udp=mode=="udp";
+        using(var s=new Socket(AddressFamily.InterNetwork,udp?SocketType.Dgram:SocketType.Stream,
+                               udp?ProtocolType.Udp:ProtocolType.Tcp)) {
+            s.ReceiveTimeout=s.SendTimeout=3000;
+            s.Connect(IPAddress.Loopback,udp?38655:mode=="pin"?38654:38650);
+            if(!udp) {
+                s.Send(System.Text.Encoding.ASCII.GetBytes("CONNECT 127.0.0.1:38652 HTTP/1.1\r\nHost: 127.0.0.1:38652\r\n\r\n"));
+                string line="";
+                var b=new byte[1];
+                while(!line.EndsWith("\r\n\r\n")) {
+                    if(s.Receive(b)!=1 || line.Length>2048) return 2;
+                    line+=(char)b[0];
+                }
+                if(!line.Contains(" 200 ")) return 3;
+            }
+            string cmd;
+            while((cmd=Console.ReadLine())!=null) {
+                try {
+                    if(s.Send(System.Text.Encoding.ASCII.GetBytes(cmd))!=cmd.Length) return 4;
+                } catch(SocketException e) {
+                    Console.WriteLine("socket {0}",e.SocketErrorCode);
+                }
+            }
+            return 0;
+        }
+    }
     static int Main(string[] args) {
+        if(args[0]=="stream") return StreamProbe(args[1]);
         if(args.Length==2 && args[0]=="tun") return Probe(int.Parse(args[1]));
         if(args[0]=="ingress") {
             bool blocked=args[1]=="block";
