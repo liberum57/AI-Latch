@@ -100,7 +100,7 @@ def breaking(name, wire, action):
     case(f"{name}: nothing escapes", body)
 
 
-def core(token):
+def core(token, first=""):
     Path("config.yaml").write_text(f"""mixed-port: 38650
 allow-lan: false
 external-controller: 127.0.0.1:38653
@@ -124,7 +124,7 @@ tun:
   dns-hijack: ['any:53']
 proxies:
   - {{name: LabNode, type: socks5, server: 127.0.0.1, port: 38657, udp: true}}
-rules:
+rules:{first}
   - DOMAIN-SUFFIX,guard-test.example,LabNode
   - IP-CIDR,192.0.2.0/24,LabNode,no-resolve
   - MATCH,DIRECT
