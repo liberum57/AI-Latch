@@ -66,13 +66,13 @@ def explore(app, client, guard):
     shell("Get-NetRoute -AddressFamily IPv4 | Sort-Object DestinationPrefix | "
           "Format-Table ifIndex,DestinationPrefix,NextHop,RouteMetric,InterfaceMetric | Out-String | Write-Host; "
           "[Environment]::OSVersion.VersionString | Write-Host")
+    # Off by default. Windows then accepts connection policies but silently ignores them.
+    for family in ("ipv4", "ipv6"):
+        subprocess.run(["netsh", "interface", family, "set", "global", "routepolicies=enabled", "store=active"],
+                       check=True, timeout=15)
     found = None
-    for how in ("ir", "ihr", "isr", "hr", "ie", "ihe", "ise", "i"):
+    for how in ("ir", "ie", "i", "ia", "if", "isf", "ihf"):
         steer("steer", app, guard, how, exact)
-        if how == "ir":
-            shell("netsh wfp show state file=state.xml | Out-Null; "
-                  "$x=Get-Content state.xml -Raw; $i=$x.IndexOf('Guard isolated steering'); "
-                  "if($i -lt 0) {'POLICY absent from state'|Write-Host} else {$x.Substring([Math]::Max(0,$i-900),2600)|Write-Host}")
         where = "nowhere"
         with subprocess.Popen([str(exact), "plain", "tcp", "4"]) as proc:
             hit = select.select([Plain.server, Plain.other], [], [], 3)[0]
@@ -82,10 +82,12 @@ def explore(app, client, guard):
             proc.kill()
         print("DIAG", how, "->", where, flush=True)
         steer("cleanup-steer", "-", 0)
-        if where == "dedicated entry" and not found:
+        if where == "dedicated entry" and how in ("if", "ia", "isf", "ihf") and not found:
             found = how
     if not found:
         raise RuntimeError("No usable steering variant")
+    for prefix in ("192.0.2.0/24", "0.0.0.0/0", "::/0"):
+        shell(f"Remove-NetRoute -InterfaceIndex {guard} -DestinationPrefix '{prefix}' -Confirm:$false")
     return found, exact
 
 
