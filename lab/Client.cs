@@ -96,6 +96,18 @@ class Client {
         }
     }
     static int Main(string[] args) {
+        if(args[0]=="plain") {
+            bool udp=args[1]=="udp";
+            var ip=IPAddress.Parse(args[2]=="6"?"2001:db8:42::42":"192.0.2.42");
+            using(var s=new Socket(ip.AddressFamily,udp?SocketType.Dgram:SocketType.Stream,
+                                   udp?ProtocolType.Udp:ProtocolType.Tcp)) {
+                s.ReceiveTimeout=s.SendTimeout=5000;
+                s.Connect(ip,38659);
+                s.Send(new byte[]{71});
+                var b=new byte[1];
+                return s.Receive(b)==1 && b[0]==82 ? 0 : 1;
+            }
+        }
         if(args[0]=="stream") return StreamProbe(args[1]);
         if(args.Length==2 && args[0]=="tun") return Probe(int.Parse(args[1]));
         if(args[0]=="ingress") {

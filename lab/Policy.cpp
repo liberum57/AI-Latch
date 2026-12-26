@@ -151,7 +151,8 @@ int wmain(int argc, wchar_t **argv) {
             check(FwpmTransactionCommit0(s.engine));
             return 0;
         }
-        const bool suffix = kind == L"suffix" || kind == L"moving";
+        const bool tunnel = kind == L"tunnel";
+        const bool suffix = tunnel || kind == L"suffix" || kind == L"moving";
         if (!core && !transient && !suffix && kind != L"persistent") return 2;
         NET_LUID luid = {};
         if (!core) check(ConvertInterfaceIndexToLuid(static_cast<NET_IFINDEX>(_wtoi(argv[1])), &luid));
@@ -163,7 +164,7 @@ int wmain(int argc, wchar_t **argv) {
             s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V6, luid.Value, transient ? nullptr : &v6, suffix);
         }
         check(FwpmTransactionCommit0(s.engine));
-        if (core) return 0;
+        if (core || tunnel) return 0;
         std::cout << "READY" << std::endl;
         HANDLE done = OpenEventW(SYNCHRONIZE, FALSE, argv[2]);
         if (!done) return 3;

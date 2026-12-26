@@ -14,6 +14,11 @@ try {
     & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /out:GuardTestClient.exe "$PSScriptRoot\Client.cs"
     if ($LASTEXITCODE) { throw 'Client build failed' }
     Copy-Item GuardTestClient.exe Control.exe
+    if ($env:GUARD_PLAIN_LAB -eq '1') {
+        python -B "$PSScriptRoot\Plain.py"
+        if ($LASTEXITCODE) { throw 'Plain socket experiment failed' }
+        return
+    }
     if ($env:GUARD_CORE_LAB -eq '1') {
         python -B "$PSScriptRoot\Core.py"
         if ($LASTEXITCODE) { throw 'Core experiment failed' }
