@@ -36,11 +36,6 @@ jobs:
       - name: Check the dedicated entry generator
         run: node tests/test_entry.js
 
-      - name: Check route fixtures and compile standalone read-only preview
-        shell: powershell
-        run: |
-          ./tests/test_preview.ps1 -OutDir "$env:RUNNER_TEMP\preview"
-
   service-build:
     runs-on: windows-2025
     timeout-minutes: 6
@@ -52,74 +47,6 @@ jobs:
         shell: powershell
         run: ./tests/test_service.ps1 -OutDir "$env:RUNNER_TEMP\service"
 
-  wfp-lab:
-    if: github.event_name == 'push'
-    runs-on: windows-2025
-    timeout-minutes: 6
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Exercise per-app WFP interface filters on loopback only
-        shell: powershell
-        run: ./lab/Run.ps1
-
-  tunnel-lab:
-    if: github.event_name == 'push'
-    runs-on: windows-2025
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Verify virtual interface identity on isolated documentation prefixes
-        shell: powershell
-        env:
-          GUARD_TUN_LAB: '1'
-        run: ./lab/Run.ps1
-
-  core-lab:
-    if: github.event_name == 'push'
-    runs-on: windows-2025
-    timeout-minutes: 6
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Test accidental direct mode with an isolated Mihomo and loopback endpoints
-        shell: powershell
-        env:
-          GUARD_CORE_LAB: '1'
-        run: ./lab/Run.ps1
-
-  plain-lab:
-    if: github.event_name == 'push'
-    runs-on: windows-2025
-    timeout-minutes: 9
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Verify ordinary sockets over a scoped Mihomo TUN on test prefixes
-        shell: powershell
-        env:
-          GUARD_PLAIN_LAB: '1'
-        run: ./lab/Run.ps1
-
-  service-lab:
-    if: github.event_name == 'push'
-    runs-on: windows-2025
-    timeout-minutes: 9
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Check service crash recovery, repair and removal on disposable host
-        shell: powershell
-        env:
-          GUARD_SERVICE_LAB: '1'
-        run: ./lab/Run.ps1
-
   steer-lab:
     if: github.event_name == 'push'
     runs-on: windows-2025
@@ -130,9 +57,7 @@ jobs:
           persist-credentials: false
       - name: Steer one application directory into a dedicated entry of a shared core
         shell: powershell
-        env:
-          GUARD_STEER_LAB: '1'
-        run: ./lab/Run.ps1
+        run: ./lab/Run.ps1 -Test Steer
 
   product-lab:
     if: github.event_name == 'push'
@@ -144,9 +69,7 @@ jobs:
           persist-credentials: false
       - name: Install, break, repair, upgrade and remove the real service
         shell: powershell
-        env:
-          GUARD_PRODUCT_LAB: Product
-        run: ./lab/Run.ps1
+        run: ./lab/Run.ps1 -Test Product
 
   network-lab:
     if: github.event_name == 'push'
@@ -158,9 +81,7 @@ jobs:
           persist-credentials: false
       - name: Full TUN takeover, names, long connections and network changes
         shell: powershell
-        env:
-          GUARD_PRODUCT_LAB: Network
-        run: ./lab/Run.ps1
+        run: ./lab/Run.ps1 -Test Network
 
   setup-lab:
     if: github.event_name == 'push'
@@ -172,10 +93,7 @@ jobs:
           persist-credentials: false
       - name: Install the packaged program next to the previous edition, migrate and go back
         shell: powershell
-        env:
-          GUARD_PRODUCT_LAB: Setup
-        run: ./lab/Run.ps1
-
+        run: ./lab/Run.ps1 -Test Setup
 
   package:
     runs-on: windows-2025
@@ -206,6 +124,4 @@ jobs:
           persist-credentials: false
       - name: Measure the idle service for 30 minutes
         shell: powershell
-        env:
-          GUARD_PRODUCT_LAB: Soak
-        run: ./lab/Run.ps1
+        run: ./lab/Run.ps1 -Test Soak

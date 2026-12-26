@@ -16,9 +16,7 @@ import subprocess
 import threading
 import time
 
-import Core
 from Core import ROOT, prepare
-import Product
 from Product import APP, CLIENT, INSTALLED, guard, pid, status, until
 import Steer
 from Steer import case, shell
@@ -35,7 +33,10 @@ class Upstream:
 
     def loop(self):
         while True:
-            peer = self.sock.accept()[0]
+            try:
+                peer = self.sock.accept()[0]
+            except OSError:
+                return  # closed on purpose
             threading.Thread(target=self.serve, args=(peer,), daemon=True).start()
 
     def serve(self, peer):
@@ -279,6 +280,12 @@ def main():
         guard("repair")
         case("repair restores routing", once, CLIENT, NAME, AI, node, NAME)
 
+        node.sock.close()  # the node is unreachable while the core keeps running
+        breaking("node outage", other, wire, lambda: None)
+        case("node outage: application offline", offline)
+        node = Upstream(38657)
+        case("node back: dedicated entry", once, CLIENT, NAME, AI, node, NAME)
+
         def crash():
             proc.kill()
             proc.wait(timeout=10)
@@ -299,7 +306,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if os.environ.get("GUARD_PRODUCT_LAB") != "Network" or INSTALLED.exists() or APP.exists():
+    if os.environ.get("GUARD_LAB") != "Network" or INSTALLED.exists() or APP.exists():
         raise SystemExit("Only for a fresh disposable CI machine")
     prepare()
     shutil.copyfile("GuardLabCore.exe", "mihomo.exe")

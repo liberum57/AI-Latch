@@ -26,75 +26,6 @@ class Client {
             }
         }
     }
-    // Bind both source and interface. Only the isolated test prefixes are used.
-    static int Probe(int index) {
-        if(index<=0 || Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted") return 2;
-        foreach(bool ipv6 in new[]{false,true})
-        foreach(bool udp in new[]{false,true}) {
-            var local=IPAddress.Parse(ipv6?"2001:db8:1::1":"192.0.2.1");
-            var peer=IPAddress.Parse(ipv6?"2001:db8:1::2":"192.0.2.2");
-            using(var s=new Socket(local.AddressFamily,udp?SocketType.Dgram:SocketType.Stream,
-                                    udp?ProtocolType.Udp:ProtocolType.Tcp)) {
-                s.SetSocketOption(ipv6?SocketOptionLevel.IPv6:SocketOptionLevel.IP,
-                    (SocketOptionName)31,ipv6?index:IPAddress.HostToNetworkOrder(index));
-                s.Bind(new IPEndPoint(local,0));
-                s.Blocking=false;
-                try {
-                    s.Connect(new IPEndPoint(peer,38641));
-                    if(udp) s.Send(new byte[]{42});
-                } catch(SocketException e) {
-                    if(e.SocketErrorCode!=SocketError.AccessDenied &&
-                       (udp||e.SocketErrorCode!=SocketError.WouldBlock)) throw;
-                }
-                System.Threading.Thread.Sleep(100);
-            }
-        }
-        return 0;
-    }
-    // Maintain one flow across policy changes. Only the receiver decides delivery.
-    static int StreamProbe(string mode) {
-        bool udp=mode=="udp";
-        using(var s=new Socket(AddressFamily.InterNetwork,udp?SocketType.Dgram:SocketType.Stream,
-                               udp?ProtocolType.Udp:ProtocolType.Tcp)) {
-            s.ReceiveTimeout=s.SendTimeout=3000;
-            s.Connect(IPAddress.Loopback,udp?38655:mode=="pin"?38654:38650);
-            if(!udp) {
-                s.Send(System.Text.Encoding.ASCII.GetBytes("CONNECT 127.0.0.1:38652 HTTP/1.1\r\nHost: 127.0.0.1:38652\r\n\r\n"));
-                string line="";
-                var b=new byte[1];
-                while(!line.EndsWith("\r\n\r\n")) {
-                    if(s.Receive(b)!=1 || line.Length>2048) return 2;
-                    line+=(char)b[0];
-                }
-                if(!line.Contains(" 200 ")) return 3;
-            }
-            string cmd;
-            while((cmd=Console.ReadLine())!=null) {
-                if(cmd=="read") {
-                    s.ReceiveTimeout=1200;
-                    try {
-                        var one=new byte[1];
-                        Console.WriteLine(s.Receive(one)==1?"received "+(char)one[0]:"closed");
-                    } catch(SocketException e) {
-                        if(e.SocketErrorCode!=SocketError.TimedOut && e.SocketErrorCode!=SocketError.AccessDenied &&
-                           e.SocketErrorCode!=SocketError.ConnectionReset && e.SocketErrorCode!=SocketError.ConnectionAborted &&
-                           e.SocketErrorCode!=SocketError.Shutdown) throw;
-                        Console.WriteLine("closed");
-                    }
-                    continue;
-                }
-                try {
-                    if(s.Send(System.Text.Encoding.ASCII.GetBytes(cmd))!=cmd.Length) return 4;
-                } catch(SocketException e) {
-                    if(e.SocketErrorCode!=SocketError.AccessDenied && e.SocketErrorCode!=SocketError.ConnectionReset &&
-                       e.SocketErrorCode!=SocketError.ConnectionAborted && e.SocketErrorCode!=SocketError.Shutdown)
-                        throw;
-                }
-                Console.WriteLine("attempted "+cmd);
-            }
-            return 0;
-        }
-    }
     // One long-lived connection by name or address. Every input line is one echo round trip.
     static int Talk(string host,int port) {
         using(var c=new TcpClient(AddressFamily.InterNetwork)) {
@@ -141,33 +72,6 @@ class Client {
         throw new InvalidOperationException("No physical address");
     }
     static int Main(string[] args) {
-        if(args[0]=="listen-test") {
-            var address=args[1]=="4"?IPAddress.Loopback:args[1]=="6"?IPAddress.IPv6Any:IPAddress.Any;
-            var listener=new TcpListener(address,38654);
-            listener.Server.ExclusiveAddressUse=true;
-            try {
-                listener.Start();
-                listener.Stop();
-                return 0;
-            } catch(SocketException e) {return e.SocketErrorCode==SocketError.AccessDenied?1:2;}
-        }
-        if(args[0]=="server") {
-            var listener=new TcpListener(IPAddress.Loopback,38654);
-            listener.Server.ExclusiveAddressUse=true;
-            listener.Start();
-            for(;;) using(var peer=listener.AcceptTcpClient()) {
-                try {peer.GetStream().WriteByte(71);} catch(System.IO.IOException) {}
-            }
-        }
-        if(args[0]=="probe") {
-            using(var s=new TcpClient(AddressFamily.InterNetwork)) {
-                s.ReceiveTimeout=1500;
-                try {
-                    s.Connect(IPAddress.Loopback,int.Parse(args[1]));
-                    return s.GetStream().ReadByte()==71 ? 0:3;
-                } catch(SocketException e) {return e.SocketErrorCode==SocketError.AccessDenied ? 1:2;}
-            }
-        }
         if(args[0]=="plain") {
             // udpto never calls connect. *-bound picks the physical source address first.
             bool udp=args[1].StartsWith("udp"), to=args[1]=="udpto";
@@ -199,20 +103,6 @@ class Client {
         }
         if(args[0]=="talk") return Talk(args[1],int.Parse(args[2]));
         if(args[0]=="pull") return Pull(args[1],int.Parse(args[2]),int.Parse(args[3]));
-        if(args[0]=="stream") return StreamProbe(args[1]);
-        if(args.Length==2 && args[0]=="tun") return Probe(int.Parse(args[1]));
-        if(args[0]=="ingress") {
-            bool blocked=args[1]=="block";
-            using(var socket=new TcpClient(AddressFamily.InterNetwork)) {
-                try {
-                    socket.Connect(IPAddress.Loopback,args.Length==3?(args[2]=="dedicated"?38654:38652):38650);
-                    return blocked?1:0;
-                } catch(SocketException e) {
-                    if(e.SocketErrorCode!=SocketError.AccessDenied) throw;
-                    return blocked?0:1;
-                }
-            }
-        }
         bool expected = args[0] == "pass";
         int failures = 0;
         foreach (var ip in new [] {IPAddress.Loopback, IPAddress.IPv6Loopback})

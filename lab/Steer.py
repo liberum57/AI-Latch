@@ -279,7 +279,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if os.environ.get("GUARD_STEER_LAB") != "1":
+    if os.environ.get("GUARD_LAB") != "Steer":
         raise SystemExit("Only for disposable CI")
     prepare()
     with upstreams():

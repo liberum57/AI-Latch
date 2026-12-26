@@ -231,7 +231,7 @@ def gone():
 
 
 if __name__ == "__main__":
-    if os.environ.get("GUARD_PRODUCT_LAB") != "Product" or INSTALLED.exists() or APP.exists():
+    if os.environ.get("GUARD_LAB") != "Product" or INSTALLED.exists() or APP.exists():
         raise SystemExit("Only for a fresh disposable CI machine")
     prepare()
     shutil.copyfile("GuardLabCore.exe", "mihomo.exe")
