@@ -105,7 +105,7 @@ int wmain(int argc, wchar_t **argv) {
     try {
         Session s;
         const std::wstring kind(argv[3]);
-        const bool transient = kind == L"dynamic";
+        const bool transient = kind == L"dynamic" || kind == L"moving";
         const bool core = kind == L"core";
         s.open(transient, kind == L"refresh", core);
         GUID v4 = {0x22f01eaa,0x185a,0x469e,{0x8a,0x89,0x14,0x20,0x25,0x51,0x7a,0x31}};
@@ -130,7 +130,7 @@ int wmain(int argc, wchar_t **argv) {
             }
             return 0;
         }
-        const bool suffix = kind == L"suffix";
+        const bool suffix = kind == L"suffix" || kind == L"moving";
         if (!core && !transient && !suffix && kind != L"persistent") return 2;
         NET_LUID luid = {};
         if (!core) check(ConvertInterfaceIndexToLuid(static_cast<NET_IFINDEX>(_wtoi(argv[1])), &luid));

@@ -57,9 +57,13 @@ try {
     $trusted = [int](Read-Response $first)
     Set-LabPeer $trusted
     Test-Probe $first $trusted .\GuardTestClient.exe 15
-    $policy=Start-Helper .\Policy.exe "$trusted $id dynamic"
+    $policy=Start-Helper .\Policy.exe "$trusted $id moving"
     if ((Read-Response $policy) -ne 'READY') { throw 'WFP unavailable' }
     Test-Probe $first $trusted .\GuardTestClient.exe 15
+    # New versions arrive only AFTER the policy transaction. No rescan.
+    New-Item -ItemType Directory 'vFuture' | Out-Null
+    Copy-Item .\Control.exe .\vFuture\GUARDtestCLIENT.exe
+    Test-Probe $first $trusted .\vFuture\GUARDtestCLIENT.exe 15
     $other = Start-Helper .\Tunnel.exe ''
     $newIndex = [int](Read-Response $other)
     if ($newIndex -eq $trusted) { throw 'Failed to create distinct test interfaces' }
@@ -68,6 +72,10 @@ try {
     Set-LabPeer $newIndex
     Test-Probe $other $newIndex .\Control.exe 15
     Test-Probe $other $newIndex .\GuardTestClient.exe 0
+    New-Item -ItemType Directory 'vUnseen' | Out-Null
+    Copy-Item .\Control.exe .\vUnseen\GuardTestClient.exe
+    Test-Probe $other $newIndex .\vUnseen\GuardTestClient.exe 0
+    Test-Probe $other $newIndex .\vFuture\GUARDtestCLIENT.exe 0
     if ($policy.HasExited) { throw 'Policy ended early' }
     [void]$signal.Set()
     if (!$policy.WaitForExit(5000) -or $policy.ExitCode) { throw 'Controller did not release filters' }

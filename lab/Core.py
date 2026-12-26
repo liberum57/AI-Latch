@@ -1,5 +1,8 @@
 """Hosted CI only. No real subscriptions, TUN, system proxy or public targets."""
 import hashlib
+import http.client
+import json
+import secrets
 import io
 import os
 from pathlib import Path
@@ -61,9 +64,28 @@ def probe(target, expected):
                 pass
 
 
+def switch(token, mode):
+    conn = http.client.HTTPConnection("127.0.0.1", 38653, timeout=4)
+    try:
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        conn.request("PATCH", "/configs", json.dumps({"mode": mode}), headers)
+        response = conn.getresponse()
+        response.read()
+        if response.status != 204:
+            raise RuntimeError("Test mode switch failed")
+        conn.request("GET", "/configs", headers=headers)
+        if json.load(conn.getresponse())["mode"] != mode:
+            raise RuntimeError("Mode switch not confirmed")
+    finally:
+        conn.close()
+
+
 def run(mode, protected):
+    token = secrets.token_hex(24)
     Path("config.yaml").write_text(f"""mixed-port: 38650
 allow-lan: false
+external-controller: 127.0.0.1:38653
+secret: "{token}"
 mode: {mode}
 ipv6: true
 log-level: warning
@@ -82,10 +104,15 @@ rules:
                 break
             except OSError:
                 time.sleep(0.1)
-        for target in TARGETS:
-            probe(target, UP if mode == "rule" else None if protected else target)
-            if proc.poll() is not None:
-                raise RuntimeError("Core exited during probe")
+        else:
+            raise RuntimeError("Core failed to listen")
+        for current in (["rule", "direct", "rule"] if mode == "rule" else [mode]):
+            switch(token, current)
+            print("Confirmed mode", current, "restricted", protected, flush=True)
+            for target in TARGETS:
+                probe(target, UP if current == "rule" else None if protected else target)
+                if proc.poll() is not None:
+                    raise RuntimeError("Core exited during probe")
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -100,6 +127,5 @@ if __name__ == "__main__":
     subprocess.run([str(ROOT / "Policy.exe"), "1", "none", "core"], check=True)
     run("rule", True)
     run("direct", True)
-    run("rule", True)
     subprocess.run([str(ROOT / "Policy.exe"), "0", "none", "cleanup"], check=True)
     run("direct", False)
