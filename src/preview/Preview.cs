@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
@@ -6,9 +7,9 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-public class AppRow { public string App, Result; public int Paths, Matched; }
+public class AppRow { public string App, Result; public int Paths, Matched, StableCandidates; }
 public class RouteInfo { public string State,Adapter; public int Via, Direct, Other; }
-public class Snapshot { public AppRow[] Apps; public string Firewall; public RouteInfo Route; }
+public class Snapshot { internal HashSet<string> Known; public AppRow[] Apps; public string Firewall; public RouteInfo Route; }
 
 class Preview : Form {
     bool zh = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
@@ -17,7 +18,8 @@ class Preview : Form {
     readonly Label[,] rows = new Label[4,3];
     readonly Color ink = Color.FromArgb(27,45,59), muted = Color.FromArgb(77,99,116);
     readonly Color teal = Color.FromArgb(0,103,97), red = Color.FromArgb(171,55,35);
-    bool pending;
+    bool pending, sawDirect;
+    DateTime routeTime;
     DateTime last;
     Snapshot data;
     string T(string cn,string en) { return zh ? cn : en; }
@@ -70,7 +72,7 @@ class Preview : Form {
         foot=Line(28,486,550,59,13,muted,false);
         updated=Line(28,558,376,36,13,muted,false);
         ButtonStyle(refresh,441,558,135,true);
-        refresh.Click+=async delegate { await Reload(); };
+        refresh.Click+=async delegate { await Reload(true); };
         AcceptButton=refresh;
         Render();
     }
@@ -79,16 +81,27 @@ class Preview : Form {
         foreach (int y in new[]{64,182,225,267,309,352,548}) e.Graphics.DrawLine(Pens.Gainsboro,28,y,576,y);
     }
     static Snapshot Scan() { return Inventory.Scan(); }
-    async Task Reload() {
+    async Task Reload(bool explicitCheck=false) {
         if(pending) return;
         pending=true;
         data=null;
         Render();
         try { data=await Task.Run((Func<Snapshot>)Scan); }
         catch(Exception) { data=null; }
-        last=DateTime.Now;
+        last=routeTime=DateTime.Now;
+        sawDirect=GuardPlan.RecordDirect(sawDirect,data==null?null:data.Route,explicitCheck);
         pending=false;
         if(!IsDisposed) Render();
+    }
+    async Task CheckRoute() {
+        var current=data;
+        if(current==null || current.Known==null) return;
+        var route=await Task.Run(()=>Mihomo.Read(current.Known));
+        if(IsDisposed || pending || current!=data) return;
+        current.Route=route;
+        routeTime=DateTime.Now;
+        sawDirect=GuardPlan.RecordDirect(sawDirect,route,false);
+        Render();
     }
     string RouteText(string state) {
         switch(state) {
@@ -111,7 +124,7 @@ class Preview : Form {
         locale.Text=T("English","中文");
         refresh.Text=pending?T("检查中…","Checking…"):T("重新检查","Refresh");
         refresh.Enabled=!pending;
-        updated.Text=last==default(DateTime)?"":T("上次检查  ","Last checked  ")+last.ToString("yyyy-MM-dd HH:mm:ss");
+        updated.Text=last==default(DateTime)?"":T("路径检查  ","Path check  ")+last.ToString("yyyy-MM-dd HH:mm:ss");
         note.Text=T("应用","Application");
         countHeading.Text=T("匹配 / 发现","Matched / Found");
         pathHeading.Text=T("路径检查","Path check");
@@ -136,10 +149,10 @@ class Preview : Form {
         sub.Text=data==null?T("仅检查本机，不会更改防护。","Local checks only. No changes to protection."):
             trouble?T("保持代理开启，使用 Verify-Guard 完整核验。","Keep TUN enabled and run Verify-Guard for a full check."):
             T("当前已知程序路径匹配。此结果不代表完整的防泄漏测试。","Known paths matched. This is not a full leak test.");
-        traffic.Text=T("代理路径快照","Route snapshot");
-        if(r!=null && r.State!="UNKNOWN") traffic.Text+="     PROXY "+r.Via+"    DIRECT "+r.Direct+"    "+T("其他 ","Other ")+r.Other;
+        traffic.Text=T("代理路径","Route")+(routeTime==default(DateTime)?"":"  "+routeTime.ToString("HH:mm:ss"));
+        if(r!=null && r.State!="UNKNOWN" && r.State!="DIRECT_MODE" && r.State!="NO_TUN") traffic.Text+="     PROXY "+r.Via+"    DIRECT "+r.Direct+"    "+T("其他 ","Other ")+r.Other;
         detail.Text=r==null?"":RouteText(r.State);
-        bool alert=r!=null && r.State!="OBSERVED_PROXY" && r.State!="IDLE";
+        bool alert=r!=null && GuardPlan.UnsafeRoute(r);
         detail.ForeColor=alert?red:muted;
         string nic=r==null ? null : r.Adapter;
         adapter.Text=r==null ? "" : nic=="CONSISTENT"?T("TUN 名称和地址与当前网卡一致","TUN name and address match an active adapter"):
@@ -148,13 +161,18 @@ class Preview : Form {
             nic=="OUTSIDE"?T("TUN 地址超出默认范围，请复核。","TUN address outside the default ranges."):
             T("未确认 TUN 网卡","TUN adapter not verified");
         adapter.ForeColor=nic=="CONSISTENT"?muted:red;
-        if(alert || (r!=null && nic!="CONSISTENT")) {
+        if(sawDirect && !alert && r!=null) {
+            headline.ForeColor=red;
+            headline.Text=T("本次曾检测到直连","Direct mode or traffic seen earlier");
+            sub.Text=T("确认节点并有代理连接后，请点击重新检查。","Verify the node and refresh with active proxy traffic.");
+        }
+        if(alert) {
             headline.ForeColor=red;
             headline.Text=T("代理路径需要核验","Check the proxy route");
             sub.Text=T("建议暂停敏感操作，确认代理和阻断规则后再继续。","Pause sensitive work until the proxy and rules are verified.");
         }
-        foot.Text=T("仅显示检查时的状态。未核验外部浏览器、目录链接、共享解释器和未知子进程。关闭窗口不会停止现有保护。",
-            "Point-in-time results. Excludes browsers, folder links, shared runtimes and unknown child processes. Closing this window leaves Guard running.");
+        foot.Text=T("仅提示风险，不会阻断共享内核直连。更新后新路径可能暂时缺少规则。关闭窗口不会停止现有保护。",
+            "Advisory only. Shared-core direct traffic and new version paths may escape protection. Closing this window leaves Guard running.");
     }
     [STAThread]
     static int Main(string[] args) {
@@ -174,11 +192,13 @@ class Preview : Form {
             using(var observer=new Observe())
             using(var timer=new Timer {Interval=2000}) {
                 long seen=0;
+                var sinceRoute=Stopwatch.StartNew();
+                bool reading=false;
                 bool first=false;
                 DateTime recheck=DateTime.MaxValue;
                 f.Shown+=async delegate {timer.Start();await f.Reload();};
                 timer.Tick+=async delegate {
-                    if(f.pending || f.IsDisposed) return;
+                    if(f.pending || f.IsDisposed || reading) return;
                     long stamp=observer.LastChange;
                     if(stamp!=seen) {
                         seen=stamp;
@@ -192,6 +212,10 @@ class Preview : Form {
                     } else if(DateTime.UtcNow>=recheck) {
                         recheck=DateTime.MaxValue;
                         await f.Reload();
+                    } else if(sinceRoute.ElapsedMilliseconds>=15000) {
+                        reading=true;
+                        try { await f.CheckRoute(); }
+                        finally { reading=false; sinceRoute.Restart(); }
                     }
                 };
                 Application.Run(f);

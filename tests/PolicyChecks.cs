@@ -49,7 +49,37 @@ class PolicyChecks {
             !Interfaces.Candidate(IPAddress.Parse("172.18.0.3"))) throw new Exception("Range boundary");
         if(Interfaces.Inspect("test",ip,new KeyValuePair<string,IPAddress>[0])!="MISSING")
             throw new Exception("Missing adapter accepted");
-        Console.WriteLine("13 route scenarios, 4 path and 5 adapter checks passed.");
+        var graph=new Dictionary<string,object>();
+        graph["PROXY"]=new Dictionary<string,object>{{"type","Selector"},{"all",new object[]{"inner"}},{"now","inner"}};
+        var inner=new Dictionary<string,object>{{"type","Fallback"},{"all",new object[]{"node","alias"}},{"now","node"}};
+        graph["inner"]=inner;
+        graph["node"]=new Dictionary<string,object>{{"type","Http"}};
+        graph["alias"]=new Dictionary<string,object>{{"type","Direct"}};
+        bool risk;
+        if(Mihomo.Resolve(graph,out risk)!="node" || !risk) throw new Exception("Hidden direct option");
+        inner["now"]="alias";
+        if(Mihomo.Resolve(graph,out risk)!="DIRECT") throw new Exception("Aliased direct");
+        inner["now"]="PROXY";
+        if(Mihomo.Resolve(graph,out risk)!=null) throw new Exception("Inconsistent group");
+        inner["all"]=new object[]{"PROXY"};
+        if(Mihomo.Resolve(graph,out risk)!=null) throw new Exception("Policy cycle");
+        inner["now"]="node"; inner["all"]=new object[]{"node"};
+        if(Mihomo.Resolve(graph,out risk)!="node" || risk) throw new Exception("Nested proxy");
+        graph.Remove("node");
+        if(Mihomo.Resolve(graph,out risk)!=null) throw new Exception("Missing proxy");
+        if(!GuardPlan.Stable(0,@"C:\next\CODEX.exe") || !GuardPlan.Stable(1,@"C:\v1\Claude.exe") ||
+           GuardPlan.Stable(0,"othercodex.exe") || GuardPlan.Stable(0,"node.exe") ||
+           GuardPlan.Stable(0,"python.exe") || GuardPlan.Stable(3,"installer.exe") ||
+           GuardPlan.Stable(2,"claude.exe")) throw new Exception("Unsafe name classification");
+        var ok=new RouteInfo{State="OBSERVED_PROXY",Via=1,Adapter="CONSISTENT"};
+        var idle=new RouteInfo{State="IDLE",Adapter="CONSISTENT"};
+        if(!GuardPlan.RecordDirect(false,new RouteInfo{State="DIRECT_GROUP"},true) ||
+           !GuardPlan.RecordDirect(true,ok,false) || !GuardPlan.RecordDirect(true,idle,true) ||
+           !GuardPlan.RecordDirect(true,null,true) || GuardPlan.RecordDirect(true,ok,true))
+            throw new Exception("Direct incident retention failed");
+        ok.Adapter="CONFLICT";
+        if(!GuardPlan.RecordDirect(true,ok,true)) throw new Exception("Conflict cleared warning");
+        Console.WriteLine("6 policy graph, 13 route scenarios, 4 path and 5 adapter checks passed.");
         return 0;
     }
 }

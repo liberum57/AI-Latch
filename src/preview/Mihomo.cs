@@ -63,6 +63,36 @@ static class Mihomo {
             connections==null?"UNKNOWN":info.Other>0?"OTHER_CHAIN":info.Via>0?"OBSERVED_PROXY":"IDLE";
         return info;
     }
+    // Inspect the active branch only. Neither aliases nor node names enter reports.
+    public static string Resolve(Dictionary<string,object> proxies,out bool option) {
+        option=false;
+        var seen=new HashSet<string>(StringComparer.Ordinal);
+        string name="PROXY";
+        for(int depth=0;depth<16;depth++) {
+            object entry,all,now;
+            if(!seen.Add(name) || !proxies.TryGetValue(name,out entry)) return null;
+            var node=(Dictionary<string,object>)entry;
+            string type=(string)node["type"];
+            if(String.IsNullOrWhiteSpace(type)) return null;
+            if(type.Equals("Direct",StringComparison.OrdinalIgnoreCase)) return "DIRECT";
+            if(type.StartsWith("Reject",StringComparison.OrdinalIgnoreCase)) return "REJECT";
+            if(!node.TryGetValue("all",out all)) {
+                if(depth==0 || node.ContainsKey("now")) return null;
+                return name;
+            }
+            var choices=(object[])all;
+            if(!node.TryGetValue("now",out now)||!(now is string)||!choices.Contains(now)) return null;
+            foreach(string item in choices) {
+                object candidate;
+                if(item=="DIRECT" || (proxies.TryGetValue(item,out candidate) &&
+                    String.Equals((string)((Dictionary<string,object>)candidate)["type"],"Direct",StringComparison.OrdinalIgnoreCase)))
+                    option=true;
+            }
+            name=(string)now;
+            if(name=="DIRECT" || name=="REJECT" || name=="REJECT-DROP") return name;
+        }
+        return null;
+    }
     public static RouteInfo Read(HashSet<string> paths) {
         try {
             string pipe=FindPipe();
@@ -75,9 +105,8 @@ static class Mihomo {
             bool option=false;
             object[] connections=null;
             try {
-                var group=Query(pipe,"proxies/PROXY");
-                option=((object[])group["all"]).Contains("DIRECT");
-                selected=(string)group["now"];
+                var proxies=(Dictionary<string,object>)Query(pipe,"proxies")["proxies"];
+                selected=Resolve(proxies,out option);
             } catch(Exception) {}
             try {connections=(object[])Query(pipe,"connections")["connections"];} catch(Exception) {}
             var result=Evaluate(mode,true,(bool)tun["strict-route"]&&(bool)tun["auto-route"],selected,option,connections,paths);

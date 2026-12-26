@@ -138,8 +138,10 @@ static class Inventory {
         result.Apps=new AppRow[Names.Length];
         for(int i=0;i<Names.Length;i++) {
             result.Apps[i]=Report(Names[i],groups[i],active,warnings[i]||result.Firewall=="UNKNOWN");
+            result.Apps[i].StableCandidates=groups[i].Count(path=>GuardPlan.Stable(i,path));
             paths.UnionWith(groups[i]);
         }
+        result.Known=paths;
         result.Route=Mihomo.Read(paths);
         return result;
     }
