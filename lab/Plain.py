@@ -83,8 +83,10 @@ def denied(client, kind):
     with subprocess.Popen([str(ROOT/client), "plain", kind, "4"],
                           stderr=subprocess.DEVNULL) as proc:
         try:
-            if select.select([server, other, relay, other_udp], [], [], 6)[0]:
-                raise RuntimeError("Unexpected fallback reached an upstream")
+            hit = select.select([server, other, relay, other_udp], [], [], 6)[0]
+            if hit:
+                raise RuntimeError("Unexpected fallback reached an upstream: " +
+                                   ("shared" if hit[0] in (other, other_udp) else "dedicated"))
             if proc.wait(timeout=8) == 0:
                 raise RuntimeError("Unexpected success")
         finally:

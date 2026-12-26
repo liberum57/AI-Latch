@@ -139,8 +139,17 @@ def drain(seconds=1.5):
     """The core retries a refused upstream. Absorb what belongs to an earlier probe."""
     quiet = time.monotonic() + seconds
     while time.monotonic() < quiet:
-        for sock in select.select([Plain.server, Plain.other], [], [], 0.3)[0]:
-            sock.accept()[0].close()
+        for sock in select.select([Plain.server, Plain.other, Plain.relay, Plain.other_udp], [], [], 0.3)[0]:
+            if sock.type == socket.SOCK_DGRAM:
+                with contextlib.suppress(ConnectionError):  # reset by a client that has left
+                    sock.recvfrom(2048)
+            else:
+                sock.accept()[0].close()
+
+
+def denied(*args):
+    drain()  # leftovers of earlier probes are not evidence about this one
+    Plain.denied(*args)
 
 
 @contextlib.contextmanager
@@ -231,7 +240,7 @@ def main():
             case(f"before steering {name} uses shared path", Plain.check, name, "4", "tcp", ordinary=True)
         explore(app, rel[0], guard, token)
         steer("fence", app, guard)
-        case("fence alone denies the shared path", Plain.denied, rel[0], "tcp")
+        case("fence alone denies the shared path", denied, rel[0], "tcp")
         steer("steer", app, guard)
         for mode in ("rule", "direct"):
             switch(token, mode)
@@ -245,19 +254,19 @@ def main():
                 case("sibling untouched", Plain.check, rel[2], "4", "tcp", ordinary=True)
         switch(token, "rule")
         case("loopback still works for the application", run, first, "pass")
-        case("socket bound to the physical address is denied", Plain.denied, rel[0], "tcp-bound")
-        case("datagram bound to the physical address is denied", Plain.denied, rel[0], "udp-bound")
+        case("socket bound to the physical address is denied", denied, rel[0], "tcp-bound")
+        case("datagram bound to the physical address is denied", denied, rel[0], "udp-bound")
     finally:
         proc.terminate()
         proc.wait(timeout=10)
-    case("core exit fails closed tcp", Plain.denied, rel[0], "tcp")
-    case("core exit fails closed udp", Plain.denied, rel[1], "udp")
+    case("core exit fails closed tcp", denied, rel[0], "tcp")
+    case("core exit fails closed udp", denied, rel[1], "udp")
     case("ordinary loopback after core exit", run, control, "pass")
     proc = core(token)
     try:
         again = index("LabGuard")
         print("Interface index", guard, "then", again, flush=True)
-        case("a restarted core stays fenced until prepared", Plain.denied, rel[0], "tcp")
+        case("a restarted core stays fenced until prepared", denied, rel[0], "tcp")
         isolate(again)
         entry_routes(again)
         case("persistent steering survives a core restart", Plain.check, rel[0], "4", "tcp")

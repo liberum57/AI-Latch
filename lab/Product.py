@@ -117,7 +117,7 @@ def main():
 
     guard("install")
     case("waits without a proxy core", until, lambda: status().get("state") == "waiting", "first install")
-    case("no proxy: application stays offline", Plain.denied, CLIENT, "tcp")
+    case("no proxy: application stays offline", Steer.denied, CLIENT, "tcp")
     case("no proxy: application loopback works", subprocess.run, [str(CLIENT), "pass"], check=True, timeout=15)
     case("no proxy: ordinary loopback works", subprocess.run, [str(ROOT / "Control.exe"), "pass"], check=True, timeout=15)
 
@@ -129,7 +129,7 @@ def main():
         flows("rule mode")
         case("ordinary program keeps the shared path", Plain.check, "Control.exe", "4", "tcp", ordinary=True)
         case("ordinary datagrams keep the shared path", Plain.check, "Control.exe", "4", "udp", ordinary=True)
-        case("ordinary program cannot use the entry", Plain.denied, "Control.exe", "tcp-entry")
+        case("ordinary program cannot use the entry", Steer.denied, "Control.exe", "tcp-entry")
         case("ordinary proxy port closed to the application", loopback, CLIENT, 38650, False)
         case("ordinary proxy port open to others", loopback, ROOT / "Control.exe", 38650, True)
         LATER.parent.mkdir(parents=True)
@@ -138,7 +138,7 @@ def main():
         switch(token, "direct")
         flows("direct mode", families=("4",))
         switch(token, "rule")
-        case("physical source address refused", Plain.denied, CLIENT, "tcp-bound")
+        case("physical source address refused", Steer.denied, CLIENT, "tcp-bound")
 
         with_leak("forwarding re-enabled on the entry", lambda: [weaken() for _ in range(6)])
         case("forwarding repaired: dedicated entry", retry, CLIENT)
@@ -159,14 +159,14 @@ def main():
         core.terminate()
         core.wait(timeout=10)
     case("core exit noticed", until, lambda: status().get("state") == "waiting", "core exit to waiting")
-    case("core exit: application stays offline", Plain.denied, CLIENT, "tcp")
+    case("core exit: application stays offline", Steer.denied, CLIENT, "tcp")
     core = Steer.core(token, "AI-Guard", "mihomo.exe")
     try:
         case("core restart noticed", until, lambda: status().get("state") == "protected", "core restart to protected", 40)
         case("core restart: dedicated entry", retry, CLIENT)
         subprocess.run(["sc.exe", "stop", "AITunGuard"], check=True, timeout=20, capture_output=True)
         time.sleep(1)
-        case("stopped service still blocks", Plain.denied, CLIENT, "tcp")
+        case("stopped service still blocks", Steer.denied, CLIENT, "tcp")
         guard("repair")
         case("repair starts it again", until, lambda: status().get("state") == "protected", "repair")
         guard("uninstall")
