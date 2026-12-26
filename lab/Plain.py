@@ -203,12 +203,18 @@ rules:
     print("TUN exit and cleanup verified", flush=True)
 
 
-def split():
+def split(profile):
+    # Only this child gets the Go runtime settings. Keep the back end unchanged.
+    env = os.environ.copy()
+    name = "GuardLabFront"
+    if profile == "lean":
+        name = "GuardLabLean"
+        env.update(GOMAXPROCS="2", GOMEMLIMIT="24MiB", GOGC="50")
     # Only the isolated front end is egress-restricted. The shared back end
     # owns the two listeners. No control port on the front end.
     token = secrets.token_hex(24)
     folder = ROOT/"backend"
-    folder.mkdir()
+    folder.mkdir(exist_ok=True)
     backend = folder/"SharedTest.exe"
     shutil.copyfile("GuardLabCore.exe", backend)
     (folder/"config.yaml").write_text(f"""mixed-port: 38650
@@ -245,14 +251,14 @@ rules:
   - PROCESS-NAME,GuardTestClient.exe,Private
   - PROCESS-NAME,Control.exe,Ordinary
   - MATCH,REJECT
-""", encoding="ascii")
+""".replace("GuardLabFront", name), encoding="ascii")
     policy("hold")
     policy("local-only")
     with subprocess.Popen([str(backend), "-d", str(folder)]) as shared:
         try:
-            with subprocess.Popen([str(ROOT/"GuardLabCore.exe"), "-d", str(ROOT)]) as front:
+            with subprocess.Popen([str(ROOT/"GuardLabCore.exe"), "-d", str(ROOT)], env=env) as front:
                 try:
-                    index = adapter("GuardLabFront")
+                    index = adapter(name)
                     switch(token, "rule")
                     subprocess.run([str(ROOT/"Policy.exe"), str(index), "none", "activate"], check=True)
                     ingress(CLIENT, "block")
@@ -269,10 +275,9 @@ rules:
                         Core.probe(target, target)
                         switch(token, "rule")
                     check("Control.exe", "6", "udp", ordinary=True)
-                    cmd = "$p=Get-Process -Id %d; $p.WorkingSet64; $p.PrivateMemorySize64" % front.pid
-                    ws, private = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command", cmd]).split()
-                    print("Front sample MiB working %.2f private commit %.2f" %
-                          (int(ws)/1048576, int(private)/1048576), flush=True)
+                    subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                    "-File", str(Path(__file__).with_name("Sample.ps1")),
+                                    str(front.pid), profile], check=True, timeout=40)
                     shared.terminate()
                     shared.wait(timeout=6)
                     denied(CLIENT, "tcp")
@@ -302,4 +307,5 @@ if __name__ == "__main__":
             experiment(False)
             experiment(True)
             experiment(True, unavailable=True)
-            split()
+            split("baseline")
+            split("lean")
