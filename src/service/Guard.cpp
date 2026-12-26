@@ -115,6 +115,7 @@ public:
                 settled=false;
             }
             auto change=engine->apply(spans,steered,ports);
+            if(luid) filters::require(entry::isolate(luid),"isolate entry");
             if(luid && !steered) {
                 routePolicies(true);
                 steering.start(spans,luid);

@@ -33,6 +33,9 @@ jobs:
       - name: Offline checks (no installation)
         run: python -B -m unittest discover -s tests -v
 
+      - name: Check the dedicated entry generator
+        run: node tests/test_entry.js
+
       - name: Check route fixtures and compile standalone read-only preview
         shell: powershell
         run: |

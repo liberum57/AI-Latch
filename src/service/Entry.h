@@ -35,6 +35,27 @@ inline UINT64 find() {
     return found;
 }
 
+// The core enables forwarding on its adapters. Windows then sends weak-host style:
+// it honours the chosen source address but may still pick another adapter. Turning
+// that off on the dedicated adapter alone binds its address to its own path.
+inline DWORD isolate(UINT64 luid) {
+    for(ADDRESS_FAMILY family:{static_cast<ADDRESS_FAMILY>(AF_INET),static_cast<ADDRESS_FAMILY>(AF_INET6)}) {
+        MIB_IPINTERFACE_ROW row;
+        InitializeIpInterfaceEntry(&row);
+        row.Family=family;
+        row.InterfaceLuid.Value=luid;
+        DWORD status=GetIpInterfaceEntry(&row);
+        if(status==ERROR_NOT_FOUND && family==AF_INET6) continue; // IPv6 is optional
+        if(status) return status;
+        if(!row.ForwardingEnabled && !row.WeakHostSend && !row.WeakHostReceive) continue;
+        row.ForwardingEnabled=row.WeakHostSend=row.WeakHostReceive=FALSE;
+        row.SitePrefixLength=0; // required by SetIpInterfaceEntry for IPv4
+        status=SetIpInterfaceEntry(&row);
+        if(status) return status;
+    }
+    return NO_ERROR;
+}
+
 inline bool knownCore(DWORD pid) {
     HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
     if(!process) return false;
