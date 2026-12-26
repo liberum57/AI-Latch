@@ -15,6 +15,15 @@ SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;
 volatile LONG rescan=0; // someone signed in or the computer woke up
+constexpr DWORD RefreshStartup=128;
+
+// Only an explicit manual start setting opts out of persistent filters.
+bool automatic() {
+    DWORD mode=0,size=sizeof mode;
+    LONG err=RegGetValueW(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Services\\AITunGuard",
+                          L"Start",RRF_RT_REG_DWORD,nullptr,&mode,&size);
+    return err!=ERROR_SUCCESS || mode!=SERVICE_DEMAND_START;
+}
 
 std::wstring self() {
     std::vector<wchar_t> path(32768);
@@ -28,25 +37,29 @@ struct Report {
     std::string state="starting",problem;
     int filters=0,repairs=0,spans[catalog::AppCount]={};
     long long changed=0;
+    bool persistent=true;
 };
 // Readable by everyone, writable only by administrators and the service.
 // It never contains paths, addresses or user names.
-void publish(const Report &r) {
+bool publish(const Report &r,const std::wstring &dir=folder(self())) {
     static std::string last;
     char body[640];
     int n=snprintf(body,sizeof body,
         "{\"version\":\"%s\",\"state\":\"%s\",\"filters\":%d,\"repairs\":%d,"
-        "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"problem\":\"%s\"}\n",
+        "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"problem\":\"%s\",\"persistent\":%s}\n",
         Version,r.state.c_str(),r.filters,r.repairs,r.spans[0],r.spans[1],r.spans[2],r.spans[3],
-        r.changed,r.problem.c_str());
-    if(n<=0 || n>=static_cast<int>(sizeof body) || last==body) return;
-    std::wstring file=folder(self())+L"status.json",fresh=file+L".new";
+        r.changed,r.problem.c_str(),r.persistent?"true":"false");
+    if(n<=0 || n>=static_cast<int>(sizeof body)) return false;
+    if(last==body) return true;
+    std::wstring file=dir+L"status.json",fresh=file+L".new";
     HANDLE h=CreateFileW(fresh.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if(h==INVALID_HANDLE_VALUE) return;
+    if(h==INVALID_HANDLE_VALUE) return false;
     DWORD written=0;
     bool ok=WriteFile(h,body,static_cast<DWORD>(n),&written,nullptr) && written==static_cast<DWORD>(n);
     CloseHandle(h);
-    if(ok && MoveFileExW(fresh.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING)) last=body;
+    if(!ok || !MoveFileExW(fresh.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING)) return false;
+    last=body;
+    return true;
 }
 
 class Worker {
@@ -84,9 +97,11 @@ public:
                 for(const auto &s:spans) ++report.spans[s.app];
             }
             const UINT64 luid=tunnel::find();
-            const auto change=engine->apply(spans,luid);
+            const bool keep=automatic();
+            const auto change=engine->apply(spans,luid,keep);
             // Anything we had to restore after a settled pass was changed by someone else.
-            if(settled && !rescanned && luid==current && change.added) ++report.repairs;
+            if(settled && !rescanned && luid==current && report.persistent==keep && change.added) ++report.repairs;
+            report.persistent=keep;
             current=luid;
             settled=true;
             report.filters=change.total;
@@ -122,7 +137,7 @@ DWORD WINAPI control(DWORD code,DWORD,void*,void*) {
     if(code==SERVICE_CONTROL_STOP || code==SERVICE_CONTROL_SHUTDOWN) InterlockedExchange(&stopping,1);
     else if(code==SERVICE_CONTROL_INTERROGATE) return NO_ERROR;
     else if(code==SERVICE_CONTROL_POWEREVENT || code==SERVICE_CONTROL_SESSIONCHANGE) InterlockedExchange(&rescan,1);
-    else return ERROR_CALL_NOT_IMPLEMENTED;
+    else if(code!=RefreshStartup) return ERROR_CALL_NOT_IMPLEMENTED;
     SetEvent(wake);
     return NO_ERROR;
 }
@@ -184,28 +199,37 @@ void halt(SC_HANDLE service) {
     }
     throw filters::Failure("stop service",ERROR_SERVICE_REQUEST_TIMEOUT);
 }
-// Running is not enough. The new program must report a completed first pass.
-bool begin(SC_HANDLE service,const std::wstring &dir) {
-    DeleteFileW((dir+L"status.json").c_str());
-    if(!StartServiceW(service,0,nullptr) && GetLastError()!=ERROR_SERVICE_ALREADY_RUNNING) return false;
+std::string readReport(const std::wstring &dir) {
+    char body[640]={};
+    DWORD size=0;
+    HANDLE h=CreateFileW((dir+L"status.json").c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                         nullptr,OPEN_EXISTING,0,nullptr);
+    if(h==INVALID_HANDLE_VALUE) return {};
+    if(!ReadFile(h,body,sizeof body-1,&size,nullptr)) size=0;
+    CloseHandle(h);
+    return std::string(body,size);
+}
+bool ready(SC_HANDLE service,const std::wstring &dir,const char *expected="") {
     for(int i=0;i<200;++i) {
-        char body[640]={};
-        DWORD size=0;
-        HANDLE h=CreateFileW((dir+L"status.json").c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
-                             nullptr,OPEN_EXISTING,0,nullptr);
-        if(h!=INVALID_HANDLE_VALUE) {
-            if(!ReadFile(h,body,sizeof body-1,&size,nullptr)) size=0;
-            CloseHandle(h);
-            if(strstr(body,"\"state\":\"protected\"") || strstr(body,"\"state\":\"waiting\"")) return true;
-        }
+        const auto body=readReport(dir);
         SERVICE_STATUS s={};
         if(!QueryServiceStatus(service,&s) || s.dwCurrentState==SERVICE_STOPPED) return false;
+        if(s.dwCurrentState==SERVICE_RUNNING && body.find(expected)!=std::string::npos &&
+           (body.find("\"state\":\"protected\"")!=std::string::npos ||
+            body.find("\"state\":\"waiting\"")!=std::string::npos)) return true;
         Sleep(100);
     }
     return false;
 }
-void configure(SC_HANDLE service,const std::wstring &command) {
-    last(ChangeServiceConfigW(service,SERVICE_WIN32_OWN_PROCESS,SERVICE_AUTO_START,SERVICE_ERROR_NORMAL,command.c_str(),
+// Running is not enough. The new program must report a completed first pass.
+bool begin(SC_HANDLE service,const std::wstring &dir) {
+    DeleteFileW((dir+L"status.json").c_str());
+    if(!StartServiceW(service,0,nullptr) && GetLastError()!=ERROR_SERVICE_ALREADY_RUNNING) return false;
+    return ready(service,dir);
+}
+void configure(SC_HANDLE service,const std::wstring &command,bool startAtBoot) {
+    const DWORD mode=startAtBoot?SERVICE_AUTO_START:SERVICE_DEMAND_START;
+    last(ChangeServiceConfigW(service,SERVICE_WIN32_OWN_PROCESS,mode,SERVICE_ERROR_NORMAL,command.c_str(),
                               nullptr,nullptr,L"BFE\0nsi\0",L"LocalSystem",nullptr,nullptr)!=0,"update service");
     wchar_t about[]=L"Keeps selected AI applications offline unless they use the adapter of the local proxy core.";
     SERVICE_DESCRIPTIONW description={about};
@@ -255,9 +279,59 @@ void uninstall() {
     clear(target());
 }
 
+void paused(const std::wstring &dir) {
+    Report r;
+    r.state="paused";
+    r.persistent=false;
+    r.changed=static_cast<long long>(time(nullptr));
+    if(!publish(r,dir)) throw filters::Failure("write pause status",ERROR_WRITE_FAULT);
+}
+void startup(SC_HANDLE service,bool enable) {
+    last(ChangeServiceConfigW(service,SERVICE_NO_CHANGE,enable?SERVICE_AUTO_START:SERVICE_DEMAND_START,
+                              SERVICE_NO_CHANGE,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr)!=0,"startup");
+}
+// Explicit administrator actions. Closing the window, terminating a process
+// and SCM stop never remove the filters.
+void manage(const std::wstring &command) {
+    const auto dir=target();
+    Handle manager(OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT));
+    last(manager.h!=nullptr,"service manager");
+    Handle service(OpenServiceW(manager,Service,SERVICE_ALL_ACCESS));
+    last(service.h!=nullptr,"open service");
+    SERVICE_STATUS s={};
+    last(QueryServiceStatus(service,&s)!=0,"query service");
+    const bool running=s.dwCurrentState==SERVICE_RUNNING;
+    if(!running && s.dwCurrentState!=SERVICE_STOPPED)
+        throw filters::Failure("service is changing state",ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
+    if(command==L"pause") {
+        halt(service);
+        try {
+            filters::Engine().remove();
+            paused(dir);
+        } catch(const filters::Failure&) {
+            if(running) begin(service,dir);
+            throw;
+        }
+    } else if(command==L"resume") {
+        if(!running && !begin(service,dir)) throw filters::Failure("resume",ERROR_SERVICE_NOT_ACTIVE);
+    } else {
+        const bool enable=command==L"auto-on",previous=automatic();
+        startup(service,enable);
+        if(!running) return;
+        // The running worker swaps rule lifetimes in one transaction, without
+        // stopping the service or releasing the fence, even for an instant.
+        if(!ControlService(service,RefreshStartup,&s) ||
+           !ready(service,dir,enable?"\"persistent\":true":"\"persistent\":false")) {
+            startup(service,previous);
+            ControlService(service,RefreshStartup,&s);
+            throw filters::Failure("startup policy not confirmed",ERROR_SERVICE_REQUEST_TIMEOUT);
+        }
+    }
+}
+
 // Also the upgrade and repair path. The filters stay active while files are replaced.
 // A version that cannot protect is withdrawn: the previous one returns, or nothing stays.
-void install() {
+void install(bool repair) {
     const std::wstring dir=target(),exe=dir+L"AITunGuard.exe",previous=exe+L".previous",source=self();
     wchar_t build[16]={};
     DWORD size=sizeof build;
@@ -272,6 +346,12 @@ void install() {
         throw filters::Failure("folder is redirected",ERROR_INVALID_DATA);
     Handle service(OpenServiceW(manager,Service,SERVICE_ALL_ACCESS));
     const bool fresh=!service.h;
+    if(fresh && GetLastError()!=ERROR_SERVICE_DOES_NOT_EXIST) last(false,"open existing service");
+    const bool startAtBoot=fresh || automatic();
+    SERVICE_STATUS before={};
+    if(!fresh) last(QueryServiceStatus(service,&before)!=0,"query before upgrade");
+    const bool stayPaused=!fresh && !repair && before.dwCurrentState==SERVICE_STOPPED &&
+        readReport(dir).find("\"state\":\"paused\"")!=std::string::npos;
     bool replaced=false;
     try {
         if(!fresh) halt(service);
@@ -287,14 +367,15 @@ void install() {
                 SERVICE_AUTO_START,SERVICE_ERROR_NORMAL,command.c_str(),nullptr,nullptr,L"BFE\0nsi\0",nullptr,nullptr);
             last(service.h!=nullptr,"create service");
         }
-        configure(service,command);
-        if(!begin(service,dir)) throw filters::Failure("new version did not become ready",ERROR_SERVICE_NOT_ACTIVE);
+        configure(service,command,startAtBoot);
+        if(stayPaused) paused(dir);
+        else if(!begin(service,dir)) throw filters::Failure("new version did not become ready",ERROR_SERVICE_NOT_ACTIVE);
     } catch(const filters::Failure&) {
         if(replaced) {
             halt(service);
             MoveFileExW(previous.c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
         }
-        if(!fresh) begin(service,dir);
+        if(!fresh) { if(!stayPaused) begin(service,dir); }
         else { if(service.h) CloseServiceHandle(service.h); service.h=nullptr; uninstall(); }
         throw;
     }
@@ -324,12 +405,20 @@ int wmain(int argc,wchar_t **argv) {
     const std::wstring command=argv[1];
     try {
         if(command==L"plan") return plan(argc-2,argv+2);
-        if(command==L"install" || command==L"repair") { install(); puts("Installed. Protection is active."); return 0; }
+        // Serialize administrative operations from different windows. The
+        // handle is closed by the OS on process exit, including a crash.
+        HANDLE lock=CreateMutexW(nullptr,TRUE,L"Global\\AITunGuard-Maintenance");
+        if(!lock || GetLastError()==ERROR_ALREADY_EXISTS) throw filters::Failure("maintenance busy",ERROR_BUSY);
+        if(command==L"install" || command==L"repair") { install(command==L"repair"); puts("Installed."); return 0; }
+        if(command==L"pause" || command==L"resume" || command==L"auto-on" || command==L"auto-off") {
+            manage(command);
+            return 0;
+        }
         if(command==L"uninstall") { uninstall(); puts("Removed. Applications can connect directly again."); return 0; }
     } catch(const filters::Failure &e) {
         fprintf(stderr,"Failed: %s (%lu)\n",e.what(),e.code);
         return 1;
     }
-    puts("Usage: AITunGuard.exe install | repair | uninstall | plan [program ...]");
+    puts("Usage: AITunGuard.exe install | repair | pause | resume | auto-on | auto-off | uninstall | plan [program ...]");
     return 2;
 }

@@ -44,6 +44,8 @@ static class Setup {
         try {
             if(command=="--install") Install();
             else if(command=="--repair") Repair();
+            else if(command=="--pause" || command=="--resume" || command=="--auto-on" || command=="--auto-off")
+                Call(Service,command.Substring(2));
             else if(command=="--uninstall") { Call(Service,"uninstall"); return 0; }
             else if(command=="--retire-previous") Retire();
             else return 2;

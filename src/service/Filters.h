@@ -84,7 +84,7 @@ class Engine {
                                  FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6};
         return all;
     }
-    std::map<GUID,bool,Less> existing() {
+    std::map<GUID,bool,Less> existing(bool persistent=true) {
         std::map<GUID,bool,Less> out;
         for(int i=0;i<4;++i) {
             FWPM_FILTER_ENUM_TEMPLATE0 mine={};
@@ -105,14 +105,15 @@ class Engine {
                 }
                 for(UINT32 n=0;n<count;++n)
                     out[rows[n]->filterKey]=rows[n]->subLayerKey==Sublayer &&
-                        (rows[n]->flags&FWPM_FILTER_FLAG_PERSISTENT) && !(rows[n]->flags&FWPM_FILTER_FLAG_DISABLED);
+                        ((rows[n]->flags&FWPM_FILTER_FLAG_PERSISTENT)!=0)==persistent &&
+                        !(rows[n]->flags&FWPM_FILTER_FLAG_DISABLED);
                 FwpmFreeMemory0(reinterpret_cast<void**>(&rows));
             }
             FwpmFilterDestroyEnumHandle0(handle,cursor);
         }
         return out;
     }
-    void insert(const GUID &key,const Rule &rule,UINT64 luid) {
+    void insert(const GUID &key,const Rule &rule,UINT64 luid,bool persistent) {
         Image image(*rule.span);
         FWPM_FILTER_CONDITION0 c[3]={};
         UINT32 n=0;
@@ -135,7 +136,10 @@ class Engine {
         f.layerKey=rule.layer;
         f.subLayerKey=Sublayer;
         // A hard block: no permit from another product can override it.
-        f.flags=FWPM_FILTER_FLAG_PERSISTENT|FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT;
+        // Manual startup uses static (not dynamic) rules. They survive a service
+        // crash, but Windows does not reload them on the next boot.
+        f.flags=FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT;
+        if(persistent) f.flags|=FWPM_FILTER_FLAG_PERSISTENT;
         f.action.type=FWP_ACTION_BLOCK;
         f.weight.type=FWP_UINT8;
         f.weight.uint8=8;
@@ -175,16 +179,17 @@ public:
     HANDLE raw() const { return handle; }
 
     // luid 0 means the proxy core has no adapter: only loopback stays reachable.
-    Change apply(const std::vector<catalog::Span> &spans,UINT64 luid) {
+    Change apply(const std::vector<catalog::Span> &spans,UINT64 luid,bool persistent) {
         std::map<GUID,Rule,Less> wanted;
         for(const auto &span:spans) for(int i=0;i<4;++i) {
             std::wstring base=std::to_wstring(i)+L"|"+span.low+L"|";
+            if(!persistent) base+=L"manual|";
             wanted[identity(base+std::to_wstring(luid))]={layers()[i],&span,Fence};
             if(i<2 && luid) wanted[identity(base+L"path "+std::to_wstring(luid))]={layers()[i],&span,Path};
         }
         Transaction transaction(handle);
         owner();
-        auto present=existing();
+        auto present=existing(persistent);
         Change change;
         change.total=static_cast<int>(wanted.size());
         for(const auto &item:present) {
@@ -193,11 +198,11 @@ public:
             require(FwpmFilterDeleteByKey0(handle,&item.first),"remove filter");
             ++change.removed;
         }
-        for(const auto &item:wanted) { insert(item.first,item.second,luid); ++change.added; }
+        for(const auto &item:wanted) { insert(item.first,item.second,luid,persistent); ++change.added; }
         transaction.commit();
         return change;
     }
-    // Uninstall only. Everything carries our provider key, so nothing else is touched.
+    // Explicit pause or uninstall only. Everything carries our provider key.
     void remove() {
         Transaction transaction(handle);
         for(const auto &item:existing()) require(FwpmFilterDeleteByKey0(handle,&item.first),"remove filter");

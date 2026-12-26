@@ -143,6 +143,52 @@ def flows(name, exe):
             case(f"{name}: {kind} v{family} through the proxy", Plain.check, exe, family, kind)
 
 
+def controls(wire):
+    def verify(enabled, active):
+        start = shell("(Get-Service AITunGuard).StartType.ToString()")
+        expect(start, "Automatic" if enabled else "Manual")
+        expect(pid() != 0, active)
+        total = rules()
+        expect(total > 0, active)
+        expect(rules("persistent"), total if enabled else 0)
+        expect(status()["state"], "waiting" if active else "paused")
+        if active:
+            denied(wire, CLIENT)
+        else:
+            wire.expect(CLIENT, True)
+
+    old = pid()
+    guard("auto-off")
+    verify(False, True)
+    expect(pid(), old)
+    # Static rules must survive loss of the worker within this boot.
+    subprocess.run(["sc.exe", "stop", "AITunGuard"], check=True, timeout=20, capture_output=True)
+    until(lambda: pid() == 0, "manual service stop")
+    denied(wire, CLIENT)
+    guard("resume")
+    verify(False, True)
+    guard("pause")
+    verify(False, False)
+    guard("auto-on")
+    verify(True, False)
+    guard("install")
+    verify(True, False)
+    guard("auto-off")
+    verify(False, False)
+    guard("resume")
+    verify(False, True)
+    guard("install")
+    verify(False, True)
+    old = pid()
+    guard("auto-on")
+    expect(pid(), old)
+    verify(True, True)
+    guard("pause")
+    verify(True, False)
+    guard("resume")
+    verify(True, True)
+
+
 def main():
     wire = Wire()
     for path in (CLIENT, SIBLING):
@@ -163,6 +209,7 @@ def main():
     case("no proxy: ordinary program connects directly, tcp", wire.expect, CONTROL, True)
     case("no proxy: ordinary program connects directly, udp", wire.expect, CONTROL, True, "udp")
     case("no proxy: similar folder name is not restricted", wire.expect, SIBLING, True)
+    case("pause and startup are independent, including across upgrades", controls, wire)
 
     core = Common.core(token)
     try:
@@ -231,6 +278,11 @@ def main():
         guard("repair")
         case("repair starts it again", until, lambda: status().get("state") == "protected", "repair", 40)
         case("after repair: proxy", retry, CLIENT)
+        case("pause while Clash is running", guard, "pause")
+        case("pause removes filters", lambda: expect(rules(), 0))
+        case("resume while Clash is running", guard, "resume")
+        case("resumed: proxy", retry, CLIENT)
+        case("resumed: bound physical address still refused", denied, wire, CLIENT, "tcp-bound")
         guard("uninstall")
         case("uninstall leaves no rules", lambda: expect(rules(), 0))
         case("uninstall removes the service", gone)
