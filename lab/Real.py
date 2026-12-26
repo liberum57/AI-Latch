@@ -7,6 +7,7 @@ mock. Only the control run at the start reaches the real services, without an ac
 from collections import Counter
 import contextlib
 import datetime
+import ipaddress
 import os
 from pathlib import Path
 import secrets
@@ -96,6 +97,16 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+def kind(address):
+    ip = ipaddress.ip_address(address.split("%")[0])
+    family = f"IPv{ip.version}"
+    if ip.is_multicast:
+        return family + " multicast"
+    if address.startswith("198.18."):
+        return family + " proxy"
+    return family + (" local" if ip.is_private or ip.is_link_local else " public")
+
+
 def decisions(since, extra):
     """Outbound decisions per application: refused, through the proxy adapter, or anywhere else."""
     time.sleep(1.5)
@@ -103,7 +114,7 @@ def decisions(since, extra):
              + since.strftime("%Y-%m-%dT%H:%M:%S.%f000Z") + "']]]")
     text = subprocess.run(["wevtutil.exe", "qe", "Security", "/q:" + query, "/f:xml", "/e:all"], capture_output=True, timeout=60)
     root = xml.fromstring(text.stdout.decode("mbcs", "replace"))
-    out, direct = {name: Counter() for name in APPS}, set()
+    out, direct, refused = {name: Counter() for name in APPS}, set(), Counter()
     space = "{http://schemas.microsoft.com/win/2004/08/events/event}"
     for event in root.iter(space + "Event"):
         code = event.find(f"{space}System/{space}EventID").text
@@ -115,13 +126,18 @@ def decisions(since, extra):
         if not name and not helper:
             continue
         way = "refused" if code == "5157" else "proxy" if data["SourceAddress"].startswith("198.18.") else "direct"
+        what = (data["Application"].rsplit("\\", 1)[-1], {"6": "tcp", "17": "udp"}.get(data["Protocol"], data["Protocol"]),
+                data["DestPort"], "from " + kind(data["SourceAddress"]), "to " + kind(data["DestAddress"]))
         if not name:
             out[helper[0]]["helper " + way] += 1
+            print("NET helper", helper[0], way, *what, flush=True)
             continue
         out[name][way] += 1
+        if way == "refused":
+            refused[(name, *what)] += 1
         if way == "direct":
             direct.add((name, data["Application"].rsplit("\\", 1)[-1], data["Protocol"], data["DestPort"]))
-    return out, direct
+    return out, direct, refused
 
 
 def phase(label, seconds, action=None, launch=True):
@@ -136,11 +152,13 @@ def phase(label, seconds, action=None, launch=True):
     while time.monotonic() < end:
         extra.update(helpers())
         time.sleep(1)
-    out, direct = decisions(since, extra)
+    out, direct, refused = decisions(since, extra)
     for name, count in out.items():
         print(f"NET {label} | {name}: {dict(count)}", flush=True)
     for name, path in sorted(set(extra.values())):
         print(f"APP {label} | {name} started {path}", flush=True)
+    for what, count in refused.most_common(40):
+        print(f"NET {label} | refused {count} x", *what, flush=True)
     if direct:
         print(f"NET {label} | direct: {sorted(direct)}", flush=True)
     return out
