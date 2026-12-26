@@ -87,6 +87,8 @@ jobs:
           persist-credentials: false
       - name: Install the packaged program next to the previous edition, migrate and update
         shell: powershell
+        env:
+          GUARD_UPGRADE_SMOKE: ${{ contains(github.event.head_commit.message, '[upgrade]') }}
         run: ./lab/Run.ps1 -Test Setup
 
   stress-lab:

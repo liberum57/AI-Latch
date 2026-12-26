@@ -47,10 +47,10 @@ sealed partial class MainWindow {
         Place(network,0,94,598,24);
         probe=ActionButton();
         probe.Parent=checkPage;
-        Place(probe,437,121,161,34);
+        Place(probe,436,121,161,34);
         probe.Click+=(s,e)=>Measure();
         reveal=new CheckBox { AutoSize=false,Font=page.Font,ForeColor=Look.Muted };
-        reveal.CheckedChanged+=(s,e)=>{ if(checks && !IsDisposed) Draw(); };
+        reveal.CheckedChanged+=(s,e)=>{ if(checks && location!=null && !IsDisposed) Draw(); };
         checkPage.Controls.Add(reveal);
         Place(reveal,320,122,116,32);
         hint=Say(12,false,checkPage);
@@ -101,9 +101,9 @@ sealed partial class MainWindow {
     }
     void CheckLine(int i,string label,string value,string other,bool? match) {
         int y=riskPage?160+(i-4)*28:i*29;
-        Place(checkNames[i],0,y,144,27);
-        Place(values[i],146,y,225,27);
-        Place(expected[i],372,y,226,27);
+        Place(checkNames[i],0,y,124,27);
+        Place(values[i],126,y,210,27);
+        Place(expected[i],337,y,261,27);
         Set(checkNames[i],label);
         Fit(values[i],String.IsNullOrEmpty(value)?T("未知","Unknown"):value);
         values[i].ForeColor=!match.HasValue?Look.Ink:match.Value?Look.Green:Look.Red;
@@ -113,7 +113,7 @@ sealed partial class MainWindow {
     void Compare(int i,string name,string value,string suggestion,bool? match) {
         if(String.IsNullOrEmpty(value) || String.IsNullOrEmpty(suggestion)) match=null;
         string other=!riskPage?"":!match.HasValue?T("未比较","Not compared"):
-            match.Value?T("符合","Matches"):T("不同 · 参考 ","Differs · Try ")+suggestion;
+            match.Value?T("符合","Matches"):T("建议 ","Try ")+suggestion;
         CheckLine(i,name,value,other,match);
     }
     void DrawLocal() {
@@ -191,7 +191,7 @@ sealed partial class MainWindow {
             measured?(bool?)String.Equals(region,location.Country,StringComparison.OrdinalIgnoreCase):null);
         Compare(6,T("区域格式","Regional format"),format,measured?location.Locale:null,
             measured?location.FormatFits(format):null);
-        Compare(7,T("系统时区","Time zone"),zone,measured?location.Zone:null,
+        Compare(7,T("系统时区","Time zone"),zone,measured?location.WindowsZone:null,
             measured && location.WindowsZone!=null?(bool?)String.Equals(zone,location.WindowsZone,StringComparison.OrdinalIgnoreCase):null);
         return top+(riskPage?325:275);
     }

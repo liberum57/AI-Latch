@@ -1,12 +1,14 @@
 """The packaged single file: install, live beside the previous edition, migrate, update, remove."""
 import ctypes
 from ctypes import wintypes
+import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import urllib.request
 
 from Core import prepare, ROOT
 from Product import APP, CLIENT, INSTALLED, gone, guard, pid, retry, status, until
@@ -55,14 +57,29 @@ def buttons(process):
     return found
 
 
-def update_button(same):
+def release_package():
+    url = "https://github.com/liberum57/AI-TUN-Guard/releases/download/v1.0.0/AI-TUN-Guard.exe"
+    with urllib.request.urlopen(url, timeout=45) as response:
+        data = response.read()
+    if hashlib.sha256(data).hexdigest() != "fa45850fd4dd466c0dbe07e978d127cf1f8a8f314ecc265ed0c3c5a504007b53":
+        raise RuntimeError("Wrong 1.0.0 release digest")
+    path = ROOT / "previous.exe"
+    path.write_bytes(data)
+    return path
+
+
+def update_button(same, published=False):
     """A newer package offers the update in its window, and one click performs it."""
     until(lambda: "Uninstall" in buttons(same), "window of the installed version")
     if any(text.startswith("Update to") for text in buttons(same)):
         raise RuntimeError("Offers an update to the same version")
     version, old = status()["version"], pid()
-    file = INSTALLED / "status.json"
-    file.write_text(json.dumps({**status(), "version": "0.2.9"}), "utf8")  # as an older service would report
+    if published:
+        expect(version, "1.0.0")
+        version = Common.shell("([version](Get-Item .\\AI-TUN-Guard.exe).VersionInfo.FileVersion).ToString(3)")
+    else:
+        file = INSTALLED / "status.json"
+        file.write_text(json.dumps({**status(), "version": "0.2.9"}), "utf8")
     package = subprocess.Popen([str(ROOT / "AI-TUN-Guard.exe")])
     try:
         until(lambda: f"Update to {version}" in buttons(package), "update button")
@@ -99,7 +116,8 @@ def main():
     if CLIENT.name.lower() not in listed.lower():
         raise RuntimeError("The previous edition does not restrict the test client")
 
-    case("install the package", app, "--install")
+    published = os.getenv("GUARD_UPGRADE_SMOKE") == "true"
+    case("install the package", app, "--install", release_package() if published else None)
     case("registered in Windows", registered, True)
     case("previous edition untouched", lambda: expect(previous_rules(), before))
     case("no migration without a running proxy", app, "--retire-previous", None, 1)
@@ -114,10 +132,14 @@ def main():
         saved = INSTALLED / "previous-edition"  # what versions before 1.0 left behind
         saved.mkdir()
         (saved / "config.json").write_text("{}")
-        case("upgrade with the window open", app, "--install")
+        if published:
+            case("one-click upgrade from the published 1.0.0 with its window open", update_button, window, True)
+        else:
+            case("upgrade with the window open", app, "--install")
         case("the copy kept by older versions is gone", lambda: expect(saved.exists(), False))
         case("after the upgrade: protected", until, lambda: status().get("state") == "protected", "upgrade to protected")
-        case("a newer package updates with one click", update_button, window)
+        if not published:
+            case("a newer package updates with one click", update_button, window)
         case("after the update: proxy works", retry, CLIENT)
         case("retire the previous edition", app, "--retire-previous", installed)
         case("previous rules are gone", lambda: expect(previous_rules(), 0))

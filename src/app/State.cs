@@ -20,6 +20,13 @@ class State {
     public bool Active { get { return Kind==Kind.Protected || Kind==Kind.Waiting; } }
     public bool Configurable { get { return Startup==2 || Startup==3; } }
     public bool Auto { get { return Startup==2; } }
+    public bool SameAs(State other) {
+        if(Kind!=other.Kind || Version!=other.Version || Running!=other.Running || Startup!=other.Startup ||
+           Problem!=other.Problem || Filters!=other.Filters || Repairs!=other.Repairs ||
+           Changed!=other.Changed || Apps.Length!=other.Apps.Length) return false;
+        for(int i=0;i<Apps.Length;i++) if(Apps[i]!=other.Apps[i]) return false;
+        return true;
+    }
 
     public static int StartMode() {
         try { return (int)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\AITunGuard","Start",0); }

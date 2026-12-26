@@ -111,6 +111,47 @@ sealed class Banner : Panel {
     }
 }
 
+sealed class GuardButton : Button {
+    public bool? Switch;
+    public bool Pause;
+    bool hovered;
+    protected override void OnMouseEnter(EventArgs e) { hovered=true; base.OnMouseEnter(e); Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { hovered=false; base.OnMouseLeave(e); Invalidate(); }
+    protected override void OnPaint(PaintEventArgs e) {
+        var g=e.Graphics;
+        float u=Height/36f;
+        g.SmoothingMode=SmoothingMode.AntiAlias;
+        g.Clear(Color.White);
+        Color paper=Enabled?hovered?FlatAppearance.MouseOverBackColor:BackColor:Look.Tint(Look.Muted,9);
+        var box=ClientRectangle;
+        using(var shape=Look.Rounded(new RectangleF(1,1,Width-2,Height-2),8*u))
+        using(var fill=new SolidBrush(paper))
+        using(var edge=new Pen(FlatAppearance.BorderColor,Math.Max(1,u))) {
+            g.FillPath(fill,shape);
+            if(FlatAppearance.BorderSize>0) g.DrawPath(edge,shape);
+        }
+        if(Switch.HasValue) {
+            float x=Width-47*u,y=9*u;
+            using(var shape=Look.Rounded(new RectangleF(x,y,34*u,18*u),9*u))
+            using(var fill=new SolidBrush(Switch.Value && Enabled?Look.Green:Look.Muted)) {
+                g.FillPath(fill,shape);
+                g.FillEllipse(Brushes.White,x+(Switch.Value?18.5f:2.5f)*u,y+2.5f*u,13*u,13*u);
+            }
+            box.Width-=(int)(46*u);
+        }
+        if(Pause) {
+            using(var p=new Pen(Look.Muted,2.5f*u)) {
+                g.DrawLine(p,22*u,12*u,22*u,24*u);
+                g.DrawLine(p,27*u,12*u,27*u,24*u);
+            }
+            box.X+=(int)(20*u); box.Width-=box.X;
+        }
+        TextRenderer.DrawText(g,Text,Font,box,Enabled?ForeColor:Look.Muted,
+            TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.NoPrefix);
+        if(Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g,Rectangle.Inflate(ClientRectangle,-4,-4));
+    }
+}
+
 sealed class AppRow : Button {
     static readonly Color[] Accents={Look.Green,Color.FromArgb(184,73,34),Color.FromArgb(71,92,210),Color.FromArgb(107,66,164)};
     public int Index;
@@ -127,7 +168,7 @@ sealed class AppRow : Button {
         var g=e.Graphics;
         float u=Width/598f;
         int h=(int)(49*u);
-        g.Clear(Expanded || ClientRectangle.Contains(PointToClient(MousePosition))?Look.Tint(Look.Green,4):Color.White);
+        g.Clear(Expanded || (Visible && ClientRectangle.Contains(PointToClient(MousePosition)))?Look.Tint(Look.Green,4):Color.White);
         g.SmoothingMode=SmoothingMode.AntiAlias;
         int sz=(int)(31*u);
         Look.Symbol(g,new Rectangle((int)(4*u),(h-sz)/2,sz,sz),Accents[Index],Index);

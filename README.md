@@ -8,10 +8,10 @@
 
 ## 特点
 
-- 装一次后随 Windows 启动，不需要打开窗口。常驻一个原生服务，工作集约 2.3 MiB，空闲时几乎不占 CPU。
+- 安装后默认随 Windows 启动，无需每天打开。只常驻一个原生服务，空闲时几乎不占 CPU。
 - 按应用的安装目录保护。客户端升级、换文件名、新增辅助程序都不需要重新扫描。
 - 直接使用 Clash 已有的虚拟网卡。不改 Clash 设置和脚本，不加网卡，不改系统路由。
-- 不装驱动，不运行第二个代理内核，不联网更新，不收集数据。
+- 不装驱动，不运行第二个代理内核，不联网更新。后台服务和本机自检都不访问外网。
 
 ## 需要什么
 
@@ -21,14 +21,32 @@
 ## 快速开始
 
 1. 从 [Releases（发布）](https://github.com/liberum57/AI-TUN-Guard/releases/latest) 下载并打开 `AI-TUN-Guard.exe`，选择 Install（安装），在 User Account Control（用户账户控制）中选择 Yes（是）。程序没有代码签名，会显示 Unknown publisher（未知发布者）。
-2. 显示 Protected（保护中）即完成，可以关闭窗口。显示“已阻断，等待 Clash”时，打开 Clash Verge 并启用 Tun Mode（虚拟网卡模式）。
+2. 显示 Protected（保护中）即完成，可以关闭窗口。显示 Blocked until Clash returns（已阻断，等待 Clash）时，打开 Clash Verge 并启用 Tun Mode（虚拟网卡模式）。
+3. 日后从 Start（开始菜单）搜索 AI-TUN-Guard，即可查看状态或更改设置。关闭窗口不改变保护状态。
 
 | 状态 | 含义 |
 | --- | --- |
 | Protected 保护中 | 规则已生效，Clash 的虚拟网卡在运行 |
-| Blocked, waiting for Clash 已阻断，等待 Clash | AI 应用离线。Clash 未运行，或没有开启虚拟网卡模式 |
-| Background service is not running 后台服务未运行 | 阻断规则仍在，AI 应用离线，选择 Repair（修复） |
-| Needs attention 需要处理 | 服务正在重试，AI 应用离线 |
+| Blocked until Clash returns 已阻断，等待 Clash | 没找到唯一可用的 Mihomo 虚拟网卡，受保护应用无法对外直连 |
+| Protection paused 已暂停保护 | Guard 的服务已退出，阻断已解除，AI 应用可能直连 |
+| Protection is off 保护未启动 | 手动启动模式下服务未运行，选择 Resume protection（恢复保护） |
+| Service stopped 后台服务已停止 / Needs attention 需要处理 | 暂时无法确认保护，原有规则可能仍在。选择 Repair（修复） |
+
+### 暂停与开机自启
+
+两个控制项彼此独立，更改时需要管理员权限。
+
+- Pause protection（暂停保护）会结束服务并移除本软件的阻断规则。Resume protection（恢复保护）立即重新启用。两项均保留原来的开机自启选择。结束进程不会解除阻断。
+- Start with Windows（开机自启）只决定下次开机时是否启动。关闭时，本次保护仍继续，直到手动暂停、Windows 筛选引擎停止或系统重启。
+- 希望保留安装但完全停用时，先关闭开机自启，再选择暂停保护。以后从开始菜单打开窗口即可恢复。恢复后如果希望下次开机也自动保护，请重新打开开机自启。
+
+### 检查与隐私
+
+- Local check（本机自检）只读查看系统、服务、虚拟网卡和服务报告的规则数量。应用列表表示安装目录的覆盖情况，不能证明某个应用已经安装或正在使用哪个出口。
+- AI risk check（AI 风险检测）默认不联网。在保护中选择 Run check（开始检测）并确认后，窗口通过 Mihomo 虚拟网卡向 ipwho.is 查询出口地区、时区和网络归属，尝试读取 chatgpt.com 与 claude.ai 网站的诊断结果。对方能看到本次请求的出口 IP。窗口默认遮盖 IP，不保存历史，不上传 Windows 设置、账号或对话。
+- 绿色代表与查询结果一致，红色代表存在差异。无法比较时显示未验证或未比较。网站、桌面客户端和检测请求可能按不同规则分流。地区建议仅供对照，不能判断账号安全、IP 信誉、DNS 或 WebRTC 是否泄漏。不会自动修改设置。
+
+### 更新与维护
 
 **升级**：打开新版文件，选择 Update（更新），不要先卸载。新版不能正常工作时自动退回原版，期间阻断不中断。
 

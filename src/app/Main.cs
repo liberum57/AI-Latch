@@ -23,7 +23,7 @@ sealed partial class MainWindow : Form {
     readonly Timer timer=new Timer { Interval=2000 };
     readonly AppRow[] rows=new AppRow[4];
     readonly Label headline,description,signals,section,caption,note,footer;
-    readonly Button primary,startup,secondary,remove,language,view,risk;
+    readonly GuardButton primary,startup,secondary,remove,language,view,risk;
     bool chinese=Chinese(),busy,checks;
     string outcome="";
     int expanded=-1;
@@ -51,8 +51,8 @@ sealed partial class MainWindow : Form {
         (parent??page).Controls.Add(label);
         return label;
     }
-    Button ActionButton(bool filled=false) {
-        var b=new Button { FlatStyle=FlatStyle.Flat,ForeColor=filled?Color.White:Look.Green,
+    GuardButton ActionButton(bool filled=false) {
+        var b=new GuardButton { FlatStyle=FlatStyle.Flat,ForeColor=filled?Color.White:Look.Green,
             BackColor=filled?Look.Green:Color.White,UseMnemonic=false,Font=Face(13),Cursor=Cursors.Hand };
         b.FlatAppearance.BorderColor=filled?Look.Green:Look.Line;
         b.FlatAppearance.MouseOverBackColor=filled?Look.Ink:Look.Tint(Look.Green,6);
@@ -123,20 +123,22 @@ sealed partial class MainWindow : Form {
         };
         view.Click+=(s,e)=>ShowPage(checks?0:1);
         risk.Click+=(s,e)=>ShowPage(riskPage?1:2);
-        timer.Tick+=(s,e)=>Reload();
+        timer.Tick+=(s,e)=>Reload(false);
         Resize+=(s,e)=> { timer.Enabled=WindowState!=FormWindowState.Minimized; };
         FormClosing+=(s,e)=> { if(busy && e.CloseReason==CloseReason.UserClosing) e.Cancel=true; };
         Reload();
         timer.Start();
     }
     protected override void Dispose(bool disposing) {
-        if(disposing) { timer.Dispose(); ClearChecks(); }
+        if(disposing && !IsDisposed) { timer.Dispose(); ClearChecks(); tips.Dispose(); }
         base.Dispose(disposing);
     }
-    void Reload() {
+    void Reload(bool force=true) {
         if(busy) return;
         State last=state;
         state=read();
+        if(!force && state.SameAs(last)) return; // No painting or regional comparisons while idle.
+        if(!force) outcome="";
         if(checks && (state.Kind!=last.Kind || state.Changed!=last.Changed)) {
             ClearChecks(); ReadChecks();
         }
@@ -207,14 +209,20 @@ sealed partial class MainWindow : Form {
         Set(description,about); Set(signals,signal);
         signals.ForeColor=tone;
         Place(primary,24,166,180,36);
+        primary.Pause=state.Active && !Newer;
+        primary.ForeColor=primary.Pause?Look.Muted:Color.White;
+        primary.BackColor=primary.Pause?Color.White:Look.Green;
+        primary.FlatAppearance.BorderColor=primary.Pause?Look.Line:Look.Green;
+        primary.FlatAppearance.MouseOverBackColor=primary.Pause?Look.Tint(Look.Muted,6):Look.Ink;
         Set(primary,action);
         primary.Visible=action!="";
         primary.Enabled=!busy && (installed || Supported);
         startup.Visible=installed && !Newer && state.Configurable;
         startup.Enabled=!busy && state.Kind!=Kind.Starting;
-        Place(startup,397,166,225,36);
-        Set(startup,state.Auto?T("开机自启   ·   已开启","Start with Windows   ·   On"):
-                               T("开机自启   ·   已关闭","Start with Windows   ·   Off"));
+        Place(startup,395,166,227,36);
+        startup.Switch=state.Auto;
+        Set(startup,state.Auto?T("开机自启   ·   已开启","Start with Windows · On"):
+                               T("开机自启   ·   已关闭","Start with Windows · Off"));
         startup.ForeColor=state.Auto?Look.Green:Look.Muted;
         secondary.Visible=legacy && state.Kind==Kind.Protected;
         Place(secondary,213,166,175,36);
@@ -257,7 +265,9 @@ sealed partial class MainWindow : Form {
         checkPage.Visible=checks;
         caption.Visible=!checks;
         if(!checks) {
-            Set(caption,installed?
+            Set(caption,state.Kind==Kind.Paused?
+                T("仅暂停当前保护。若希望下次开机也不启动，请关闭开机自启。",
+                  "Pause affects this session. Turn off automatic startup to stay off after restart."):installed?
                 T("按安装目录保护，不代表应用已安装或正在联网。Clash 自己的直连不受限制。",
                 "Folder coverage does not confirm app activity or the exit chosen by Clash."):
                 T("需要使用 Mihomo 的 Clash，并启用 Tun Mode（虚拟网卡模式）。",
@@ -328,9 +338,10 @@ sealed partial class MainWindow : Form {
         else Do("--repair",T("修复完成。","Repaired."));
     }
     void ToggleStartup() {
-        if(state.Auto && !Ask(T("当前保护状态不变。重启后 Guard 不会自动启动，AI 应用可能直接联网。确定关闭开机自启？",
+        bool turnOff=state.Auto;
+        if(turnOff && !Ask(T("当前保护状态不变。重启后 Guard 不会自动启动，AI 应用可能直接联网。确定关闭开机自启？",
              "Current protection stays as it is. After restart Guard will not start automatically and AI apps may connect directly. Turn off automatic startup?"))) return;
-        Do(state.Auto?"--auto-off":"--auto-on",T("已更改开机自启，当前运行状态不变。","Startup preference saved. Current state unchanged."));
+        Do(turnOff?"--auto-off":"--auto-on",T("已更改开机自启，当前运行状态不变。","Startup preference saved. Current state unchanged."));
     }
     void Retire() {
         if(Ask(T("将移除旧版的防火墙规则、计划任务和程序，由新版继续保护。",

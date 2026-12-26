@@ -30,6 +30,8 @@ static class AppTests {
             Check(Sample("waiting",mode).Kind==Kind.Waiting,"waiting");
             Check(Sample("paused",mode).Kind==Kind.Paused,"paused");
             Check(Sample("paused",mode).Auto==(mode==2),"pause independent of startup");
+            Check(Sample("protected",mode).SameAs(Sample("protected",mode)),"stable window");
+            Check(!Sample("protected",mode).SameAs(Sample("protected",5-mode)),"startup button refresh");
             Check(!State.Parse(off,mode,Data).Active,"stale report");
             Check(State.Parse(live,mode,"{").Kind==Kind.Fault,"broken report");
             Check(State.Parse(live,mode,Data.Replace("534","533")).Kind==Kind.Fault,"missing rule");
@@ -103,6 +105,11 @@ static class AppTests {
             Check(badges[1].ForeColor==Look.Green && badges[2].ForeColor==Look.Red,"route comparison");
             var actual=(Label[])Field("values").GetValue(window);
             Check(actual[4].ForeColor==Look.Green && actual[7].ForeColor==Look.Red,"locale comparison");
+            var reveal=(CheckBox)Field("reveal").GetValue(window);
+            reveal.Checked=true;
+            Check(addresses[0].Text==sample.Address,"opt in to reveal");
+            typeof(MainWindow).GetMethod("ClearChecks",Private).Invoke(window,null);
+            Check(!reveal.Checked && addresses[0].Text=="" && Field("location").GetValue(window)==null,"forget results");
             Field("riskPage").SetValue(window,false);
             Field("checks").SetValue(window,false);
             foreach(var k in new[]{Kind.Missing,Kind.Stopped,Kind.Waiting,Kind.Fault,Kind.Manual,Kind.Paused}) {
@@ -111,6 +118,10 @@ static class AppTests {
                 if(k==Kind.Paused) Check(primary.Text==(chinese?"恢复保护":"Resume protection"),"resume action");
             }
             state.Kind=Kind.Protected;
+            state.Startup=3;
+            Draw(window,folder,prefix+"manual-start");
+            Check(((GuardButton)Field("startup").GetValue(window)).Switch==false,"manual startup control");
+            state.Startup=2;
             state.Version="1.0.0";
             Draw(window,folder,prefix+"update");
             Check(primary.Text==(chinese?"更新到 1.1.0":"Update to 1.1.0"),"upgrade action");
