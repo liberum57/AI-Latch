@@ -10,7 +10,7 @@
 namespace {
 constexpr wchar_t Service[]=L"AITunGuard";
 constexpr wchar_t Title[]=L"AI-TUN-Guard";
-constexpr char Version[]="1.0.0";
+constexpr char Version[]="1.1.0";
 SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;
