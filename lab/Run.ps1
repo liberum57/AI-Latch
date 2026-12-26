@@ -15,7 +15,7 @@ try {
     if ($LASTEXITCODE) { throw 'Client build failed' }
     Copy-Item GuardTestClient.exe Control.exe
     if ($env:GUARD_SERVICE_LAB -eq '1') {
-        & cmd.exe /d /c "call ""$dev"" -arch=amd64 -no_logo && cl /nologo /O2 /EHsc /W4 /WX /std:c++17 /DGUARD_LAB /Fe:GuardService.exe ""$PSScriptRoot\..\src\service\Guard.cpp"""
+        & cmd.exe /d /c "call ""$dev"" -arch=amd64 -no_logo && cl /nologo /O2 /EHsc /W4 /WX /std:c++17 /DGUARD_LAB /Fe:GuardService.exe ""$PSScriptRoot\ServiceHost.cpp"""
         if ($LASTEXITCODE) { throw 'Service build failed' }
         & "$PSScriptRoot\Service.ps1"
         return

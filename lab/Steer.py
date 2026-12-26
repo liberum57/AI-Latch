@@ -3,6 +3,8 @@
 Hosted disposable Windows runners and documentation prefixes only. Every case is
 reported before the job fails, because the point is to learn how Windows behaves.
 """
+import http.client
+import json
 import os
 from pathlib import Path
 import secrets
@@ -57,7 +59,16 @@ def shell(script):
     subprocess.run(["powershell.exe", "-NoProfile", "-Command", script], check=True, timeout=30)
 
 
-def explore(app, client, guard):
+def connections(token):
+    conn = http.client.HTTPConnection("127.0.0.1", 38653, timeout=4)
+    try:
+        conn.request("GET", "/connections", headers={"Authorization": "Bearer " + token})
+        return json.load(conn.getresponse())["connections"] or []
+    finally:
+        conn.close()
+
+
+def explore(app, client, guard, token):
     """No fence: observe which upstream receives the flow under each setting."""
     exact = ROOT / client
     for prefix, metric in (("0.0.0.0/0", 9000), ("::/0", 9000), ("192.0.2.0/24", 9000)):
@@ -71,16 +82,22 @@ def explore(app, client, guard):
         subprocess.run(["netsh", "interface", family, "set", "global", "routepolicies=enabled", "store=active"],
                        check=True, timeout=15)
     found = None
-    for how in ("ir", "ie", "i", "ia", "if", "isf", "ihf"):
+    for how in ("ir", "if", "ia", "ihf"):
         steer("steer", app, guard, how, exact)
-        where = "nowhere"
+        where, seen = "nowhere", None
         with subprocess.Popen([str(exact), "plain", "tcp", "4"]) as proc:
             hit = select.select([Plain.server, Plain.other], [], [], 3)[0]
-            for sock in hit:
-                where = "dedicated entry" if sock is Plain.server else "shared path"
-                sock.accept()[0].close()
+            if hit:
+                where = "dedicated entry" if hit[0] is Plain.server else "shared path"
+                seen = [(c["metadata"].get("inboundName"), c["metadata"].get("type"), c["metadata"]["sourceIP"],
+                         c["chains"], c.get("rule")) for c in connections(token)]
             proc.kill()
-        print("DIAG", how, "->", where, flush=True)
+        # The core retries a refused upstream, so absorb what belongs to this probe.
+        quiet = time.monotonic() + 1.5
+        while time.monotonic() < quiet:
+            for sock in select.select([Plain.server, Plain.other], [], [], 0.3)[0]:
+                sock.accept()[0].close()
+        print("DIAG", how, "->", where, seen, flush=True)
         steer("cleanup-steer", "-", 0)
         if where == "dedicated entry" and how in ("if", "ia", "isf", "ihf") and not found:
             found = how
@@ -162,7 +179,7 @@ def main():
               "'2001:db8:42::/64' -PolicyStore ActiveStore | Out-Null }")
         for name in (rel[0], "Control.exe"):
             case(f"before steering {name} uses shared path", Plain.check, name, "4", "tcp", ordinary=True)
-        choice = explore(app, rel[0], guard)
+        choice = explore(app, rel[0], guard, token)
         steer("fence", app, guard)
         case("fence alone denies the shared path", Plain.denied, rel[0], "tcp")
         steer("steer", app, guard, *choice)

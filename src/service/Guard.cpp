@@ -1,224 +1,300 @@
-// Windows service host. The only shipping binding in this tree is a disposable
-// lab target. Never import executable names or policy from an untrusted caller.
-#ifndef GUARD_LAB
-#error A reviewed deployment binding is required
-#endif
-#define WIN32_LEAN_AND_MEAN
-#include <winsock2.h>
-#include <windows.h>
-#include <ws2tcpip.h>
-#include <iphlpapi.h>
-#include <initguid.h>
-#include <fwpmu.h>
-#include <vector>
-#include <string>
-#include <stdexcept>
-#include <cstring>
-#pragma comment(lib,"Fwpuclnt.lib")
-#pragma comment(lib,"Iphlpapi.lib")
+// AI-TUN-Guard background service. One small process, driven by Windows events.
+#include "Filters.h"
+#include "Entry.h"
+#include <cstdio>
+#include <ctime>
+#include <memory>
 #pragma comment(lib,"Advapi32.lib")
-#pragma comment(lib,"Ws2_32.lib")
+#pragma comment(lib,"User32.lib")
 
 namespace {
-wchar_t name[]=L"GuardIsolatedSvc";
-constexpr UINT16 port=38654;
-HANDLE stopEvent=nullptr;
+constexpr wchar_t Service[]=L"AITunGuard";
+constexpr wchar_t Title[]=L"AI-TUN-Guard";
+constexpr char Version[]="0.2.0";
 SERVICE_STATUS_HANDLE registration=nullptr;
-std::wstring home;
-void require(DWORD status) { if(status!=ERROR_SUCCESS) throw std::runtime_error("Windows API failure"); }
-GUID key(unsigned char slot) {
-    return GUID{0xfe4172e9,0x96af,0x40f1,{0xae,0x9c,0x66,0x74,0xaa,0x14,0x81,slot}};
+HANDLE wake=nullptr;
+volatile LONG stopping=0;
+
+std::wstring self() {
+    std::vector<wchar_t> path(32768);
+    DWORD n=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size()));
+    if(!n || n>=path.size()) throw filters::Failure("own path",ERROR_BAD_PATHNAME);
+    return std::wstring(path.data(),n);
+}
+std::wstring folder(const std::wstring &file) { return file.substr(0,file.find_last_of(L'\\')+1); }
+std::wstring system(const wchar_t *file) {
+    wchar_t dir[MAX_PATH]={};
+    GetSystemDirectoryW(dir,MAX_PATH);
+    return std::wstring(dir)+L"\\"+file;
+}
+DWORD execute(const std::wstring &file,const std::wstring &arguments) {
+    std::wstring line=L"\""+file+L"\" "+arguments;
+    STARTUPINFOW start={sizeof start};
+    PROCESS_INFORMATION child={};
+    if(!CreateProcessW(file.c_str(),&line[0],nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&start,&child))
+        return GetLastError();
+    DWORD code=ERROR_TIMEOUT;
+    if(WaitForSingleObject(child.hProcess,15000)==WAIT_OBJECT_0) GetExitCodeProcess(child.hProcess,&code);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    return code;
+}
+// Windows accepts connection policies but ignores them unless this option is on.
+// "active" keeps the change out of the stored configuration: a reboot clears it.
+void routePolicies(bool on) {
+    for(const wchar_t *family:{L"ipv4",L"ipv6"}) {
+        DWORD code=execute(system(L"netsh.exe"),std::wstring(L"interface ")+family+
+            L" set global routepolicies="+(on?L"enabled":L"disabled")+L" store=active");
+        if(on) filters::require(code,"route policies");
+    }
 }
 
-DWORD listener() {
-    DWORD length=0;
-    if(GetExtendedTcpTable(nullptr,&length,FALSE,AF_INET,TCP_TABLE_OWNER_PID_LISTENER,0)!=ERROR_INSUFFICIENT_BUFFER)
-        return 0;
-    std::vector<BYTE> rows(length);
-    if(GetExtendedTcpTable(rows.data(),&length,FALSE,AF_INET,TCP_TABLE_OWNER_PID_LISTENER,0)) return 0;
-    const auto table=reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(rows.data());
-    DWORD pid=0;
-    for(DWORD i=0;i<table->dwNumEntries;++i) {
-        const auto &row=table->table[i];
-        if(ntohs(static_cast<u_short>(row.dwLocalPort))!=port) continue;
-        if(row.dwLocalAddr!=htonl(0x7f000001) || pid) return 0;
-        pid=row.dwOwningPid;
-    }
-    if(!pid) return 0;
-    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);
-    if(!process) return 0;
-    wchar_t file[MAX_PATH]={};
-    DWORD size=MAX_PATH;
-    bool matches=QueryFullProcessImageNameW(process,0,file,&size) &&
-        !_wcsicmp(file,(home+L"GuardLabProxy.exe").c_str()) && WaitForSingleObject(process,0)==WAIT_TIMEOUT;
-    CloseHandle(process);
-    return matches ? pid : 0;
+struct Report {
+    std::string state="starting",problem;
+    int filters=0,repairs=0,spans[catalog::AppCount]={};
+    size_t ports=0;
+    long long changed=0;
+};
+// Readable by everyone, writable only by administrators and the service.
+// It never contains paths, addresses or user names.
+void publish(const Report &r) {
+    static std::string last;
+    char body[640];
+    int n=snprintf(body,sizeof body,
+        "{\"version\":\"%s\",\"state\":\"%s\",\"filters\":%d,\"repairs\":%d,\"proxyPorts\":%zu,"
+        "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"problem\":\"%s\"}\n",
+        Version,r.state.c_str(),r.filters,r.repairs,r.ports,r.spans[0],r.spans[1],r.spans[2],r.spans[3],
+        r.changed,r.problem.c_str());
+    if(n<=0 || n>=static_cast<int>(sizeof body) || last==body) return;
+    std::wstring file=folder(self())+L"status.json",fresh=file+L".new";
+    HANDLE h=CreateFileW(fresh.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(h==INVALID_HANDLE_VALUE) return;
+    DWORD written=0;
+    bool ok=WriteFile(h,body,static_cast<DWORD>(n),&written,nullptr) && written==static_cast<DWORD>(n);
+    CloseHandle(h);
+    if(ok && MoveFileExW(fresh.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING)) last=body;
 }
 
-// All four restrictive filters remain installed even when the extra hold is off.
-// A transaction installs missing filters before removing any hold.
-struct Policy {
-    HANDLE engine=nullptr;
-    FWP_BYTE_BLOB *app=nullptr;
-    FWP_BYTE_BLOB *proxy=nullptr;
-    ~Policy() {
-        if(engine) FwpmEngineClose0(engine);
-        if(proxy) FwpmFreeMemory0(reinterpret_cast<void**>(&proxy));
-        if(app) FwpmFreeMemory0(reinterpret_cast<void**>(&app));
+class Worker {
+    std::unique_ptr<filters::Engine> engine;
+    filters::Steering steering;
+    std::vector<catalog::Span> spans;
+    UINT64 steered=0;
+    ULONGLONG scanned=0;
+    bool settled=false;
+    HANDLE changes=nullptr;
+    Report report;
+
+    static void CALLBACK removed(void*,const FWPM_FILTER_CHANGE0*) { SetEvent(wake); }
+    void connect() {
+        engine.reset(new filters::Engine);
+        // Wake immediately when someone deletes one of our filters.
+        FWPM_FILTER_SUBSCRIPTION0 want={};
+        want.flags=FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_DELETE;
+        FwpmFilterSubscribeChanges0(engine->raw(),&want,removed,nullptr,&changes);
     }
-    void open() {
-        require(FwpmGetAppIdFromFileName0((home+L"GuardTestClient.exe").c_str(),&app));
-        require(FwpmGetAppIdFromFileName0((home+L"GuardLabProxy.exe").c_str(),&proxy));
-        FWPM_SESSION0 options={};
-        options.txnWaitTimeoutInMSec=2000;
-        require(FwpmEngineOpen0(nullptr,RPC_C_AUTHN_WINNT,nullptr,&options,&engine));
-    }
-    static bool same(const FWPM_FILTER0 &a,const FWPM_FILTER0 &b) {
-        if(a.layerKey!=b.layerKey || a.subLayerKey!=b.subLayerKey ||
-           a.action.type!=FWP_ACTION_BLOCK || !(a.flags&FWPM_FILTER_FLAG_PERSISTENT) ||
-           (a.flags&FWPM_FILTER_FLAG_DISABLED) || a.numFilterConditions!=b.numFilterConditions) return false;
-        for(UINT32 i=0;i<a.numFilterConditions;++i) {
-            auto &x=a.filterCondition[i]; auto &y=b.filterCondition[i];
-            auto &v=x.conditionValue; auto &w=y.conditionValue;
-            if(x.fieldKey!=y.fieldKey || x.matchType!=y.matchType || v.type!=w.type) return false;
-            switch(v.type) {
-                case FWP_BYTE_BLOB_TYPE:
-                    if(!v.byteBlob || v.byteBlob->size!=w.byteBlob->size ||
-                       memcmp(v.byteBlob->data,w.byteBlob->data,v.byteBlob->size)) return false;
-                    break;
-                case FWP_UINT32: if(v.uint32!=w.uint32) return false; break;
-                case FWP_UINT16: if(v.uint16!=w.uint16) return false; break;
-                case FWP_UINT8: if(v.uint8!=w.uint8) return false; break;
-                default: return false;
+public:
+    // One idempotent pass. Closing down always happens before opening up.
+    void pass() {
+        try {
+            if(!engine) connect();
+            bool rescanned=false;
+            if(spans.empty() || GetTickCount64()-scanned>=300000) {
+                auto fresh=catalog::discover();
+                if(fresh.empty()) throw filters::Failure("empty catalog",ERROR_NOT_FOUND);
+                rescanned=fresh.size()!=spans.size() || !std::equal(fresh.begin(),fresh.end(),spans.begin(),
+                    [](const catalog::Span &a,const catalog::Span &b) { return a.low==b.low; });
+                spans=fresh;
+                scanned=GetTickCount64();
+                for(int &n:report.spans) n=0;
+                for(const auto &s:spans) ++report.spans[s.app];
             }
+            const UINT64 luid=entry::find();
+            const auto ports=entry::proxyPorts();
+            if(luid!=steered || rescanned) {
+                steering.stop();
+                steered=0;
+                settled=false;
+            }
+            auto change=engine->apply(spans,steered,ports);
+            if(luid && !steered) {
+                routePolicies(true);
+                steering.start(spans,luid);
+                auto opened=engine->apply(spans,luid,ports);
+                steered=luid;
+                change.total=opened.total;
+            }
+            // Anything we had to restore after a settled pass was changed by someone else.
+            if(settled && change.added) ++report.repairs;
+            settled=true;
+            report.filters=change.total;
+            report.ports=ports.size();
+            std::string state=steered?"protected":"waiting";
+            if(state!=report.state) { report.state=state; report.changed=static_cast<long long>(time(nullptr)); }
+            report.problem.clear();
+        } catch(const filters::Failure &e) {
+            // Persistent filters stay as they are. Withdraw the route, then start over.
+            steering.stop();
+            steered=0;
+            settled=false;
+            engine.reset();
+            changes=nullptr;
+            report.state="error";
+            report.problem=std::string(e.what())+" "+std::to_string(e.code);
         }
-        return true;
+        publish(report);
     }
-    bool sync(bool hold,bool apply,bool remove=false) {
-        bool changed=false;
-        if(apply) require(FwpmTransactionBegin0(engine,0));
-        for(unsigned char slot=0;slot<7;++slot) {
-            FWPM_FILTER_CONDITION0 c[2]={};
-            c[0].fieldKey=FWPM_CONDITION_ALE_APP_ID;
-            c[0].matchType=FWP_MATCH_EQUAL;
-            c[0].conditionValue.type=FWP_BYTE_BLOB_TYPE;
-            c[0].conditionValue.byteBlob=app;
-            c[1].matchType=FWP_MATCH_NOT_EQUAL;
-            if(slot==1) {
-                c[1].fieldKey=FWPM_CONDITION_IP_REMOTE_ADDRESS;
-                c[1].conditionValue.type=FWP_UINT32;
-                c[1].conditionValue.uint32=0x7f000001;
-            } else if(slot==2) {
-                c[1].fieldKey=FWPM_CONDITION_IP_REMOTE_PORT;
-                c[1].conditionValue.type=FWP_UINT16;
-                c[1].conditionValue.uint16=port;
-            } else if(slot==3) {
-                c[1].fieldKey=FWPM_CONDITION_IP_PROTOCOL;
-                c[1].conditionValue.type=FWP_UINT8;
-                c[1].conditionValue.uint8=IPPROTO_TCP;
-            }
-            FWPM_FILTER0 filter={};
-            wchar_t label[]=L"Guard isolated service test";
-            filter.displayData.name=label;
-            filter.filterKey=key(slot);
-            filter.layerKey=slot==0?FWPM_LAYER_ALE_AUTH_CONNECT_V6:FWPM_LAYER_ALE_AUTH_CONNECT_V4;
-            filter.subLayerKey=FWPM_SUBLAYER_UNIVERSAL;
-            filter.action.type=FWP_ACTION_BLOCK;
-            filter.flags=FWPM_FILTER_FLAG_PERSISTENT;
-            filter.weight.type=FWP_EMPTY;
-            filter.numFilterConditions=slot==0 || slot==4?1:2;
-            filter.filterCondition=c;
-            if(slot>=5) {
-                // Lab-only exclusive TCP port. Never apply to a shared user listener.
-                filter.layerKey=slot==5?FWPM_LAYER_ALE_AUTH_LISTEN_V4:FWPM_LAYER_ALE_AUTH_LISTEN_V6;
-                c[0].matchType=FWP_MATCH_NOT_EQUAL;
-                c[0].conditionValue.byteBlob=proxy;
-                c[1].fieldKey=FWPM_CONDITION_IP_LOCAL_PORT;
-                c[1].matchType=FWP_MATCH_EQUAL;
-                c[1].conditionValue.type=FWP_UINT16;
-                c[1].conditionValue.uint16=port;
-            }
-            FWPM_FILTER0 *found=nullptr;
-            DWORD result=FwpmFilterGetByKey0(engine,&filter.filterKey,&found);
-            bool present=result==ERROR_SUCCESS;
-            if(present) {
-                bool ours=same(*found,filter);
-                FwpmFreeMemory0(reinterpret_cast<void**>(&found));
-                if(!ours) throw std::runtime_error("Unrecognized policy object");
-            } else if(result!=static_cast<DWORD>(FWP_E_FILTER_NOT_FOUND)) require(result);
-            if(present==(!remove && (slot!=4 || hold))) continue;
-            changed=true;
-            if(!apply) continue;
-            if(present) require(FwpmFilterDeleteByKey0(engine,&filter.filterKey));
-            else require(FwpmFilterAdd0(engine,&filter,nullptr,nullptr));
-        }
-        if(apply) require(FwpmTransactionCommit0(engine));
-        return changed;
-    }
+    bool healthy() const { return report.problem.empty(); }
 };
 
 void report(DWORD state,DWORD error=NO_ERROR) {
-    SERVICE_STATUS status={};
-    status.dwServiceType=SERVICE_WIN32_OWN_PROCESS;
-    status.dwCurrentState=state;
-    status.dwWin32ExitCode=error;
-    if(state==SERVICE_RUNNING) status.dwControlsAccepted=SERVICE_ACCEPT_STOP|SERVICE_ACCEPT_SHUTDOWN;
-    if(state==SERVICE_START_PENDING || state==SERVICE_STOP_PENDING) {
-        status.dwCheckPoint=1;
-        status.dwWaitHint=10000;
-    }
-    SetServiceStatus(registration,&status);
+    SERVICE_STATUS s={};
+    s.dwServiceType=SERVICE_WIN32_OWN_PROCESS;
+    s.dwCurrentState=state;
+    s.dwWin32ExitCode=error;
+    if(state==SERVICE_RUNNING) s.dwControlsAccepted=SERVICE_ACCEPT_STOP|SERVICE_ACCEPT_SHUTDOWN|
+        SERVICE_ACCEPT_POWEREVENT|SERVICE_ACCEPT_SESSIONCHANGE;
+    if(state==SERVICE_START_PENDING || state==SERVICE_STOP_PENDING) { s.dwCheckPoint=1; s.dwWaitHint=30000; }
+    SetServiceStatus(registration,&s);
 }
-void WINAPI control(DWORD code) {
-    if(code==SERVICE_CONTROL_STOP || code==SERVICE_CONTROL_SHUTDOWN) SetEvent(stopEvent);
+DWORD WINAPI control(DWORD code,DWORD,void*,void*) {
+    if(code==SERVICE_CONTROL_STOP || code==SERVICE_CONTROL_SHUTDOWN) InterlockedExchange(&stopping,1);
+    else if(code==SERVICE_CONTROL_INTERROGATE) return NO_ERROR;
+    else if(code!=SERVICE_CONTROL_POWEREVENT && code!=SERVICE_CONTROL_SESSIONCHANGE) return ERROR_CALL_NOT_IMPLEMENTED;
+    SetEvent(wake);
+    return NO_ERROR;
 }
+void WINAPI networkChanged(void*,MIB_IPINTERFACE_ROW*,MIB_NOTIFICATION_TYPE) { SetEvent(wake); }
+
 void WINAPI run(DWORD,LPWSTR*) {
-    stopEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    registration=RegisterServiceCtrlHandlerW(name,control);
-    if(!registration || !stopEvent) return;
+    wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    registration=RegisterServiceCtrlHandlerExW(Service,control,nullptr);
+    if(!wake || !registration) return;
     report(SERVICE_START_PENDING);
-    DWORD error=NO_ERROR;
-    try {
-        Policy rules;
-        rules.open();
-        rules.sync(true,true);
+    HANDLE network=nullptr;
+    NotifyIpInterfaceChange(AF_UNSPEC,networkChanged,nullptr,FALSE,&network);
+    {
+        Worker worker;
+        worker.pass();
         report(SERVICE_RUNNING);
-        DWORD last=0;
-        for(;;) {
-            DWORD pid=listener();
-            bool hold=!pid || pid!=last;
-            if(rules.sync(hold,false)) rules.sync(hold || listener()!=pid,true);
-            last=pid;
-            if(WaitForSingleObject(stopEvent,1000)!=WAIT_TIMEOUT) break;
+        SetProcessWorkingSetSize(GetCurrentProcess(),static_cast<SIZE_T>(-1),static_cast<SIZE_T>(-1));
+        while(!stopping) {
+            DWORD reason=WaitForSingleObject(wake,worker.healthy()?60000:3000);
+            if(stopping) break;
+            if(reason==WAIT_OBJECT_0) Sleep(150); // adapters and rules change in bursts
+            worker.pass();
         }
         report(SERVICE_STOP_PENDING);
-        rules.sync(true,true);
-    } catch(...) {
-        error=ERROR_GEN_FAILURE;
-        try { Policy fallback; fallback.open(); fallback.sync(true,true); } catch(...) {}
+        // Stopping is not a request for direct access. The filters remain.
     }
-    report(SERVICE_STOPPED,error);
+    if(network) CancelMibChangeNotify2(network);
+    report(SERVICE_STOPPED);
+}
+
+struct Handle {
+    SC_HANDLE h;
+    explicit Handle(SC_HANDLE v):h(v) {}
+    ~Handle() { if(h) CloseServiceHandle(h); }
+    operator SC_HANDLE() const { return h; }
+};
+std::wstring target() {
+    wchar_t dir[MAX_PATH]={};
+    if(!GetEnvironmentVariableW(L"ProgramW6432",dir,MAX_PATH)) throw filters::Failure("Program Files",GetLastError());
+    return std::wstring(dir)+L"\\AITunGuard\\";
+}
+void halt(SC_HANDLE service) {
+    SERVICE_STATUS s={};
+    ControlService(service,SERVICE_CONTROL_STOP,&s);
+    for(int i=0;i<100 && QueryServiceStatus(service,&s) && s.dwCurrentState!=SERVICE_STOPPED;++i) Sleep(100);
+    if(s.dwCurrentState!=SERVICE_STOPPED) throw filters::Failure("stop service",ERROR_SERVICE_REQUEST_TIMEOUT);
+}
+void last(bool ok,const char *what) { if(!ok) throw filters::Failure(what,GetLastError()); }
+
+// Also the upgrade and repair path. The filters stay active while files are replaced.
+void install() {
+    const std::wstring dir=target(),exe=dir+L"AITunGuard.exe",source=self();
+    Handle manager(OpenSCManagerW(nullptr,nullptr,SC_MANAGER_ALL_ACCESS));
+    last(manager.h!=nullptr,"service manager");
+    if(!CreateDirectoryW(dir.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) last(false,"create folder");
+    DWORD attributes=GetFileAttributesW(dir.c_str());
+    if(attributes==INVALID_FILE_ATTRIBUTES || (attributes&FILE_ATTRIBUTE_REPARSE_POINT))
+        throw filters::Failure("folder is redirected",ERROR_INVALID_DATA);
+    Handle service(OpenServiceW(manager,Service,SERVICE_ALL_ACCESS));
+    if(service.h) halt(service);
+    if(_wcsicmp(source.c_str(),exe.c_str())) {
+        const std::wstring fresh=exe+L".new",previous=exe+L".previous";
+        last(CopyFileW(source.c_str(),fresh.c_str(),FALSE)!=0,"copy program");
+        bool upgrade=MoveFileExW(exe.c_str(),previous.c_str(),MOVEFILE_REPLACE_EXISTING)!=0;
+        if(!MoveFileExW(fresh.c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+            DWORD code=GetLastError();
+            if(upgrade) MoveFileExW(previous.c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING);
+            throw filters::Failure("replace program",code);
+        }
+    }
+    const std::wstring command=L"\""+exe+L"\"";
+    if(!service.h) {
+        // Starts before anyone signs in, right after the filtering engine it needs.
+        service.h=CreateServiceW(manager,Service,Title,SERVICE_ALL_ACCESS,SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,SERVICE_ERROR_NORMAL,command.c_str(),nullptr,nullptr,L"BFE\0nsi\0",nullptr,nullptr);
+        last(service.h!=nullptr,"create service");
+    } else last(ChangeServiceConfigW(service,SERVICE_NO_CHANGE,SERVICE_AUTO_START,SERVICE_NO_CHANGE,command.c_str(),
+                                     nullptr,nullptr,nullptr,nullptr,nullptr,nullptr)!=0,"update service");
+    wchar_t about[]=L"Keeps selected AI applications offline unless they use the dedicated proxy entry.";
+    SERVICE_DESCRIPTIONW description={about};
+    ChangeServiceConfig2W(service,SERVICE_CONFIG_DESCRIPTION,&description);
+    SC_ACTION restart[3]={{SC_ACTION_RESTART,1000},{SC_ACTION_RESTART,3000},{SC_ACTION_RESTART,10000}};
+    SERVICE_FAILURE_ACTIONSW recovery={};
+    recovery.dwResetPeriod=3600;
+    recovery.cActions=3;
+    recovery.lpsaActions=restart;
+    last(ChangeServiceConfig2W(service,SERVICE_CONFIG_FAILURE_ACTIONS,&recovery)!=0,"recovery actions");
+    SERVICE_FAILURE_ACTIONS_FLAG always={TRUE};
+    ChangeServiceConfig2W(service,SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,&always);
+    last(StartServiceW(service,0,nullptr)!=0,"start service");
+}
+// Works offline and with a missing or broken service.
+void uninstall() {
+    Handle manager(OpenSCManagerW(nullptr,nullptr,SC_MANAGER_ALL_ACCESS));
+    last(manager.h!=nullptr,"service manager");
+    Handle service(OpenServiceW(manager,Service,SERVICE_ALL_ACCESS));
+    if(service.h) { halt(service); last(DeleteService(service)!=0,"delete service"); }
+    filters::Engine().remove();
+    routePolicies(false);
+    const std::wstring dir=target();
+    for(const wchar_t *file:{L"status.json",L"status.json.new",L"AITunGuard.exe.previous",L"AITunGuard.exe.new",
+                             L"AITunGuard.exe"})
+        if(!DeleteFileW((dir+file).c_str()) && GetLastError()==ERROR_ACCESS_DENIED)
+            MoveFileExW((dir+file).c_str(),nullptr,MOVEFILE_DELAY_UNTIL_REBOOT);
+    if(!RemoveDirectoryW(dir.c_str())) MoveFileExW(dir.c_str(),nullptr,MOVEFILE_DELAY_UNTIL_REBOOT);
+}
+// Read only. Counts per application, and whether one given program is covered.
+int plan(const wchar_t *program) {
+    auto spans=catalog::discover();
+    int count[catalog::AppCount]={};
+    for(const auto &s:spans) ++count[s.app];
+    for(int i=0;i<catalog::AppCount;++i) printf("%ls: %d ranges\n",catalog::Names[i],count[i]);
+    printf("Dedicated entry: %s, proxy ports: %zu\n",entry::find()?"present":"absent",entry::proxyPorts().size());
+    if(!program) return 0;
+    int app=catalog::find(spans,catalog::resolve(program));
+    printf("%s\n",app<0?"NOT COVERED":"COVERED");
+    return app<0?1:0;
 }
 }
 
 int wmain(int argc,wchar_t **argv) {
-    wchar_t path[MAX_PATH]={};
-    DWORD n=GetModuleFileNameW(nullptr,path,MAX_PATH);
-    if(!n || n>=MAX_PATH) return 2;
-    home=std::wstring(path);
-    home.resize(home.find_last_of(L'\\')+1);
-    if(argc==2 && GetEnvironmentVariableW(L"GITHUB_ACTIONS",nullptr,0)) {
-        try {
-            Policy rules;
-            rules.open();
-            if(!wcscmp(argv[1],L"cleanup")) { rules.sync(true,true,true); return 0; }
-            if(!wcscmp(argv[1],L"drop-test-rule")) {
-                GUID k=key(2);
-                require(FwpmFilterDeleteByKey0(rules.engine,&k));
-                return 0;
-            }
-        } catch(...) { return 3; }
+    if(argc<2) {
+        SERVICE_TABLE_ENTRYW table[]={{const_cast<wchar_t*>(Service),run},{nullptr,nullptr}};
+        return StartServiceCtrlDispatcherW(table)?0:1;
     }
-    SERVICE_TABLE_ENTRYW table[]={{name,run},{nullptr,nullptr}};
-    return StartServiceCtrlDispatcherW(table)?0:1;
+    const std::wstring command=argv[1];
+    try {
+        if(command==L"plan") return plan(argc>2?argv[2]:nullptr);
+        if(command==L"install" || command==L"repair") { install(); puts("Installed. Protection is active."); return 0; }
+        if(command==L"uninstall") { uninstall(); puts("Removed. Applications can connect directly again."); return 0; }
+    } catch(const filters::Failure &e) {
+        fprintf(stderr,"Failed: %s (%lu)\n",e.what(),e.code);
+        return 1;
+    }
+    puts("Usage: AITunGuard.exe install | repair | uninstall | plan [program]");
+    return 2;
 }

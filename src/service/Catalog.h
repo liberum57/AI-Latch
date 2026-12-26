@@ -1,0 +1,222 @@
+// Which executables are protected, expressed as directory ranges instead of files.
+// A range is active before a new version or helper program exists, so an update
+// cannot win a race against a rescan. Nothing here opens or runs an application.
+#pragma once
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <sddl.h>
+#include <algorithm>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace catalog {
+
+enum App { ChatGPT, Claude, Gemini, Antigravity, AppCount };
+inline const wchar_t *const Names[AppCount]={L"Codex / ChatGPT",L"Claude",L"Gemini",L"Antigravity"};
+
+// Matches every NT image path p with low <= p < high in byte order.
+struct Span {
+    int app;
+    std::wstring low,high;
+    bool operator<(const Span &o) const { return low!=o.low?low<o.low:app<o.app; }
+};
+
+struct Root { int app; const wchar_t *path; };
+// A trailing backslash means "everything below". Without it the last component
+// is a name prefix, which covers versioned directories and package folders.
+// One "*" component is expanded against existing directories.
+inline const Root UserRoots[]={
+    {ChatGPT,LR"(AppData\Local\OpenAI\)"},
+    {ChatGPT,LR"(AppData\Local\Packages\OpenAI.)"},
+    {ChatGPT,LR"(AppData\Roaming\npm\node_modules\@openai\)"},
+    {ChatGPT,LR"(.codex\.sandbox-bin\)"},
+    {ChatGPT,LR"(.codex\plugins\)"},
+    {ChatGPT,LR"(.codex\packages\)"},
+    {ChatGPT,LR"(.codex\.tmp\)"},
+    {Claude,LR"(AppData\Local\AnthropicClaude\)"},
+    {Claude,LR"(AppData\Roaming\Claude\claude-code)"},
+    {Claude,LR"(AppData\Local\Packages\Claude_)"},
+    {Claude,LR"(AppData\Local\Claude-Data\*\claude-code)"},
+    {Claude,LR"(AppData\Roaming\npm\node_modules\@anthropic-ai\)"},
+    {Claude,LR"(.local\bin\claude.exe)"},
+    {Claude,LR"(.local\share\claude\)"},
+    {Gemini,LR"(AppData\Local\Google\Gemini\)"},
+    {Antigravity,LR"(AppData\Local\Programs\Antigravity)"},
+    {Antigravity,LR"(AppData\Local\antigravity-updater\)"},
+};
+// Checked on every fixed volume because Windows can move packages to another disk.
+inline const Root VolumeRoots[]={
+    {ChatGPT,LR"(Program Files\WindowsApps\OpenAI.)"},
+    {ChatGPT,LR"(WindowsApps\OpenAI.)"},
+    {Claude,LR"(Program Files\WindowsApps\Claude_)"},
+    {Claude,LR"(WindowsApps\Claude_)"},
+    {Gemini,LR"(Program Files\Google\Gemini\)"},
+    {Antigravity,LR"(Program Files\Antigravity)"},
+};
+
+inline std::wstring lower(std::wstring s) {
+    if(!s.empty()) CharLowerBuffW(&s[0],static_cast<DWORD>(s.size()));
+    return s;
+}
+inline bool starts(const std::wstring &s,const std::wstring &p) {
+    return s.size()>=p.size() && !s.compare(0,p.size(),p);
+}
+// The exclusive upper bound is the prefix with its last character incremented.
+inline Span span(int app,std::wstring prefix) {
+    prefix=lower(prefix);
+    Span s{app,prefix,prefix};
+    if(!s.high.empty()) ++s.high.back();
+    return s;
+}
+
+// A user can redirect a directory in their own profile. Following that blindly
+// would let an unprivileged user cut off system programs, so shared or shallow
+// locations are never accepted. Input: "\device\harddiskvolumeN\...", lower case.
+inline bool acceptable(const std::wstring &nt,bool user) {
+    const std::wstring device=L"\\device\\";
+    if(!starts(nt,device)) return false;
+    size_t volume=nt.find(L'\\',device.size());
+    if(volume==std::wstring::npos) return false;
+    std::wstring rest=nt.substr(volume+1);
+    if(rest.empty() || rest.find(L"..")!=std::wstring::npos) return false;
+    if(starts(rest,L"windows\\") || rest==L"windows") return false;
+    if(user) for(const wchar_t *machine:{L"program files\\",L"program files (x86)\\",L"programdata\\",L"windowsapps\\"})
+        if(starts(rest,machine)) return false;
+    // Require two complete directories, or one directory plus a name prefix.
+    size_t depth=std::count(rest.begin(),rest.end(),L'\\');
+    if(!depth || (rest.back()==L'\\' && depth<2)) return false;
+    for(const wchar_t *shared:{L"program files\\",L"program files (x86)\\",L"program files\\windowsapps\\",
+                               L"windowsapps\\",L"program files\\common files\\",L"programdata\\",
+                               L"program files\\google\\"})
+        if(rest==shared) return false;
+    // "users\name\" or a whole well-known profile folder is too broad.
+    if(starts(rest,L"users\\")) {
+        size_t name=rest.find(L'\\',6);
+        if(name==std::wstring::npos || name+1>=rest.size()) return false;
+        std::wstring inside=rest.substr(name+1);
+        for(const wchar_t *shared:{L"appdata\\",L"appdata\\local\\",L"appdata\\roaming\\",L"appdata\\local\\programs\\",
+                                   L"appdata\\local\\packages\\",L"appdata\\local\\temp\\",L"appdata\\roaming\\npm\\",
+                                   L"desktop\\",L"documents\\",L"downloads\\",L".local\\",L".local\\bin\\"})
+            if(inside==shared) return false;
+    }
+    return true;
+}
+
+inline std::wstring device(const std::wstring &dos) {
+    if(dos.size()<3 || dos[1]!=L':' || dos[2]!=L'\\') return L"";
+    wchar_t target[512]={};
+    if(!QueryDosDeviceW(dos.substr(0,2).c_str(),target,512) || !starts(target,L"\\Device\\")) return L"";
+    return std::wstring(target)+dos.substr(2);
+}
+// Final location of the deepest existing parent, plus the part that does not exist yet.
+inline std::wstring resolve(const std::wstring &dos) {
+    size_t cut=dos.find_last_of(L'\\');
+    while(cut!=std::wstring::npos && cut>2) {
+        HANDLE h=CreateFileW(dos.substr(0,cut).c_str(),0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                             nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,nullptr);
+        if(h!=INVALID_HANDLE_VALUE) {
+            std::vector<wchar_t> out(32768);
+            DWORD n=GetFinalPathNameByHandleW(h,out.data(),static_cast<DWORD>(out.size()),VOLUME_NAME_NT);
+            CloseHandle(h);
+            return n && n<out.size()?std::wstring(out.data(),n)+dos.substr(cut):L"";
+        }
+        cut=dos.find_last_of(L'\\',cut-1);
+    }
+    return L"";
+}
+inline void add(std::set<Span> &out,int app,const std::wstring &dos,bool user) {
+    size_t star=dos.find(L"\\*\\");
+    if(star!=std::wstring::npos) {
+        WIN32_FIND_DATAW item;
+        HANDLE h=FindFirstFileW(dos.substr(0,star+2).c_str(),&item);
+        if(h==INVALID_HANDLE_VALUE) return;
+        do {
+            std::wstring name=item.cFileName;
+            if((item.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) && name!=L"." && name!=L"..")
+                add(out,app,dos.substr(0,star+1)+name+dos.substr(star+2),user);
+        } while(FindNextFileW(h,&item));
+        FindClose(h);
+        return;
+    }
+    for(const std::wstring &path:{device(dos),resolve(dos)})
+        if(acceptable(lower(path),user)) out.insert(span(app,path));
+}
+
+inline std::wstring text(HKEY key,const wchar_t *sub,const wchar_t *value) {
+    wchar_t data[1024]={};
+    DWORD size=sizeof(data);
+    if(RegGetValueW(key,sub,value,RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ,nullptr,data,&size)) return L"";
+    return data;
+}
+inline std::vector<std::wstring> children(HKEY key) {
+    std::vector<std::wstring> out;
+    wchar_t name[256];
+    for(DWORD i=0,n=256;!RegEnumKeyExW(key,i,name,&n,nullptr,nullptr,nullptr,nullptr);++i,n=256) out.push_back(name);
+    return out;
+}
+// Every interactive account, so a second Windows user is not silently exposed.
+inline std::vector<std::pair<std::wstring,std::wstring>> profiles() {
+    std::vector<std::pair<std::wstring,std::wstring>> out;
+    HKEY list;
+    if(RegOpenKeyExW(HKEY_LOCAL_MACHINE,LR"(SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList)",0,
+                     KEY_READ|KEY_WOW64_64KEY,&list)) return out;
+    for(const auto &sid:children(list)) {
+        if(!starts(sid,L"S-1-5-21-") && !starts(sid,L"S-1-12-1-")) continue;
+        std::wstring path=text(list,sid.c_str(),L"ProfileImagePath");
+        if(path.size()>3) out.emplace_back(sid,path);
+    }
+    RegCloseKey(list);
+    return out;
+}
+// Installers let people pick another folder. Use the location Windows recorded.
+inline int owner(const std::wstring &display) {
+    std::wstring s=lower(display);
+    if(s==L"claude" || starts(s,L"claude ")) return Claude;
+    if(s==L"codex" || s==L"chatgpt" || starts(s,L"codex ") || starts(s,L"chatgpt ")) return ChatGPT;
+    if(s==L"gemini" || starts(s,L"google gemini")) return Gemini;
+    if(starts(s,L"antigravity") || starts(s,L"google antigravity")) return Antigravity;
+    return -1;
+}
+inline void installed(std::set<Span> &out,HKEY hive,const std::wstring &path,REGSAM view,bool user) {
+    HKEY list;
+    if(RegOpenKeyExW(hive,path.c_str(),0,KEY_READ|view,&list)) return;
+    for(const auto &id:children(list)) {
+        int app=owner(text(list,id.c_str(),L"DisplayName"));
+        std::wstring where=app<0?L"":text(list,id.c_str(),L"InstallLocation");
+        where.erase(std::remove(where.begin(),where.end(),L'"'),where.end());
+        if(where.size()<4) continue;
+        if(where.back()!=L'\\') where+=L'\\';
+        add(out,app,where,user);
+    }
+    RegCloseKey(list);
+}
+
+// A range already contained in a wider one adds nothing but kernel work.
+inline std::vector<Span> reduce(const std::set<Span> &all) {
+    std::vector<Span> out;
+    for(const auto &s:all)
+        if(out.empty() || !starts(s.low,out.back().low)) out.push_back(s);
+    return out;
+}
+inline std::vector<Span> discover() {
+    std::set<Span> out;
+    for(const auto &user:profiles()) {
+        for(const auto &root:UserRoots) add(out,root.app,user.second+L"\\"+root.path,true);
+        installed(out,HKEY_USERS,user.first+LR"(\Software\Microsoft\Windows\CurrentVersion\Uninstall)",0,true);
+    }
+    wchar_t drive[]=L"A:\\";
+    for(DWORD mask=GetLogicalDrives();mask;mask>>=1,++drive[0])
+        if((mask&1) && GetDriveTypeW(drive)==DRIVE_FIXED)
+            for(const auto &root:VolumeRoots) add(out,root.app,std::wstring(drive)+root.path,false);
+    for(REGSAM view:{KEY_WOW64_64KEY,KEY_WOW64_32KEY})
+        installed(out,HKEY_LOCAL_MACHINE,LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall)",view,false);
+    return reduce(out);
+}
+inline int find(const std::vector<Span> &spans,std::wstring nt) {
+    nt=lower(nt);
+    for(const auto &s:spans) if(starts(nt,s.low)) return s.app;
+    return -1;
+}
+
+}
