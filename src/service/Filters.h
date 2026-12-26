@@ -68,7 +68,9 @@ class Engine {
     HANDLE handle=nullptr;
     // Fence: everything except the entry and loopback. Allow and Reserve together keep
     // other programs, the core included, from using or looping through the entry.
-    enum Kind { Fence, Port, Allow, Reserve };
+    // Path repeats the fence for the real next hop. "Local interface" only means the
+    // owner of the source address: a weak-host adapter can still send elsewhere.
+    enum Kind { Fence, Path, Port, Allow, Reserve, ReservePath };
     struct Rule { GUID layer; const catalog::Span *span; Kind kind; UINT16 port; };
 
     struct Transaction {
@@ -117,7 +119,7 @@ class Engine {
         FWPM_FILTER_CONDITION0 c[4]={};
         UINT32 n=0;
         if(rule.span) image.set(c[n++]);
-        if(rule.kind==Fence || rule.kind==Port) {
+        if(rule.kind==Fence || rule.kind==Path || rule.kind==Port) {
             c[n].fieldKey=FWPM_CONDITION_FLAGS;
             c[n].matchType=rule.kind==Port?FWP_MATCH_FLAGS_ALL_SET:FWP_MATCH_FLAGS_NONE_SET;
             c[n].conditionValue.type=FWP_UINT32;
@@ -129,8 +131,9 @@ class Engine {
             c[n].conditionValue.type=FWP_UINT16;
             c[n++].conditionValue.uint16=rule.port;
         } else if(luid) {
-            c[n].fieldKey=FWPM_CONDITION_IP_LOCAL_INTERFACE;
-            c[n].matchType=rule.kind==Fence?FWP_MATCH_NOT_EQUAL:FWP_MATCH_EQUAL;
+            c[n].fieldKey=rule.kind==Path || rule.kind==ReservePath?
+                FWPM_CONDITION_IP_NEXTHOP_INTERFACE:FWPM_CONDITION_IP_LOCAL_INTERFACE;
+            c[n].matchType=rule.kind==Fence || rule.kind==Path?FWP_MATCH_NOT_EQUAL:FWP_MATCH_EQUAL;
             c[n].conditionValue.type=FWP_UINT64;
             c[n++].conditionValue.uint64=&luid;
         }
@@ -145,7 +148,7 @@ class Engine {
         f.flags=FWPM_FILTER_FLAG_PERSISTENT|(rule.kind==Allow?0:FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT);
         f.action.type=rule.kind==Allow?FWP_ACTION_PERMIT:FWP_ACTION_BLOCK;
         f.weight.type=FWP_UINT8;
-        f.weight.uint8=static_cast<UINT8>(rule.kind==Reserve?1:rule.kind==Allow?4:8);
+        f.weight.uint8=static_cast<UINT8>(rule.kind==Reserve || rule.kind==ReservePath?1:rule.kind==Allow?4:8);
         f.numFilterConditions=n;
         f.filterCondition=c;
         require(FwpmFilterAdd0(handle,&f,nullptr,nullptr),"add filter");
@@ -188,13 +191,16 @@ public:
         for(const auto &span:spans) for(int i=0;i<4;++i) {
             std::wstring base=std::to_wstring(i)+L"|"+span.low+L"|";
             wanted[identity(base+std::to_wstring(luid))]={layers()[i],&span,Fence,0};
-            if(i<2 && luid)
+            if(i<2 && luid) {
+                wanted[identity(base+L"path "+std::to_wstring(luid))]={layers()[i],&span,Path,0};
                 wanted[identity(base+L"allow "+std::to_wstring(luid))]={layers()[i],&span,Allow,0};
+            }
             if(i<2) for(UINT16 port:proxies)
                 wanted[identity(base+L"port "+std::to_wstring(port))]={layers()[i],&span,Port,port};
         }
-        if(luid) for(int i=0;i<2;++i)
-            wanted[identity(L"reserve "+std::to_wstring(i)+L"|"+std::to_wstring(luid))]={layers()[i],nullptr,Reserve,0};
+        if(luid) for(int i=0;i<2;++i) for(Kind kind:{Reserve,ReservePath})
+            wanted[identity(L"reserve "+std::to_wstring(i)+L"|"+std::to_wstring(kind)+L"|"+std::to_wstring(luid))]=
+                {layers()[i],nullptr,kind,0};
         Transaction transaction(handle);
         owner();
         auto present=existing();

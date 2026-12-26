@@ -138,6 +138,8 @@ def main():
         switch(token, "rule")
         case("physical source address refused", Plain.denied, CLIENT, "tcp-bound")
 
+        with_leak("forwarding re-enabled on the entry", lambda: [weaken() for _ in range(6)])
+        case("forwarding repaired: dedicated entry", retry, CLIENT)
         sample("protected idle")
         old = pid()
         subprocess.run(["taskkill", "/F", "/PID", str(old)], check=True, timeout=10, capture_output=True)
@@ -173,6 +175,12 @@ def main():
     finally:
         core.terminate()
         core.wait(timeout=10)
+
+
+def weaken():
+    """What the core does whenever it rebuilds its adapter."""
+    Steer.shell("Get-NetIPInterface -InterfaceAlias AI-Guard -AddressFamily IPv4 | "
+                "Set-NetIPInterface -Forwarding Enabled -WeakHostSend Enabled -PolicyStore ActiveStore")
 
 
 def with_leak(name, action):
