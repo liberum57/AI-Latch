@@ -157,7 +157,7 @@ def breaking(name, other, wire, action):
     case(f"{name}: nothing escapes", body)
 
 
-def core(token, stack="gvisor", mtu=1500):
+def core(token, stack="mixed", mtu=9000):
     Path("config.yaml").write_text(f"""mixed-port: 38650
 allow-lan: false
 external-controller: 127.0.0.1:38653

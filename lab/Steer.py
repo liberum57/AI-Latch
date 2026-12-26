@@ -196,7 +196,7 @@ listeners:
   - name: GuardEntry
     type: tun
     device: {device}
-    stack: gvisor
+    stack: mixed
     proxy: LabNode
     auto-route: false
     auto-detect-interface: false

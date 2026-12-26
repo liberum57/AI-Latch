@@ -25,4 +25,4 @@
 & "$env:ProgramFiles\AITunGuard\AITunGuard.exe" uninstall
 ```
 
-**Not covered**: browsers, and shared programs such as Git, Python or Node installed elsewhere, even when an AI application starts them. Name lookups are sent by the Windows DNS service and may reach the system resolver while the proxy is down.
+**Not covered**: browsers, and shared programs such as Git, Python or Node installed elsewhere, even when an AI application starts them. Name lookups are sent by the Windows DNS service and may reach the system resolver while the proxy is down. Protected applications also reach local network devices only through the proxy, so those usually fail. Loopback is unaffected.
