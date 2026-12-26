@@ -1,8 +1,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <initguid.h>
 #include <fwpmu.h>
-#include <netioapi.h>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <stdexcept>
