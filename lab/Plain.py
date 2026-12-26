@@ -3,6 +3,7 @@ import ipaddress
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import socket
 import subprocess
@@ -75,10 +76,30 @@ if ($n -and $n.Status -eq 'Up') {
     raise RuntimeError("Scoped TUN not ready")
 
 
-def experiment(selective):
+def denied(client, kind):
+    # Never accept a timeout at the policy boundary as sufficient evidence:
+    # both SOCKS endpoints must remain quiet, and the client must fail.
+    with subprocess.Popen([str(ROOT/client), "plain", kind, "4"],
+                          stderr=subprocess.DEVNULL) as proc:
+        try:
+            if select.select([server, other, relay, other_udp], [], [], 6)[0]:
+                raise RuntimeError("Unexpected fallback reached an upstream")
+            if proc.wait(timeout=4) == 0:
+                raise RuntimeError("Unexpected success")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    print("No fallback", client, kind, flush=True)
+
+
+def experiment(selective, unavailable=False):
     pin = "" if selective else "proxy: LabNode"
-    rules = "PROCESS-NAME,GuardTestClient.exe,LabNode" if selective else "MATCH,REJECT"
+    rules = ("PROCESS-NAME,GuardTestClient.exe,PrivateIngress\n  - PROCESS-NAME,Control.exe,OtherNode"
+             if selective else "MATCH,REJECT")
+    port = 38656 if unavailable else 38654
     name = "GuardLabApp" if selective else "GuardLabTun"
+    if unavailable:
+        name = "GuardLabOff"
     token = secrets.token_hex(24)
     Path("config.yaml").write_text(f"""mixed-port: 38650
 allow-lan: false
@@ -91,7 +112,9 @@ log-level: info
 proxies:
   - {{name: LabNode, type: socks5, server: 127.0.0.1, port: 38657, udp: true}}
   - {{name: OtherNode, type: socks5, server: 127.0.0.1, port: 38658, udp: true}}
+  - {{name: PrivateIngress, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}
 listeners:
+  - {{name: GuardEntry, type: mixed, listen: 127.0.0.1, port: 38654, proxy: LabNode}}
   - name: GuardPlain
     type: tun
     device: {name}
@@ -104,7 +127,7 @@ listeners:
     inet6-address: ['2001:db8:42::1/64']
 rules:
   - {rules}
-  - MATCH,OtherNode
+  - MATCH,REJECT
 """, encoding="ascii")
     with subprocess.Popen([str(ROOT/"GuardLabCore.exe"), "-d", str(ROOT)]) as proc:
         try:
@@ -115,13 +138,20 @@ rules:
             Path("future").mkdir(exist_ok=True)
             future = "future/" + CLIENT
             shutil.copyfile(CLIENT, future)
-            if selective:
+            if unavailable:
+                print("Unavailable dedicated ingress", flush=True)
+                denied(CLIENT, "tcp")
+                denied(future, "udp")
+                check("Control.exe", "4", "tcp", ordinary=True)
+            elif selective:
                 print("Per-process routing on identical destinations", flush=True)
                 for family in ("4", "6"):
                     for kind in ("tcp", "udp"):
                         check(CLIENT, family, kind)
                         check("Control.exe", family, kind, ordinary=True)
                         check(future, family, kind)
+                shutil.copyfile(CLIENT, "Unknown.exe")
+                denied("Unknown.exe", "tcp")
             else:
                 # Document the collateral routing inherent in a destination-only tunnel.
                 check("Control.exe", "4", "tcp")
@@ -156,3 +186,4 @@ if __name__ == "__main__":
             other_udp.settimeout(6)
             experiment(False)
             experiment(True)
+            experiment(True, unavailable=True)
