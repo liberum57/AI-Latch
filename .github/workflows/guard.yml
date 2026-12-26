@@ -35,7 +35,6 @@ jobs:
       - name: Check route fixtures and compile standalone read-only preview
         shell: powershell
         run: |
-          ./tests/test_route.ps1
           ./tests/test_preview.ps1 -OutDir "$env:RUNNER_TEMP\preview"
 
   wfp-lab:

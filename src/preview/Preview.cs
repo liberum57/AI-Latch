@@ -2,8 +2,6 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
-using System.IO;
-using System.Reflection;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -79,27 +77,7 @@ class Preview : Form {
         base.OnPaint(e);
         foreach (int y in new[]{64,182,225,267,309,352,517}) e.Graphics.DrawLine(Pens.Gainsboro,28,y,576,y);
     }
-    static Snapshot Scan() {
-        using (var reader=new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream("inspector")))
-        using (var p=new Process()) {
-            p.StartInfo=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),
-                "-NoLogo -NoProfile -NonInteractive -Command \"& ([scriptblock]::Create([Console]::In.ReadToEnd()))\"") {
-                UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true
-            };
-            p.StartInfo.WorkingDirectory=Environment.SystemDirectory;
-            p.Start();
-            var output=p.StandardOutput.ReadToEndAsync();
-            var errors=p.StandardError.ReadToEndAsync();
-            p.StandardInput.Write(reader.ReadToEnd());
-            p.StandardInput.Close();
-            if(!p.WaitForExit(30000)) {p.Kill();throw new TimeoutException();}
-            if(p.ExitCode!=0 || errors.Result.Length!=0) throw new InvalidDataException();
-            var snapshot=new JavaScriptSerializer().Deserialize<Snapshot>(output.Result);
-            if(snapshot==null || snapshot.Apps==null || snapshot.Apps.Length!=4 || snapshot.Route==null)
-                throw new InvalidDataException();
-            return snapshot;
-        }
-    }
+    static Snapshot Scan() { return Inventory.Scan(); }
     async Task Reload() {
         if(pending) return;
         pending=true;
@@ -167,8 +145,8 @@ class Preview : Form {
             headline.Text=T("代理路径需要核验","Check the proxy route");
             sub.Text=T("建议暂停敏感操作，确认代理和阻断规则后再继续。","Pause sensitive work until the proxy and rules are verified.");
         }
-        foot.Text=T("仅显示检查时的状态。未覆盖外部浏览器、共享解释器和未识别的子进程。关闭窗口不会停止现有保护。",
-            "Point-in-time results. External browsers, shared runtimes and unknown child processes are outside this check. Closing this window leaves Guard running.");
+        foot.Text=T("仅显示检查时的状态。未核验外部浏览器、目录链接、共享解释器和未知子进程。关闭窗口不会停止现有保护。",
+            "Point-in-time results. Excludes browsers, folder links, shared runtimes and unknown child processes. Closing this window leaves Guard running.");
     }
     [STAThread]
     static int Main(string[] args) {
