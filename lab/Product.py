@@ -85,11 +85,15 @@ def sent_v6(exe):
     monitor("etl2txt", str(ROOT / "v6.etl"), "--out", str(ROOT / "v6.txt"))
     if not (ROOT / "v6.txt").exists():
         raise RuntimeError("No capture: " + begun.stdout + begun.stderr)
-    lines, seen = (ROOT / "v6.txt").read_text("utf8", "replace").splitlines(), {"tcp": 0, "udp": 0}
+    # The tool writes UTF-16 or UTF-8 depending on its version. Everything of interest is ASCII.
+    lines = (ROOT / "v6.txt").read_bytes().replace(b"\0", b"").decode("ascii", "replace").splitlines()
+    seen = {"tcp": 0, "udp": 0}
     for line in lines:
         if "> 2001:db8:42::42.38659" in line:
             seen["udp" if "udp" in line.lower() else "tcp"] += 1
     print("IPV6", exe.name, seen, "of", len(lines), "lines", flush=True)
+    for line in [line for line in lines if "2001:db8:42::42" in line][:3]:
+        print("IPV6 sample", line.strip()[-150:], flush=True)
     return seen
 
 
