@@ -143,6 +143,23 @@ int wmain(int argc, wchar_t **argv) {
             check(FwpmTransactionCommit0(s.engine));
             return 0;
         }
+        if (kind == L"activate" || kind == L"abort-activation") {
+            // Both hold filters must exist. Never remove a hold in a separate commit.
+            NET_LUID id = {};
+            check(ConvertInterfaceIndexToLuid(static_cast<NET_IFINDEX>(_wtoi(argv[1])), &id));
+            if (!id.Value) return 2;
+            check(FwpmTransactionBegin0(s.engine, 0));
+            check(FwpmFilterDeleteByKey0(s.engine, &next4));
+            check(FwpmFilterDeleteByKey0(s.engine, &next6));
+            s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V4, id.Value, &v4, true);
+            if (kind == L"abort-activation") {
+                check(FwpmTransactionAbort0(s.engine));
+                return 0;
+            }
+            s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V6, id.Value, &v6, true);
+            check(FwpmTransactionCommit0(s.engine));
+            return 0;
+        }
         if (kind == L"cleanup") {
             check(FwpmTransactionBegin0(s.engine, 0));
             for (auto key : {v4, v6, next4, next6, coreKey(0), coreKey(1), coreKey(2), coreKey(3)}) {
@@ -153,8 +170,7 @@ int wmain(int argc, wchar_t **argv) {
             check(FwpmTransactionCommit0(s.engine));
             return 0;
         }
-        const bool tunnel = kind == L"tunnel";
-        const bool suffix = tunnel || kind == L"suffix" || kind == L"moving";
+        const bool suffix = kind == L"suffix" || kind == L"moving";
         if (!core && !transient && !suffix && kind != L"persistent") return 2;
         NET_LUID luid = {};
         if (!core) check(ConvertInterfaceIndexToLuid(static_cast<NET_IFINDEX>(_wtoi(argv[1])), &luid));
@@ -166,7 +182,7 @@ int wmain(int argc, wchar_t **argv) {
             s.blockExcept(FWPM_LAYER_ALE_AUTH_CONNECT_V6, luid.Value, transient ? nullptr : &v6, suffix);
         }
         check(FwpmTransactionCommit0(s.engine));
-        if (core || tunnel) return 0;
+        if (core) return 0;
         std::cout << "READY" << std::endl;
         HANDLE done = OpenEventW(SYNCHRONIZE, FALSE, argv[2]);
         if (!done) return 3;

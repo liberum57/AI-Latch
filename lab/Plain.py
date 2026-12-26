@@ -152,10 +152,17 @@ rules:
   - {rules}
   - MATCH,REJECT
 """, encoding="ascii")
+    policy("hold")
+    subprocess.run([str(ROOT/CLIENT), "block"], check=True, timeout=10)
     with subprocess.Popen([str(ROOT/"GuardLabCore.exe"), "-d", str(ROOT)]) as proc:
         try:
             index = adapter(name)
-            subprocess.run([str(ROOT/"Policy.exe"), str(index), "none", "tunnel"], check=True)
+            if selective and not unavailable:
+                subprocess.run([str(ROOT/"Policy.exe"), str(index), "none", "abort-activation"], check=True)
+                subprocess.run([str(ROOT/CLIENT), "block"], check=True, timeout=10)
+                denied(CLIENT, "tcp")
+                print("Aborted partial activation left persistent hold in place", flush=True)
+            subprocess.run([str(ROOT/"Policy.exe"), str(index), "none", "activate"], check=True)
             ingress(CLIENT, "block")
             ingress("Control.exe", "pass")
             Path("future").mkdir(exist_ok=True)
