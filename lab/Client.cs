@@ -134,7 +134,7 @@ class Client {
         foreach(var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()) {
             var ip=nic.GetIPProperties();
             if(nic.OperationalStatus!=System.Net.NetworkInformation.OperationalStatus.Up ||
-               ip.GatewayAddresses.Count==0) continue;
+               nic.Name.StartsWith("Lab") || nic.Name=="AI-Guard" || ip.GatewayAddresses.Count==0) continue;
             foreach(var a in ip.UnicastAddresses)
                 if(a.Address.AddressFamily==AddressFamily.InterNetwork) return a.Address;
         }
