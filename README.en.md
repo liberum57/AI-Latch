@@ -6,7 +6,7 @@
 
 > 0.2.0 is a test release. It passes automated checks on disposable Windows machines. It has not been validated with the real applications, real proxy nodes or a daily-use computer.
 
-- One native service that starts with Windows, about 3.3 MiB working set. No window needs to stay open.
+- One native service that starts with Windows, about 3.5 MiB working set. No window needs to stay open.
 - Protects whole installation folders, so updates and renamed helpers are covered before they first run.
 - The applications need no proxy setting. Switching the core to Direct mode does not change their exit.
 - No driver, no second proxy core, no change to the system routing table, no telemetry.
