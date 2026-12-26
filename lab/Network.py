@@ -157,7 +157,7 @@ def breaking(name, other, wire, action):
     case(f"{name}: nothing escapes", body)
 
 
-def core(token):
+def core(token, stack="gvisor", mtu=1500):
     Path("config.yaml").write_text(f"""mixed-port: 38650
 allow-lan: false
 external-controller: 127.0.0.1:38653
@@ -186,8 +186,8 @@ listeners:
   - name: AI-Guard
     type: tun
     device: AI-Guard
-    stack: gvisor
-    mtu: 1500
+    stack: {stack}
+    mtu: {mtu}
     proxy: LabNode
     auto-route: false
     auto-detect-interface: false
@@ -271,8 +271,14 @@ def main():
 
         breaking("dedicated adapter disabled", other, wire, lambda: shell("Disable-NetAdapter -Name AI-Guard -Confirm:$false"))
         case("disabled entry noticed", until, lambda: status().get("state") == "waiting", "entry disabled to waiting")
+        # The core loses an adapter that someone disabled and does not reopen it by itself.
         shell("Enable-NetAdapter -Name AI-Guard -Confirm:$false")
-        case("enabled entry noticed", protected, "entry enabled to protected")
+        case("enabled entry without its core: application offline", offline)
+        proc.kill()
+        proc.wait(timeout=10)
+        proc = core(token)
+        case("core restart brings it back", protected, "entry restored to protected")
+        case("entry restored: dedicated entry", once, CLIENT, NAME, AI, node, NAME)
 
         breaking("route policies turned off by something else", other, wire, lambda: [subprocess.run(
             ["netsh", "interface", family, "set", "global", "routepolicies=disabled", "store=active"],

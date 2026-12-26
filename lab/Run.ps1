@@ -1,5 +1,5 @@
 # Only run on a disposable GitHub-hosted Windows VM. Never touch Guard installation.
-param([Parameter(Mandatory)][ValidateSet('Steer','Product','Network','Setup','Soak')][string]$Test)
+param([Parameter(Mandatory)][ValidateSet('Steer','Product','Network','Setup','Soak','Speed')][string]$Test)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Requires GitHub-hosted Windows runner'
