@@ -93,6 +93,23 @@ static class Mihomo {
         }
         return null;
     }
+    // Light check between full samples. Never clear a warning from a config alone.
+    public static string Risk(Dictionary<string,object> core) {
+        try {
+            string mode=(string)core["mode"];
+            if(mode=="direct") return "DIRECT_MODE";
+            if(String.IsNullOrEmpty(mode)) return "UNKNOWN";
+            if(mode!="rule") return "OTHER_MODE";
+            var tun=(Dictionary<string,object>)core["tun"];
+            if(!(bool)tun["enable"]) return "NO_TUN";
+            if(!(bool)tun["strict-route"] || !(bool)tun["auto-route"]) return "ROUTING";
+            return null;
+        } catch(Exception) { return "UNKNOWN"; }
+    }
+    public static string QuickRisk() {
+        try { return Risk(Query(FindPipe(),"configs")); }
+        catch(Exception) { return "UNKNOWN"; }
+    }
     public static RouteInfo Read(HashSet<string> paths) {
         try {
             string pipe=FindPipe();

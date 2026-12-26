@@ -79,7 +79,18 @@ class PolicyChecks {
             throw new Exception("Direct incident retention failed");
         ok.Adapter="CONFLICT";
         if(!GuardPlan.RecordDirect(true,ok,true)) throw new Exception("Conflict cleared warning");
-        Console.WriteLine("6 policy graph, 13 route scenarios, 4 path and 5 adapter checks passed.");
+        var tun=new Dictionary<string,object>{{"enable",true},{"strict-route",true},{"auto-route",true}};
+        var config=new Dictionary<string,object>{{"mode","rule"},{"tun",tun}};
+        if(Mihomo.Risk(config)!=null) throw new Exception("Unexpected quick risk");
+        tun["strict-route"]=false;
+        if(Mihomo.Risk(config)!="ROUTING") throw new Exception("Strict routing");
+        tun["enable"]=false;
+        if(Mihomo.Risk(config)!="NO_TUN") throw new Exception("TUN off");
+        config.Remove("tun");
+        if(Mihomo.Risk(config)!="UNKNOWN") throw new Exception("Incomplete configuration");
+        config["mode"]="direct";
+        if(Mihomo.Risk(config)!="DIRECT_MODE") throw new Exception("Direct mode missed");
+        Console.WriteLine("5 quick checks, 6 policy graph, 13 route scenarios, 4 path and 5 adapter checks passed.");
         return 0;
     }
 }

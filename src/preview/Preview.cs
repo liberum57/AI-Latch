@@ -93,6 +93,17 @@ class Preview : Form {
         pending=false;
         if(!IsDisposed) Render();
     }
+    async Task CheckMode() {
+        var current=data;
+        if(current==null) return;
+        string risk=await Task.Run((Func<string>)Mihomo.QuickRisk);
+        if(IsDisposed || pending || current!=data || risk==null) return;
+        var route=new RouteInfo{State=risk};
+        current.Route=route;
+        sawDirect=GuardPlan.RecordDirect(sawDirect,route,false);
+        routeTime=DateTime.Now;
+        Render();
+    }
     async Task CheckRoute() {
         var current=data;
         if(current==null || current.Known==null) return;
@@ -150,7 +161,7 @@ class Preview : Form {
             trouble?T("保持代理开启，使用 Verify-Guard 完整核验。","Keep TUN enabled and run Verify-Guard for a full check."):
             T("当前已知程序路径匹配。此结果不代表完整的防泄漏测试。","Known paths matched. This is not a full leak test.");
         traffic.Text=T("代理路径","Route")+(routeTime==default(DateTime)?"":"  "+routeTime.ToString("HH:mm:ss"));
-        if(r!=null && r.State!="UNKNOWN" && r.State!="DIRECT_MODE" && r.State!="NO_TUN") traffic.Text+="     PROXY "+r.Via+"    DIRECT "+r.Direct+"    "+T("其他 ","Other ")+r.Other;
+        if(r!=null && r.Adapter!=null && r.State!="UNKNOWN") traffic.Text+="     PROXY "+r.Via+"    DIRECT "+r.Direct+"    "+T("其他 ","Other ")+r.Other;
         detail.Text=r==null?"":RouteText(r.State);
         bool alert=r!=null && GuardPlan.UnsafeRoute(r);
         detail.ForeColor=alert?red:muted;
@@ -171,8 +182,8 @@ class Preview : Form {
             headline.Text=T("代理路径需要核验","Check the proxy route");
             sub.Text=T("建议暂停敏感操作，确认代理和阻断规则后再继续。","Pause sensitive work until the proxy and rules are verified.");
         }
-        foot.Text=T("仅提示风险，不会阻断共享内核直连。更新后新路径可能暂时缺少规则。关闭窗口不会停止现有保护。",
-            "Advisory only. Shared-core direct traffic and new version paths may escape protection. Closing this window leaves Guard running.");
+        foot.Text=T("约每 2 秒检查模式，每 16 秒复查代理路径。仅提示风险，不会阻断直连。关闭窗口不影响现有保护。",
+            "Mode checks ~2s, route samples ~16s. Alerts only. Closing this window leaves existing protection running.");
     }
     [STAThread]
     static int Main(string[] args) {
@@ -216,6 +227,10 @@ class Preview : Form {
                         reading=true;
                         try { await f.CheckRoute(); }
                         finally { reading=false; sinceRoute.Restart(); }
+                    } else {
+                        reading=true;
+                        try { await f.CheckMode(); }
+                        finally { reading=false; }
                     }
                 };
                 Application.Run(f);
