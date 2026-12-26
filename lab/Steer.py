@@ -68,6 +68,13 @@ def connections(token):
         conn.close()
 
 
+def received():
+    out = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command",
+        "Get-NetAdapterStatistics -Name LabMain,LabGuard | ForEach-Object { $_.Name + ' ' + $_.SentUnicastPackets }"],
+        timeout=20, text=True)
+    return {line.split()[0]: int(line.split()[1] or 0) for line in out.splitlines() if len(line.split()) == 2}
+
+
 def explore(app, client, guard, token):
     """No fence: observe which upstream receives the flow under each setting."""
     exact = ROOT / client
@@ -84,19 +91,24 @@ def explore(app, client, guard, token):
     found = None
     for how in ("ir", "if", "ia", "ihf"):
         steer("steer", app, guard, how, exact)
-        where, seen = "nowhere", None
+        where, seen, before = "nowhere", None, received()
         with subprocess.Popen([str(exact), "plain", "tcp", "4"]) as proc:
             hit = select.select([Plain.server, Plain.other], [], [], 3)[0]
             if hit:
                 where = "dedicated entry" if hit[0] is Plain.server else "shared path"
-                seen = [(c["metadata"].get("inboundName"), c["metadata"].get("type"), c["metadata"]["sourceIP"],
-                         c["chains"], c.get("rule")) for c in connections(token)]
+                with hit[0].accept()[0] as peer:
+                    # Finish the upstream handshake, otherwise the core lists nothing.
+                    peer.settimeout(3)
+                    peer.recv(64)
+                    peer.sendall(b"\x05\x00")
+                    peer.recv(64)
+                    peer.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50")
+                    peer.recv(8)
+                    seen = [(c["metadata"].get("inboundName"), c["metadata"].get("type"),
+                             c["metadata"]["sourceIP"], c["chains"], c.get("rule")) for c in connections(token)]
             proc.kill()
-        # The core retries a refused upstream, so absorb what belongs to this probe.
-        quiet = time.monotonic() + 1.5
-        while time.monotonic() < quiet:
-            for sock in select.select([Plain.server, Plain.other], [], [], 0.3)[0]:
-                sock.accept()[0].close()
+        after = received()
+        seen = seen, {name: after[name] - before[name] for name in after}
         print("DIAG", how, "->", where, seen, flush=True)
         steer("cleanup-steer", "-", 0)
         if where == "dedicated entry" and how in ("if", "ia", "isf", "ihf") and not found:
