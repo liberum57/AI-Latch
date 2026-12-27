@@ -80,22 +80,27 @@ jobs:
     if: github.event_name == 'push'
     runs-on: windows-2025
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
-    timeout-minutes: 12
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        from: ['', '1.0.0', '1.1.0']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Install the packaged program next to the previous edition, migrate and update
         shell: powershell
         env:
-          GUARD_UPGRADE_SMOKE: ${{ contains(github.event.head_commit.message, '[upgrade]') }}
+          GUARD_UPGRADE_FROM: ${{ matrix.from }}
         run: ./lab/Run.ps1 -Test Setup
 
   stress-lab:
     if: github.event_name == 'push'
     runs-on: windows-2025
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:

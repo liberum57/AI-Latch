@@ -90,6 +90,105 @@ def new_user(wire):
     refused(wire, exe)
 
 
+def signed_out(wire):
+    """A folder of the user's choice, known only to the registry of a user who then signs out."""
+    sid = shell("(Get-LocalUser labuser).SID.Value")
+    home = Path(shell("(Get-CimInstance Win32_UserProfile | Where-Object LocalPath -like '*labuser*').LocalPath"))
+    exe = Path("C:/GuardCustom/Antigravity") / CLIENT.name
+    exe.parent.mkdir(parents=True)
+    shutil.copyfile(CLIENT, exe)
+    before, key = status()["filters"], rf"HKU\{sid}\Software\Microsoft\Windows\CurrentVersion\Uninstall\Antigravity"
+
+    def reg(*args, check=True):
+        return subprocess.run(["reg.exe", *args], check=check, capture_output=True, timeout=20).returncode == 0
+    reg("load", rf"HKU\{sid}", str(home / "NTUSER.DAT"))
+    try:
+        reg("add", key, "/v", "DisplayName", "/d", "Antigravity", "/f")
+        reg("add", key, "/v", "InstallLocation", "/d", str(exe.parent), "/f")
+        until(lambda: status().get("filters", 0) > before, "rules for a folder of the user's choice", 75)
+    finally:
+        until(lambda: reg("unload", rf"HKU\{sid}", check=False), "registry of the user unloaded")
+    refused(wire, exe)
+    old = pid()
+    subprocess.run(["taskkill", "/F", "/PID", str(old)], check=True, timeout=10, capture_output=True)
+    until(lambda: pid() not in (0, old) and status().get("state") == "waiting", "service restart without that registry")
+    expect(status()["filters"] > before, True)
+    refused(wire, exe)
+    shutil.rmtree(exe.parent)
+    until(lambda: status().get("filters") == before, "rules of a removed application", 75)
+
+
+UNINSTALL = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+
+
+def listed(key, folder, name="Claude"):
+    for value, data in (("DisplayName", name), ("InstallLocation", str(folder))):
+        subprocess.run(["reg.exe", "add", rf"{UNINSTALL}\{key}", "/v", value, "/d", data, "/f"], check=True,
+                       capture_output=True, timeout=10)
+
+
+def unlisted(key):
+    subprocess.run(["reg.exe", "delete", rf"{UNINSTALL}\{key}", "/f"], check=True, capture_output=True, timeout=10)
+
+
+def place(folder):
+    folder.mkdir(parents=True)
+    return Path(shutil.copyfile(CLIENT, folder / CLIENT.name))
+
+
+def chosen(wire):
+    """Installed into a folder of the user's choice. Windows announces it, nobody waits for the next scan."""
+    before = status()["filters"]
+    for turn in range(3):  # the scan every minute cannot be this quick three times
+        exe, had = place(Path(f"C:/GuardFast{turn}/Claude")), status()["filters"]
+        listed(f"GuardFast{turn}", exe.parent)
+        until(lambda: status().get("filters", 0) > had, "rules for a new installation", 6)
+        refused(wire, exe)
+    # An update removes the old copy first and brings it back a little later.
+    unlisted("GuardFast0")
+    shutil.rmtree("C:/GuardFast0")
+    time.sleep(20)
+    refused(wire, place(Path("C:/GuardFast0/Claude")))
+    listed("GuardFast0", "C:/GuardFast0/Claude")
+    time.sleep(65)
+    refused(wire, Path("C:/GuardFast0/Claude") / CLIENT.name)
+    for turn in range(3):
+        unlisted(f"GuardFast{turn}")
+        shutil.rmtree(f"C:/GuardFast{turn}")
+    until(lambda: status().get("filters") == before, "rules of removed installations", 90)
+
+
+def crowd(wire):
+    """Seventy installations lose their registration at once while their folders stay."""
+    before, base = status()["filters"], Path("C:/GuardMany")
+    exes = [place(base / f"n{turn}") for turn in range(70)]
+    for turn, exe in enumerate(exes):
+        listed(f"GuardMany{turn}", exe.parent)
+    until(lambda: status().get("filters") == before + 280, "rules for 70 folders", 15)
+    for turn in range(70):
+        unlisted(f"GuardMany{turn}")
+    until(lambda: status().get("limited") is True, "too many unknown folders are reported", 15)
+    refused(wire, exes[0])
+    refused(wire, exes[69])
+    new = place(Path("C:/GuardNew/Claude"))
+    listed("GuardNew", new.parent)
+    until(lambda: status().get("filters") == before + 284, "a new installation beside them", 6)
+    refused(wire, new)
+    unlisted("GuardNew")
+    shutil.rmtree(base)
+    shutil.rmtree("C:/GuardNew")
+    until(lambda: status().get("filters") == before and status().get("limited") is False, "all of them removed", 150)
+
+
+def clock(wire):
+    """The report must not look old, or come from the future, after the time was changed."""
+    file = INSTALLED / "status.json"
+    for minutes in (10, -20, 10):
+        shell(f"Set-Date (Get-Date).AddMinutes({minutes}) | Out-Null")
+        until(lambda: abs(time.time() - file.stat().st_mtime) < 30, f"confirmed after {minutes} minutes", 10)
+        refused(wire)
+
+
 def updates(wire):
     """Every attempt is a version that did not exist a moment ago."""
     def command(turn):
@@ -112,6 +211,10 @@ def main():
     case("known limit: started through a network share", shared, wire)
     case("no core: new versions in a race", updates, wire)
     case("no core: a new Windows user", new_user, wire)
+    case("no core: a folder of a user who signed out", signed_out, wire)
+    case("no core: installed into other folders, updated and removed", chosen, wire)
+    case("no core: seventy folders lose their registration", crowd, wire)
+    case("no core: the clock is changed", clock, wire)
     result = load("refused", CLIENT, ADDRESS, AI, 3000)
     case("no core: 3000 attempts are all refused", lambda: expect((result["ok"], result["refused"]), (0, 3000)))
     shell("netsh advfirewall set allprofiles state off | Out-Null")

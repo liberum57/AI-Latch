@@ -8,6 +8,7 @@
 #include <iphlpapi.h>
 #include <fwpmu.h>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #pragma comment(lib,"Fwpuclnt.lib")
 
@@ -62,7 +63,49 @@ struct Image {
     }
 };
 
-struct Change { int added=0,removed=0,total=0; };
+// Fixed, version-independent package families. No publisher-wide or executable-name
+// match. These are also the only identities the window can receive from this service.
+inline constexpr const wchar_t *Families[]={
+    L"OpenAI.Codex_2p2nqsd0c76g0",
+    L"OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0",
+    L"Claude_pzs8sxrjxfjjc"
+};
+
+// ALE_PACKAGE_FAMILY_NAME takes a self-relative security descriptor. Match one
+// complete value of the process's multi-valued SYSAPPID claim. Without that claim
+// the conditional ACE grants no match. Never substitute an unconditional ACE.
+struct FamilyMatch {
+    FWP_BYTE_BLOB value={};
+    explicit FamilyMatch(const wchar_t *family) {
+        static_assert(FWP_ACTRL_MATCH_FILTER==1,"match access mask");
+        const auto rule=std::wstring(L"O:SYG:SYD:(XA;;0x1;;;WD;(WIN://SYSAPPID Contains \"")+family+L"\"))";
+        PSECURITY_DESCRIPTOR sd=nullptr;
+        ULONG size=0;
+        if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(rule.c_str(),SDDL_REVISION_1,&sd,&size))
+            throw Failure("package condition",GetLastError());
+        BOOL present=FALSE,defaulted=FALSE;
+        PACL acl=nullptr;
+        void *ace=nullptr;
+        if(!GetSecurityDescriptorDacl(sd,&present,&acl,&defaulted) || !present || !acl || acl->AceCount!=1 ||
+           !GetAce(acl,0,&ace) || static_cast<ACE_HEADER*>(ace)->AceType!=ACCESS_ALLOWED_CALLBACK_ACE_TYPE) {
+            LocalFree(sd);
+            throw Failure("invalid package condition",ERROR_INVALID_ACL);
+        }
+        value.size=size;
+        value.data=static_cast<UINT8*>(sd);
+    }
+    FamilyMatch(const FamilyMatch &)=delete;
+    FamilyMatch &operator=(const FamilyMatch &)=delete;
+    ~FamilyMatch() { LocalFree(value.data); }
+    void set(FWPM_FILTER_CONDITION0 &c) {
+        c.fieldKey=FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME;
+        c.matchType=FWP_MATCH_EQUAL;
+        c.conditionValue.type=FWP_SECURITY_DESCRIPTOR_TYPE;
+        c.conditionValue.sd=&value;
+    }
+};
+
+struct Change { int added=0,removed=0,total=0; DWORD familyError=0; };
 
 class Engine {
     HANDLE handle=nullptr;
@@ -70,7 +113,7 @@ class Engine {
     // real next hop, because "local interface" only means the owner of the source
     // address: the core enables forwarding on its adapter, which can then send elsewhere.
     enum Kind { Fence, Path };
-    struct Rule { GUID layer; const catalog::Span *span; Kind kind; };
+    struct Rule { GUID layer; const catalog::Span *span; const wchar_t *family; Kind kind; };
 
     struct Transaction {
         HANDLE engine;
@@ -84,40 +127,47 @@ class Engine {
                                  FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6};
         return all;
     }
-    std::map<GUID,bool,Less> existing(bool persistent=true) {
-        std::map<GUID,bool,Less> out;
-        for(int i=0;i<4;++i) {
-            FWPM_FILTER_ENUM_TEMPLATE0 mine={};
-            mine.providerKey=const_cast<GUID*>(&Provider);
-            mine.layerKey=layers()[i];
-            mine.enumType=FWP_FILTER_ENUM_OVERLAPPING;
-            mine.actionMask=0xffffffff;
-            HANDLE cursor=nullptr;
-            require(FwpmFilterCreateEnumHandle0(handle,&mine,&cursor),"enumerate");
-            for(;;) {
-                FWPM_FILTER0 **rows=nullptr;
-                UINT32 count=0;
-                DWORD status=FwpmFilterEnum0(handle,cursor,256,&rows,&count);
-                if(status || !count) {
-                    if(rows) FwpmFreeMemory0(reinterpret_cast<void**>(&rows));
-                    if(status) { FwpmFilterDestroyEnumHandle0(handle,cursor); require(status,"enumerate"); }
-                    break;
-                }
-                for(UINT32 n=0;n<count;++n)
-                    out[rows[n]->filterKey]=rows[n]->subLayerKey==Sublayer &&
-                        ((rows[n]->flags&FWPM_FILTER_FLAG_PERSISTENT)!=0)==persistent &&
-                        !(rows[n]->flags&FWPM_FILTER_FLAG_DISABLED);
-                FwpmFreeMemory0(reinterpret_cast<void**>(&rows));
+    // Calls use(filter) for every filter of ours in one layer.
+    template<class Use> void each(const GUID &layer,Use use) {
+        FWPM_FILTER_ENUM_TEMPLATE0 mine={};
+        mine.providerKey=const_cast<GUID*>(&Provider);
+        mine.layerKey=layer;
+        mine.enumType=FWP_FILTER_ENUM_OVERLAPPING;
+        mine.actionMask=0xffffffff;
+        HANDLE cursor=nullptr;
+        require(FwpmFilterCreateEnumHandle0(handle,&mine,&cursor),"enumerate");
+        for(;;) {
+            FWPM_FILTER0 **rows=nullptr;
+            UINT32 count=0;
+            DWORD status=FwpmFilterEnum0(handle,cursor,256,&rows,&count);
+            if(status || !count) {
+                if(rows) FwpmFreeMemory0(reinterpret_cast<void**>(&rows));
+                if(status) { FwpmFilterDestroyEnumHandle0(handle,cursor); require(status,"enumerate"); }
+                break;
             }
-            FwpmFilterDestroyEnumHandle0(handle,cursor);
+            for(UINT32 n=0;n<count;++n) use(*rows[n]);
+            FwpmFreeMemory0(reinterpret_cast<void**>(&rows));
         }
+        FwpmFilterDestroyEnumHandle0(handle,cursor);
+    }
+    std::map<GUID,bool,Less> existing(bool persistent=true,bool *hasFamilies=nullptr) {
+        std::map<GUID,bool,Less> out;
+        for(int i=0;i<4;++i) each(layers()[i],[&](const FWPM_FILTER0 &f) {
+            if(hasFamilies && !*hasFamilies) for(UINT32 j=0;j<f.numFilterConditions;++j)
+                if(f.filterCondition[j].fieldKey==FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME) { *hasFamilies=true; break; }
+            out[f.filterKey]=f.subLayerKey==Sublayer && ((f.flags&FWPM_FILTER_FLAG_PERSISTENT)!=0)==persistent &&
+                !(f.flags&FWPM_FILTER_FLAG_DISABLED);
+        });
         return out;
     }
     void insert(const GUID &key,const Rule &rule,UINT64 luid,bool persistent) {
-        Image image(*rule.span);
+        std::optional<Image> image;
+        std::optional<FamilyMatch> package;
         FWPM_FILTER_CONDITION0 c[3]={};
         UINT32 n=0;
-        image.set(c[n++]);
+        // Separate filters implement "folder OR package", never "folder AND package".
+        if(rule.family) package.emplace(rule.family).set(c[n++]);
+        else image.emplace(*rule.span).set(c[n++]);
         c[n].fieldKey=FWPM_CONDITION_FLAGS;
         c[n].matchType=FWP_MATCH_FLAGS_NONE_SET;
         c[n].conditionValue.type=FWP_UINT32;
@@ -132,6 +182,9 @@ class Engine {
         FWPM_FILTER0 f={};
         f.filterKey=key;
         f.displayData.name=name;
+        if(rule.family) f.displayData.description=const_cast<wchar_t*>(rule.family);
+        else if(rule.span->app!=catalog::Unassigned)
+            f.displayData.description=const_cast<wchar_t*>(catalog::Names[rule.span->app]);
         f.providerKey=const_cast<GUID*>(&Provider);
         f.layerKey=rule.layer;
         f.subLayerKey=Sublayer;
@@ -178,19 +231,54 @@ public:
     Engine &operator=(const Engine&)=delete;
     HANDLE raw() const { return handle; }
 
-    // luid 0 means the proxy core has no adapter: only loopback stays reachable.
-    Change apply(const std::vector<catalog::Span> &spans,UINT64 luid,bool persistent) {
+    // The ranges of the rules already in force. Read once after a start, so that folders which
+    // cannot be found yet, for example before their user signs in, stay protected.
+    std::vector<catalog::Span> remembered() {
+        std::vector<catalog::Span> out;
+        // A single damaged layer must not erase our only record of a signed-out user's path.
+        for(int layer=0;layer<4;++layer) each(layers()[layer],[&](const FWPM_FILTER0 &f) {
+            if(!(f.subLayerKey==Sublayer) || f.action.type!=FWP_ACTION_BLOCK) return;
+            int app=catalog::Unassigned;
+            if(f.displayData.description) for(int i=0;i<catalog::AppCount;++i)
+                if(!wcscmp(f.displayData.description,catalog::Names[i])) { app=i; break; }
+            for(UINT32 i=0;i<f.numFilterConditions;++i) {
+                const FWPM_FILTER_CONDITION0 &c=f.filterCondition[i];
+                if(!(c.fieldKey==FWPM_CONDITION_ALE_APP_ID) || c.matchType!=FWP_MATCH_RANGE ||
+                   c.conditionValue.type!=FWP_RANGE_TYPE) continue;
+                const auto *range=c.conditionValue.rangeValue;
+                if(!range || range->valueLow.type!=FWP_BYTE_BLOB_TYPE || range->valueHigh.type!=FWP_BYTE_BLOB_TYPE) continue;
+                const auto *low=range->valueLow.byteBlob,*high=range->valueHigh.byteBlob;
+                if(!low || !low->data || !low->size || low->size%sizeof(wchar_t) ||
+                   !high || !high->data || high->size!=low->size) continue;
+                std::wstring path(low->size/sizeof(wchar_t),L'\0');
+                memcpy(&path[0],low->data,low->size);
+                auto saved=catalog::span(app,path);
+                if(saved.low==path && catalog::acceptable(path,false) &&
+                   !memcmp(saved.high.data(),high->data,high->size)) out.push_back(saved);
+            }
+        });
+        return out;
+    }
+private:
+    Change sync(const std::vector<catalog::Span> &spans,UINT64 luid,bool persistent,DWORD &familyError) {
         std::map<GUID,Rule,Less> wanted;
-        for(const auto &span:spans) for(int i=0;i<4;++i) {
-            std::wstring base=std::to_wstring(i)+L"|"+span.low+L"|";
-            if(!persistent) base+=L"manual|";
-            wanted[identity(base+std::to_wstring(luid))]={layers()[i],&span,Fence};
-            if(i<2 && luid) wanted[identity(base+L"path "+std::to_wstring(luid))]={layers()[i],&span,Path};
-        }
+        const auto add=[&](const std::wstring &target,const catalog::Span *span,const wchar_t *family) {
+            for(int i=0;i<4;++i) {
+                std::wstring base=std::to_wstring(i)+L"|"+target+L"|";
+                if(!persistent) base+=L"manual|";
+                wanted[identity(base+std::to_wstring(luid))]={layers()[i],span,family,Fence};
+                if(i<2 && luid) wanted[identity(base+L"path "+std::to_wstring(luid))]={layers()[i],span,family,Path};
+            }
+        };
+        for(const auto &span:spans) add(std::to_wstring(span.app)+L"|"+span.low,&span,nullptr);
+        if(!familyError) for(const auto *family:Families) add(std::wstring(L"package-v1|")+family,nullptr,family);
         Transaction transaction(handle);
         owner();
-        auto present=existing(persistent);
+        bool hadFamilies=false;
+        auto present=existing(persistent,&hadFamilies);
+        if(familyError && hadFamilies) throw Failure("keep existing package rules",familyError);
         Change change;
+        change.familyError=familyError;
         change.total=static_cast<int>(wanted.size());
         for(const auto &item:present) {
             auto match=wanted.find(item.first);
@@ -198,9 +286,26 @@ public:
             require(FwpmFilterDeleteByKey0(handle,&item.first),"remove filter");
             ++change.removed;
         }
-        for(const auto &item:wanted) { insert(item.first,item.second,luid,persistent); ++change.added; }
+        for(const auto &item:wanted) {
+            try { insert(item.first,item.second,luid,persistent); }
+            catch(const Failure &e) {
+                if(item.second.family && !hadFamilies) familyError=e.code;
+                throw;
+            }
+            ++change.added;
+        }
         transaction.commit();
         return change;
+    }
+public:
+    // A rejected first package installation must not prevent the directory rules.
+    // Abort the whole transaction before retrying. Never withdraw working package
+    // rules on a later failure. The next service pass retries the full set.
+    Change apply(const std::vector<catalog::Span> &spans,UINT64 luid,bool persistent) {
+        DWORD familyError=0;
+        try { return sync(spans,luid,persistent,familyError); }
+        catch(const Failure &) { if(!familyError) throw; }
+        return sync(spans,luid,persistent,familyError);
     }
     // Explicit pause or uninstall only. Everything carries our provider key.
     void remove() {

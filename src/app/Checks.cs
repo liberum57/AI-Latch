@@ -29,11 +29,71 @@ class LocalSettings {
     }
 }
 
-class ExitLocation {
-    public string Address,Country,Zone,WindowsZone,Locale;
-    public string City="",Network="",Asn="",Type="",Chat="",Claude="";
-    public DateTime When;
+// Readable names in the language of the window. Windows supplies the translations.
+static class Friendly {
+    const string Icu="icu.dll";
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport(Icu,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int uloc_getDisplayName(
+        [MarshalAs(UnmanagedType.LPStr)] string id,[MarshalAs(UnmanagedType.LPStr)] string shown,StringBuilder text,int capacity,ref int error);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport(Icu,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int uloc_getDisplayCountry(
+        [MarshalAs(UnmanagedType.LPStr)] string id,[MarshalAs(UnmanagedType.LPStr)] string shown,StringBuilder text,int capacity,ref int error);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport(Icu,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int ucal_getTimeZoneIDForWindowsID(
+        string id,int length,[MarshalAs(UnmanagedType.LPStr)] string region,StringBuilder text,int capacity,ref int error);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport(Icu,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern IntPtr ucal_open(
+        string zone,int length,[MarshalAs(UnmanagedType.LPStr)] string locale,int type,ref int error);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport(Icu,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int ucal_getTimeZoneDisplayName(
+        IntPtr calendar,int type,[MarshalAs(UnmanagedType.LPStr)] string locale,StringBuilder text,int capacity,ref int error);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport(Icu,ExactSpelling=true)] static extern void ucal_close(IntPtr calendar);
 
+    public static string Locale(string tag,string shown) {
+        if(String.IsNullOrEmpty(tag)) return "";
+        var text=new StringBuilder(128); int error=0;
+        return uloc_getDisplayName(tag,shown,text,text.Capacity,ref error)>0 && error<=0?text.ToString():tag;
+    }
+    public static string Language(string tag,string shown) { return String.IsNullOrEmpty(tag)?"":Locale(tag.Split('-')[0],shown); }
+    public static string Region(string code,string shown) {
+        if(String.IsNullOrEmpty(code)) return "";
+        var text=new StringBuilder(128); int error=0;
+        return uloc_getDisplayCountry("und-"+code,shown,text,text.Capacity,ref error)>0 && error<=0?text.ToString():code;
+    }
+    public static string Zone(string windows,string shown) {
+        if(String.IsNullOrEmpty(windows)) return "";
+        var id=new StringBuilder(128); int error=0;
+        if(ucal_getTimeZoneIDForWindowsID(windows,windows.Length,null,id,id.Capacity,ref error)<=0 || error>0) return windows;
+        IntPtr calendar=ucal_open(id.ToString(),id.Length,shown,0,ref error);
+        if(calendar==IntPtr.Zero || error>0) return windows;
+        try {
+            var text=new StringBuilder(128); error=0;
+            return ucal_getTimeZoneDisplayName(calendar,0,shown,text,text.Capacity,ref error)>0 && error<=0?text.ToString():windows;
+        } finally { ucal_close(calendar); }
+    }
+}
+
+class ExitLocation {
+    public string Address,Country,Locale;
+    public string City="",Network="",Asn="";
+    public string General="",GeneralCountry=""; // the exit for other foreign sites, seen by Cloudflare
+    public string Home="",HomePlace=""; // the exit for sites in China and where they place it
+    // Empty, zero or null means it could not be verified.
+    public int Delay,ApiDelay;   // milliseconds for one complete request
+    public bool? Refused;        // the service rejects this territory
+    public string Udp="",UdpCountry="";               // the address UDP leaves from
+    public string Dns="",DnsCountry="",DnsNetwork=""; // the server that finally looks up names
+    public string Status=""; // none, minor, major, critical or maintenance, from its status page
+
+    // The big public resolvers answer from many places. Another region alone means nothing there.
+    public bool PublicDns { get { return Regex.IsMatch(DnsNetwork,@"\A(Google|Cloudflare|Quad9|Cisco OpenDNS)\b"); } }
+    public bool DnsOff { get { return DnsCountry!="" && DnsCountry!=Country && !PublicDns; } }
+    public bool UdpOff { get { return UdpCountry!="" && UdpCountry!=Country; } }
+    // One exit for sites in China and for the service. In Direct mode Clash sends everything out
+    // the same way, past the block of the service. One node for all sites looks just the same.
+    // Different exits prove nothing about the application.
+    public bool SameExit { get { return Home!="" && Home==Address; } }
     public static bool ValidAddress(string value) {
         IPAddress address;
         return IPAddress.TryParse(value,out address) && !IPAddress.IsLoopback(address) &&
@@ -42,56 +102,57 @@ class ExitLocation {
     public static string Display(string ip,bool reveal) {
         if(String.IsNullOrEmpty(ip)) return "—";
         if(reveal) return ip;
-        if(ip.Contains(":")) return ip.Split(':')[0]+":••••";
-        return ip.Substring(0,ip.IndexOf('.'))+".•••.•••.•••";
+        if(ip.Contains(":")) return ip.Split(':')[0]+":x:x:x";
+        return ip.Substring(0,ip.IndexOf('.'))+".x.x.x";
     }
-    static string Field(Dictionary<string,object> data,string key) {
-        object value;
-        if(!data.TryGetValue(key,out value) || value==null) return "";
-        var s=value.ToString().Trim();
-        return s.Length<=80 && !Regex.IsMatch(s,@"[\p{Cc}\p{Cf}]")?s:"";
-    }
-
-    // Windows supplies both the time-zone mapping and likely language for a territory.
+    // Windows supplies the time zones and the likely language of a territory.
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("icu.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
     static extern int ucal_getWindowsTimeZoneID(string id,int length,StringBuilder win,int capacity,ref int error);
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("icu.dll",CharSet=CharSet.Ansi,ExactSpelling=true)]
     static extern int uloc_addLikelySubtags(string id,StringBuilder result,int capacity,ref int error);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("icu.dll",CharSet=CharSet.Ansi,ExactSpelling=true)]
+    static extern IntPtr ucal_openTimeZoneIDEnumeration(int type,string region,IntPtr offset,ref int error);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("icu.dll",ExactSpelling=true)] static extern IntPtr uenum_unext(IntPtr list,out int length,ref int error);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("icu.dll",ExactSpelling=true)] static extern void uenum_close(IntPtr list);
 
-    public static ExitLocation Parse(string json) {
-        var data=new JavaScriptSerializer { MaxJsonLength=8192,RecursionLimit=8 }
-            .Deserialize<Dictionary<string,object>>(json);
-        if(data==null || !data.ContainsKey("success") || !Object.Equals(data["success"],true))
-            throw new InvalidDataException();
-        string country=data["country_code"] as string,ip=data["ip"] as string;
-        string zone=((Dictionary<string,object>)data["timezone"])["id"] as string;
-        if(!ValidAddress(ip) ||
-           !Regex.IsMatch(country,@"\A[A-Z]{2}\z") || !Regex.IsMatch(zone,@"\A[A-Za-z0-9_+/-]{1,70}\z"))
-            throw new InvalidDataException();
-        new RegionInfo(country); // Reject unrecognised territory codes.
-        var found=new ExitLocation { Address=ip,Country=country,Zone=zone,When=DateTime.Now };
-        found.City=Field(data,"city");
-        object connection;
-        if(data.TryGetValue("connection",out connection) && connection is Dictionary<string,object>) {
-            var c=(Dictionary<string,object>)connection;
-            found.Network=Field(c,"isp");
-            string asn=Field(c,"asn");
-            if(Regex.IsMatch(asn,@"^[0-9]{1,10}$")) found.Asn="AS"+asn;
-            found.Type=Field(c,"type");
-        }
+    public static ExitLocation At(string ip,string country) {
+        if(!ValidAddress(ip) || !ValidCountry(country)) throw new InvalidDataException();
+        var found=new ExitLocation { Address=ip,Country=country };
         var text=new StringBuilder(128);
         int error=0;
-        if(ucal_getWindowsTimeZoneID(zone,zone.Length,text,text.Capacity,ref error)>0 && error<=0)
-            found.WindowsZone=text.ToString();
-        error=0;
-        text.Clear();
         if(uloc_addLikelySubtags("und_"+country,text,text.Capacity,ref error)>0 && error<=0) {
             string[] parts=text.ToString().Split('_');
             if(parts.Length==3 && parts[2]==country) found.Locale=parts[0]+"-"+country;
         }
         return found;
+    }
+    public static bool ValidCountry(string code) {
+        if(!Regex.IsMatch(code ?? "",@"\A[A-Z]{2}\z")) return false;
+        try { new RegionInfo(code); return true; } catch(ArgumentException) { return false; }
+    }
+    // A large territory has several time zones. Any of them fits.
+    public bool? ZoneFits(string windows) {
+        if(String.IsNullOrEmpty(windows)) return null;
+        int error=0,length;
+        IntPtr list=ucal_openTimeZoneIDEnumeration(2,Country,IntPtr.Zero,ref error),id;
+        if(list==IntPtr.Zero || error>0) return null;
+        try {
+            bool? fits=null;
+            while((id=uenum_unext(list,out length,ref error))!=IntPtr.Zero && error<=0) {
+                string zone=Marshal.PtrToStringUni(id,length);
+                var text=new StringBuilder(128);
+                int unknown=0;
+                if(ucal_getWindowsTimeZoneID(zone,zone.Length,text,text.Capacity,ref unknown)<=0 || unknown>0) continue;
+                if(text.ToString()==windows) return true;
+                fits=false;
+            }
+            return fits;
+        } finally { uenum_close(list); }
     }
 
     // A multilingual territory may have more than one perfectly valid language.
@@ -111,70 +172,334 @@ class ExitLocation {
     }
 }
 
+// What is known about an address, and what a site in China reports.
+sealed class Info { public string Country="",City="",Asn="",Network=""; }
+static class Registrar {
+    public const string IpInfo="ipinfo.io",China="myip.ipip.net";
+    static Dictionary<string,object> Read(string json) {
+        return (Dictionary<string,object>)new JavaScriptSerializer { MaxJsonLength=16384,RecursionLimit=8 }.DeserializeObject(json);
+    }
+    static string Clean(object value) {
+        string s=(value as string ?? "").Trim();
+        return s.Length<=80 && !Regex.IsMatch(s,@"[\p{Cc}\p{Cf}<>]")?s:"";
+    }
+    public static Info Parse(string json) {
+        var data=Read(json);
+        object country,city,org;
+        data.TryGetValue("country",out country); data.TryGetValue("city",out city); data.TryGetValue("org",out org);
+        if(!ExitLocation.ValidCountry(country as string)) throw new InvalidDataException();
+        var owner=Regex.Match(Clean(org),@"\A(AS[0-9]{1,10})(?: (.+))?\z");
+        return new Info { Country=(string)country,City=Clean(city),Asn=owner.Groups[1].Value,Network=owner.Groups[2].Value };
+    }
+    public static string[] Home(string json) { // address and place, in Chinese
+        var data=(Dictionary<string,object>)Read(json)["data"];
+        var parts=new List<string>();
+        foreach(object part in (object[])data["location"]) {
+            string one=Clean(part);
+            if(one!="" && !parts.Contains(one)) parts.Add(one);
+        }
+        string ip=data["ip"] as string;
+        if(!ExitLocation.ValidAddress(ip)) throw new InvalidDataException();
+        return new[]{ip,String.Join(" ",parts)};
+    }
+}
+
+// Only services that report the address they see. Google has no such page, so Gemini and
+// Antigravity are protected but not checked. Same order as the protected applications.
+sealed class Target {
+    public string Name,Owner,Site,Api,Status;
+    public static readonly Target[] All={
+        new Target { Name="ChatGPT",Owner="OpenAI",Site="chatgpt.com",Api="api.openai.com",Status="status.openai.com" }, // Codex too
+        new Target { Name="Claude",Owner="Anthropic",Site="claude.ai",Api="api.anthropic.com",Status="status.claude.com" }
+    };
+}
+
+// The release page is only read after a click. Nothing is downloaded or installed from here.
+static class Updates {
+    public const string Page="https://github.com/liberum57/AI-TUN-Guard/releases/latest";
+    public static Version Latest(CancellationToken token) {
+        int code;
+        string body=ExitCheck.Fetch("api.github.com","/repos/liberum57/AI-TUN-Guard/releases/latest",token,out code,65536);
+        if(code!=200) throw new InvalidDataException();
+        return Parse(body);
+    }
+    public static Version Parse(string body) {
+        var tag=Regex.Match(body,"\"tag_name\"\\s*:\\s*\"v([0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,4})\"");
+        if(!tag.Success) throw new InvalidDataException();
+        return new Version(tag.Groups[1].Value);
+    }
+}
+
+// Two ways past a proxy that the web request cannot show. Both only answer "from where", for
+// this one question. Neither proves that every lookup or every UDP packet takes the same way.
+static class Leaks {
+    public const string Stun="stun.cloudflare.com",Names="whoami.ds.akahelp.net";
+
+    // STUN binding request, RFC 8489. The server returns the address it sees.
+    public static byte[] Question(byte[] id) {
+        var q=new byte[20];
+        q[1]=1; q[4]=0x21; q[5]=0x12; q[6]=0xA4; q[7]=0x42;
+        Array.Copy(id,0,q,8,12);
+        return q;
+    }
+    public static string Answer(byte[] a,int size,byte[] question) {
+        if(size<20 || a[0]!=1 || a[1]!=1) return "";
+        for(int i=4;i<20;i++) if(a[i]!=question[i]) return "";
+        for(int at=20;at+4<=size;) {
+            int type=a[at]<<8|a[at+1],length=a[at+2]<<8|a[at+3];
+            if(at+4+length>size) break;
+            if(type==0x20 && length==8 && a[at+5]==1) {
+                var ip=new byte[4];
+                for(int i=0;i<4;i++) ip[i]=(byte)(a[at+8+i]^question[4+i]);
+                string text=new IPAddress(ip).ToString();
+                return ExitLocation.ValidAddress(text)?text:"";
+            }
+            at+=4+(length+3&~3);
+        }
+        return "";
+    }
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("dnsapi.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern int DnsQuery_W(string name,short type,int options,IntPtr extra,out IntPtr records,IntPtr reserved);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("dnsapi.dll",ExactSpelling=true)] static extern void DnsFree(IntPtr records,int type);
+    // This name answers with the server that asked. Windows sends it like any other lookup.
+    public static string Resolver() {
+        IntPtr first;
+        if(DnsQuery_W(Names,16,8,IntPtr.Zero,out first,IntPtr.Zero)!=0) return ""; // TXT, not from the cache
+        try {
+            for(IntPtr r=first;r!=IntPtr.Zero;r=Marshal.ReadIntPtr(r)) {
+                if(Marshal.ReadInt16(r,16)!=16 || Marshal.ReadInt32(r,32)!=2) continue;
+                string key=Marshal.PtrToStringUni(Marshal.ReadIntPtr(r,40)),value=Marshal.PtrToStringUni(Marshal.ReadIntPtr(r,48));
+                if(key=="ns" && ExitLocation.ValidAddress(value)) return value;
+            }
+        } finally { DnsFree(first,1); }
+        return "";
+    }
+}
+
 // Only on explicit request. No WinHTTP proxy, alternate host, redirect,
-// certificate override, cookie, user-supplied URL or local settings in the request.
+// certificate override, cookie, user-supplied URL or local settings in the request. The
+// services also see the traffic of the applications, so the request does not name this product.
 static class ExitCheck {
     const int UnicastInterface=31; // Winsock IP_UNICAST_IF, IPv4 in network byte order
-    public static NetworkInterface Adapter() {
+    public static int? AdapterCount() {
+        try { int count; Adapter(out count); return count; }
+        catch(Exception) { return null; }
+    }
+    static NetworkInterface Adapter(out int count) {
+        count=0;
         NetworkInterface match=null;
         foreach(var n in NetworkInterface.GetAllNetworkInterfaces()) {
             if(!n.Description.StartsWith("Meta Tunnel",StringComparison.Ordinal) ||
                (int)n.NetworkInterfaceType!=53 || n.OperationalStatus!=OperationalStatus.Up) continue;
-            if(match!=null) return null;
+            ++count;
             match=n;
         }
-        return match;
+        return count==1?match:null;
     }
+    // Works without protection, so the exit can be checked before turning it on.
+    // Every request is bound to this adapter and never retried on another one.
     static NetworkInterface RequireTunnel() {
-        if(State.Read().Kind!=Kind.Protected) throw new InvalidOperationException();
-        var nic=Adapter();
+        int count;
+        var nic=Adapter(out count);
         if(nic==null) throw new InvalidOperationException();
         return nic;
     }
 
-    public static ExitLocation Run(CancellationToken token) {
+    // Share a small pool of workers across checks. The website goes first because
+    // the other results have no meaning without its address.
+    public static ExitLocation Run(int index,CancellationToken token,Action<ExitLocation> partly=null) {
         token.ThrowIfCancellationRequested();
         var nic=RequireTunnel();
-        string id=nic.Id;
-        var result=ExitLocation.Parse(Get(nic,"ipwho.is","/?fields=success,ip,country_code,city,timezone,connection",token));
-        // Both endpoints are optional. Neither can vouch for a desktop app's route.
-        Parallel.Invoke(
-            ()=>result.Chat=Trace(nic,"chatgpt.com",token),
-            ()=>result.Claude=Trace(nic,"claude.ai",token));
-        if(RequireTunnel().Id!=id) throw new InvalidOperationException();
-        return result;
+        var target=Target.All[index];
+        var total=System.Diagnostics.Stopwatch.StartNew();
+        string seen="",country="",status="",udp="",dns="",general="",generalCountry="";
+        string[] home={"",""};
+        int delay=0,apiDelay=0;
+        bool? refused=null;
+        Info exit=new Info(),server=new Info(),other=new Info();
+        object gate=new object(); // for everything above
+        Func<ExitLocation> compose=()=> {
+            // What the service itself says comes first.
+            string land=ExitLocation.ValidCountry(country)?country:exit.Country;
+            if(seen=="" || !ExitLocation.ValidCountry(land)) return null;
+            var r=ExitLocation.At(seen,land);
+            r.General=general; r.GeneralCountry=ExitLocation.ValidCountry(generalCountry)?generalCountry:"";
+            r.Home=home[0]; r.HomePlace=home[1];
+            r.City=exit.Country==land?exit.City:""; r.Asn=exit.Asn; r.Network=exit.Network;
+            r.Udp=udp; r.UdpCountry=udp!="" && udp==seen?land:other.Country;
+            r.Dns=dns; r.DnsCountry=server.Country; r.DnsNetwork=server.Network;
+            r.Delay=delay; r.ApiDelay=apiDelay; r.Refused=refused; r.Status=status;
+            return r;
+        };
+        using(var own=CancellationTokenSource.CreateLinkedTokenSource(token)) try {
+            var stop=own.Token;
+            var known=new TaskCompletionSource<bool>(); // the service has answered, or never will
+            Action tell=()=> {
+                ExitLocation now;
+                lock(gate) now=compose();
+                if(partly!=null && now!=null && !stop.IsCancellationRequested) partly(now);
+            };
+            Action[] steps={
+                ()=> {
+                    try {
+                        int code;
+                        string where;
+                        var clock=System.Diagnostics.Stopwatch.StartNew();
+                        string body=Get(nic,target.Site,"/cdn-cgi/trace",stop,out code);
+                        int took=(int)clock.ElapsedMilliseconds;
+                        if(code!=200) return;
+                        string ip=TraceAddress(body,target.Site,out where);
+                        lock(gate) { delay=took; country=where; seen=ip; }
+                    } finally { known.TrySetResult(true); }
+                    tell();
+                    var found=Describe(nic,seen,stop);
+                    lock(gate) exit=found;
+                },
+                ()=> {
+                    int code;
+                    string where,body=Brief(nic,"www.cloudflare.com","/cdn-cgi/trace",stop,out code);
+                    if(code!=200) return;
+                    string ip=TraceAddress(body,"www.cloudflare.com",out where);
+                    lock(gate) { generalCountry=where; general=ip; }
+                },
+                // Through the same adapter. Clash normally sends sites in China out directly.
+                ()=> {
+                    int code;
+                    string body=Brief(nic,Registrar.China,"/json",stop,out code);
+                    if(code!=200) return;
+                    var found=Registrar.Home(body);
+                    lock(gate) home=found;
+                },
+                ()=> {
+                    string ip=Udp(nic,stop);
+                    if(ip=="") return;
+                    lock(gate) udp=ip;
+                    known.Task.Wait(stop);
+                    if(ip==seen) return;
+                    var found=Describe(nic,ip,stop);
+                    lock(gate) other=found;
+                },
+                ()=> {
+                    string ip=Leaks.Resolver();
+                    if(ip=="") return;
+                    lock(gate) dns=ip;
+                    var found=Describe(nic,ip,stop);
+                    lock(gate) server=found;
+                },
+                ()=> {
+                    int code;
+                    var clock=System.Diagnostics.Stopwatch.StartNew();
+                    bool? answer=Refusal(Get(nic,target.Api,"/v1/models",stop,out code),code);
+                    int took=(int)clock.ElapsedMilliseconds;
+                    lock(gate) { refused=answer; if(answer.HasValue) apiDelay=took; }
+                },
+                ()=> {
+                    int code;
+                    string body=Brief(nic,target.Status,"/api/v2/status.json",stop,out code);
+                    if(code!=200) return;
+                    string found=Regex.Match(body,"\"indicator\"\\s*:\\s*\"(none|minor|major|critical|maintenance)\"").Groups[1].Value;
+                    lock(gate) status=found;
+                }
+            };
+            int next=-1;
+            var all=new Task[4];
+            for(int i=0;i<all.Length;i++) all[i]=Task.Run(()=> {
+                while(!stop.IsCancellationRequested) {
+                    int step=Interlocked.Increment(ref next);
+                    if(step>=steps.Length) return;
+                    Try(steps[step]);
+                    if(partly!=null && !stop.IsCancellationRequested) Try(tell);
+                }
+            });
+            if(!known.Task.Wait(10000,token)) throw new TimeoutException();
+            if(seen=="") throw new InvalidDataException(); // nothing else says what this service sees
+            // A lookup by Windows itself cannot be cancelled. What is missing by then stays unknown.
+            Task.WaitAll(all,Math.Max(1,10000-(int)total.ElapsedMilliseconds),token);
+            ExitLocation result;
+            lock(gate) result=compose();
+            if(result==null) throw new InvalidDataException();
+            if(RequireTunnel().Id!=nic.Id) throw new InvalidOperationException();
+            return result;
+        } finally { own.Cancel(); } // closes every socket that is still open
     }
-    static string Trace(NetworkInterface nic,string host,CancellationToken token) {
-        try { return TraceAddress(Get(nic,host,"/cdn-cgi/trace",token),host); }
-        catch(Exception) { return ""; }
+    public static string Fetch(string host,string path,CancellationToken token,out int code,int limit) {
+        return Get(RequireTunnel(),host,path,token,out code,limit);
     }
-    public static string TraceAddress(string body,string host) {
+    static void Try(Action step) { try { step(); } catch(Exception) { } } // stays "not verified"
+    static Info Describe(NetworkInterface nic,string ip,CancellationToken token) {
+        if(ip=="") return new Info();
+        int code;
+        string body=Brief(nic,Registrar.IpInfo,"/"+ip+"/json",token,out code);
+        if(code!=200) throw new InvalidDataException(); // it limits free questions per exit address
+        return Registrar.Parse(body);
+    }
+    static string Brief(NetworkInterface nic,string host,string path,CancellationToken token,out int code) {
+        using(var limit=CancellationTokenSource.CreateLinkedTokenSource(token)) {
+            limit.CancelAfter(3500); // extra detail, not worth a long wait
+            return Get(nic,host,path,limit.Token,out code);
+        }
+    }
+    // Without a key the answer is "who are you" (401), unless the territory itself is refused.
+    public static bool? Refusal(string body,int code) {
+        if(code==401) return false;
+        if(code==403 && body.Contains("unsupported_country")) return true;
+        return null;
+    }
+    public static string TraceAddress(string body,string host,out string country) {
         string ip=Regex.Match(body,@"(?m)^ip=([0-9A-Fa-f:.]+)\r?$").Groups[1].Value;
         string domain=Regex.Match(body,@"(?m)^h=([a-z0-9.-]+)\r?$").Groups[1].Value;
+        country=Regex.Match(body,@"(?m)^loc=([A-Z]{2})\r?$").Groups[1].Value;
         return domain==host && ExitLocation.ValidAddress(ip)?ip:"";
     }
-    static string Get(NetworkInterface nic,string host,string path,CancellationToken token) {
+    static string Udp(NetworkInterface nic,CancellationToken token) {
+        IPAddress target;
+        using(var socket=Bound(nic,Leaks.Stun,SocketType.Dgram,ProtocolType.Udp,token,out target))
+        using(token.Register(()=>socket.Dispose())) {
+            socket.ReceiveTimeout=1500;
+            socket.Connect(target,3478);
+            var question=Leaks.Question(Guid.NewGuid().ToByteArray());
+            var answer=new byte[512];
+            for(int i=0;i<2;i++) try { // UDP may lose one
+                socket.Send(question);
+                string ip=Leaks.Answer(answer,socket.Receive(answer),question);
+                if(ip!="") return ip;
+            } catch(SocketException) { }
+        }
+        return "";
+    }
+    // A socket that can only use the virtual adapter.
+    static Socket Bound(NetworkInterface nic,string host,SocketType type,ProtocolType protocol,CancellationToken token,out IPAddress target) {
         token.ThrowIfCancellationRequested();
         if(RequireTunnel().Id!=nic.Id) throw new InvalidOperationException();
         int index=nic.GetIPProperties().GetIPv4Properties().Index;
         var local=Array.Find(GetV4(nic),ip=>!IPAddress.IsLoopback(ip));
         if(local==null || index<=0) throw new InvalidOperationException();
-        var target=Array.Find(Dns.GetHostAddresses(host),ip=>ip.AddressFamily==AddressFamily.InterNetwork);
+        target=Array.Find(Dns.GetHostAddresses(host),ip=>ip.AddressFamily==AddressFamily.InterNetwork);
         if(target==null || IPAddress.IsLoopback(target)) throw new InvalidOperationException();
         token.ThrowIfCancellationRequested();
         if(RequireTunnel().Id!=nic.Id) throw new InvalidOperationException();
-        using(var socket=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp))
-        using(token.Register(()=>socket.Dispose())) {
-            socket.SendTimeout=socket.ReceiveTimeout=5000;
+        var socket=new Socket(AddressFamily.InterNetwork,type,protocol);
+        try {
             socket.SetSocketOption(SocketOptionLevel.IP,(SocketOptionName)UnicastInterface,IPAddress.HostToNetworkOrder(index));
             socket.Bind(new IPEndPoint(local,0));
+            return socket;
+        } catch { socket.Dispose(); throw; }
+    }
+    static string Get(NetworkInterface nic,string host,string path,CancellationToken token,out int code,int limit=16384) {
+        IPAddress target;
+        using(var socket=Bound(nic,host,SocketType.Stream,ProtocolType.Tcp,token,out target))
+        using(token.Register(()=>socket.Dispose())) {
+            socket.SendTimeout=socket.ReceiveTimeout=5000;
             socket.Connect(target,443);
             using(var stream=new SslStream(new NetworkStream(socket))) {
                 stream.AuthenticateAsClient(host);
                 var get=Encoding.ASCII.GetBytes("GET "+path+" HTTP/1.0\r\nHost: "+
-                    host+"\r\nUser-Agent: AI-TUN-Guard/1.1\r\nConnection: close\r\n\r\n");
+                    host+"\r\nUser-Agent: connection-check/1.0\r\nConnection: close\r\n\r\n");
                 stream.Write(get,0,get.Length);
-                string result=ReadResponse(stream);
+                string result=ReadResponse(stream,out code,limit);
                 token.ThrowIfCancellationRequested();
                 if(RequireTunnel().Id!=nic.Id) throw new InvalidOperationException();
                 return result;
@@ -187,14 +512,17 @@ static class ExitCheck {
             if(a.Address.AddressFamily==AddressFamily.InterNetwork) list.Add(a.Address);
         return list.ToArray();
     }
-    public static string ReadResponse(Stream stream) {
+    public static string ReadResponse(Stream stream,out int code,int limit=16384) {
         // HTTP/1.0, Connection: close. Reject partial, redirected or unbounded responses.
-        var buffer=new byte[16384];
+        var buffer=new byte[limit];
         int size=0,read;
         while(size<buffer.Length && (read=stream.Read(buffer,size,buffer.Length-size))>0) size+=read;
         string reply=Encoding.UTF8.GetString(buffer,0,size);
         int split=reply.IndexOf("\r\n\r\n",StringComparison.Ordinal);
-        if(size==buffer.Length || split<0 || !Regex.IsMatch(reply,@"\AHTTP/1\.[01] 200 ")) throw new InvalidDataException();
+        var first=Regex.Match(reply,@"\AHTTP/1\.[01] ([1-5][0-9]{2})[ \r]");
+        if(size==buffer.Length || split<0 || !first.Success) throw new InvalidDataException();
+        code=int.Parse(first.Groups[1].Value);
+        if(code/100==3) throw new InvalidDataException();
         string headers=reply.Substring(0,split),body=reply.Substring(split+4);
         var length=Regex.Match(headers,@"(?im)^Content-Length:\s*(\d+)");
         if(length.Success && int.Parse(length.Groups[1].Value)!=Encoding.UTF8.GetByteCount(body))

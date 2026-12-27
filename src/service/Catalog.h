@@ -15,12 +15,15 @@
 namespace catalog {
 
 enum App { ChatGPT, Claude, Gemini, Antigravity, AppCount };
+// Older filters contain a valid interval but no product label. Never guess its owner.
+inline constexpr int Unassigned=AppCount;
 inline const wchar_t *const Names[AppCount]={L"Codex / ChatGPT",L"Claude",L"Gemini",L"Antigravity"};
 
 // Matches every NT image path p with low <= p < high in byte order.
 struct Span {
     int app;
     std::wstring low,high;
+    ULONGLONG checkRemovalAt=0; // transient only, never part of a rule or its identity
     bool operator<(const Span &o) const { return low!=o.low?low<o.low:app<o.app; }
 };
 
@@ -39,6 +42,9 @@ inline const Root UserRoots[]={
     {Claude,LR"(AppData\Local\AnthropicClaude\)"},
     {Claude,LR"(AppData\Roaming\Claude\claude-code)"},
     {Claude,LR"(AppData\Local\Packages\Claude_)"},
+    // The first is the name Windows derives from the publisher, the same on every computer.
+    // It is covered before the folder exists. The second only finds a name that differs.
+    {Claude,LR"(AppData\Local\Claude-Data\Claude_pzs8sxrjxfjjc\claude-code)"},
     {Claude,LR"(AppData\Local\Claude-Data\*\claude-code)"},
     {Claude,LR"(AppData\Roaming\npm\node_modules\@anthropic-ai\)"},
     {Claude,LR"(.local\bin\claude.exe)"},
@@ -191,7 +197,48 @@ inline int owner(const std::wstring &display) {
     if(starts(s,L"antigravity") || starts(s,L"google antigravity")) return Antigravity;
     return -1;
 }
-inline void installed(std::set<Span> &out,HKEY hive,const std::wstring &path,REGSAM view,bool user) {
+// Only the service supplies a watcher. A single manual-reset event covers all installer
+// lists. Each scan subscribes before reading a list, so writes during the scan wake us
+// again. Closing a registry key can signal its event, hence a new event per generation.
+class InstallWatch {
+    HANDLE changed=nullptr;
+    std::vector<HKEY> keys;
+    void close() {
+        for(HKEY key:keys) RegCloseKey(key);
+        keys.clear();
+        if(changed) CloseHandle(changed);
+        changed=nullptr;
+    }
+public:
+    InstallWatch()=default;
+    InstallWatch(const InstallWatch &)=delete;
+    InstallWatch &operator=(const InstallWatch &)=delete;
+    ~InstallWatch() { close(); }
+    HANDLE event() const { return changed; }
+    bool pending() const { return changed && WaitForSingleObject(changed,0)==WAIT_OBJECT_0; }
+    void reset() {
+        close();
+        changed=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    }
+    void listen(HKEY hive,const std::wstring &path,REGSAM view) {
+        if(!changed) return;
+        HKEY key;
+        const LONG result=RegOpenKeyExW(hive,path.c_str(),0,KEY_NOTIFY|view,&key);
+        const bool subtree=result==ERROR_SUCCESS;
+        if(!subtree) {
+            // Before the first per-user install, listen only for an immediate child
+            // being created. Never watch all writes to CurrentVersion or a whole hive.
+            if(result!=ERROR_FILE_NOT_FOUND && result!=ERROR_PATH_NOT_FOUND) return;
+            const auto parent=path.substr(0,path.find_last_of(L'\\'));
+            if(RegOpenKeyExW(hive,parent.c_str(),0,KEY_NOTIFY|view,&key)) return;
+        }
+        const DWORD filter=REG_NOTIFY_CHANGE_NAME | (subtree?REG_NOTIFY_CHANGE_LAST_SET:0);
+        if(RegNotifyChangeKeyValue(key,subtree,filter,changed,TRUE)==ERROR_SUCCESS) keys.push_back(key);
+        else RegCloseKey(key); // optional optimisation, periodic discovery still runs
+    }
+};
+inline void installed(std::set<Span> &out,HKEY hive,const std::wstring &path,REGSAM view,bool user,InstallWatch *watch) {
+    if(watch) watch->listen(hive,path,view);
     HKEY list;
     if(RegOpenKeyExW(hive,path.c_str(),0,KEY_READ|view,&list)) return;
     for(const auto &id:children(list)) {
@@ -212,19 +259,74 @@ inline std::vector<Span> reduce(const std::set<Span> &all) {
         if(out.empty() || !starts(s.low,out.back().low)) out.push_back(s);
     return out;
 }
-inline std::vector<Span> discover() {
+inline std::vector<Span> discover(InstallWatch *watch=nullptr,bool watchUsers=true) {
     std::set<Span> out;
+    if(watch) watch->reset();
     for(const auto &user:profiles()) {
         for(const auto &root:UserRoots) add(out,root.app,user.second+L"\\"+root.path,true);
-        installed(out,HKEY_USERS,user.first+LR"(\Software\Microsoft\Windows\CurrentVersion\Uninstall)",0,true);
+        // Still read a temporarily loaded profile, but don't keep its hive open.
+        HKEY session=nullptr;
+        const bool interactive=watch && watchUsers && RegOpenKeyExW(HKEY_USERS,
+            (user.first+L"\\Volatile Environment").c_str(),0,KEY_QUERY_VALUE,&session)==ERROR_SUCCESS;
+        if(interactive) RegCloseKey(session);
+        installed(out,HKEY_USERS,user.first+LR"(\Software\Microsoft\Windows\CurrentVersion\Uninstall)",0,true,
+                  interactive?watch:nullptr);
     }
     wchar_t drive[]=L"A:\\";
     for(DWORD mask=GetLogicalDrives();mask;mask>>=1,++drive[0])
         if((mask&1) && GetDriveTypeW(drive)==DRIVE_FIXED)
             for(const auto &root:VolumeRoots) add(out,root.app,std::wstring(drive)+root.path,false);
     for(REGSAM view:{KEY_WOW64_64KEY,KEY_WOW64_32KEY})
-        installed(out,HKEY_LOCAL_MACHINE,LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall)",view,false);
+        installed(out,HKEY_LOCAL_MACHINE,LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall)",view,false,watch);
     return reduce(out);
+}
+// True only when the volume answers and nothing is left under this name. A locked disk, a
+// refused permission or any other failure is no proof that an application was removed.
+inline bool gone(const std::wstring &low) {
+    const std::wstring all=L"\\\\?\\GLOBALROOT";
+    const size_t volume=low.find(L'\\',8); // behind "\device\"
+    if(volume==std::wstring::npos) return false;
+    HANDLE h=CreateFileW((all+low.substr(0,volume+1)).c_str(),0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                         nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,nullptr);
+    if(h==INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    WIN32_FIND_DATAW item;
+    h=FindFirstFileW((all+low+L"*").c_str(),&item);
+    if(h!=INVALID_HANDLE_VALUE) { FindClose(h); return false; }
+    const DWORD error=GetLastError();
+    return error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND;
+}
+// A scan can miss a folder: the registry of a user who is signed out is not loaded, a disk
+// may still be locked. So a range is given up only when its folder is really gone.
+// Many unresolved paths are still kept, beside everything new, but the window says so.
+constexpr ULONGLONG UpdateGrace=60000; // milliseconds after a particular path disappears from discovery
+inline std::vector<Span> merge(const std::vector<Span> &fresh,const std::vector<Span> &before,bool &limited,ULONGLONG now) {
+    limited=false;
+    // Both live snapshots are normally identical. Avoid new sets and filesystem probes.
+    if(fresh.size()==before.size() && std::equal(fresh.begin(),fresh.end(),before.begin(),
+       [](const Span &a,const Span &b) { return a.low==b.low && a.app==b.app; })) return fresh;
+    std::set<Span> all(fresh.begin(),fresh.end());
+    // Several layers can describe the very same path. Count distinct missing ranges only.
+    auto prior=reduce(std::set<Span>(before.begin(),before.end()));
+    size_t kept=0;
+    for(auto &s:prior) {
+        const bool known=std::any_of(fresh.begin(),fresh.end(),[&](const Span &f) { return starts(s.low,f.low); });
+        if(known) { s.checkRemovalAt=0; continue; }
+        // Installers may remove both a directory and its registration before restoring
+        // them. Unrelated writes neither shorten nor extend this path's grace period.
+        if(!s.checkRemovalAt) s.checkRemovalAt=now+UpdateGrace;
+        if(now>=s.checkRemovalAt && gone(s.low)) continue;
+        ++kept;
+        all.insert(s);
+    }
+    limited=kept>64;
+    return reduce(all);
+}
+// Names a range in the status file without showing the path. FNV-1a, also in State.cs.
+inline UINT64 stamp(const std::wstring &low) {
+    UINT64 h=14695981039346656037ull;
+    for(wchar_t c:low) h=(h^c)*1099511628211ull;
+    return h;
 }
 inline int find(const std::vector<Span> &spans,std::wstring nt) {
     nt=lower(nt);

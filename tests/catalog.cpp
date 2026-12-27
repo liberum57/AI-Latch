@@ -38,6 +38,46 @@ int wmain() {
     expect(!found.empty(),"wildcard directory");
     auto native=resolve(base+L"\\one\\claude-code\\9\\new.exe");
     expect(find(reduce(found),native)==Claude,"file that does not exist yet");
+    // A scan that misses a folder keeps its range as long as the folder exists.
+    CreateDirectoryW((base+L"\\custom").c_str(),nullptr);
+    const auto custom=span(Antigravity,resolve(base+L"\\custom\\"));
+    const std::vector<Span> partial{span(Gemini,v+L"a\\gemini\\")};
+    bool limited=false;
+    constexpr ULONGLONG start=100,deadline=start+UpdateGrace;
+    const auto missing=merge(partial,{custom},limited,start);
+    expect(!gone(custom.low) && find(merge(partial,missing,limited,deadline),custom.low+L"app.exe")==Antigravity,"incomplete scan");
+    expect(merge({custom},{custom},limited,start).size()==1,"no duplicates");
+    const auto old=span(Unassigned,custom.low);
+    expect(find(merge(partial,{old,old},limited,start),custom.low+L"app.exe")==Unassigned,"legacy path without a label");
+    expect(find(merge({custom},{old},limited,start),custom.low+L"app.exe")==Antigravity,"rediscovered legacy path");
+    RemoveDirectoryW((base+L"\\custom").c_str());
+    const auto replacement=span(Antigravity,v+L"a\\replacement\\");
+    const auto during=merge({replacement},{custom},limited,start);
+    expect(gone(custom.low) && find(during,custom.low+L"app.exe")==Antigravity &&
+           find(during,replacement.low+L"v2\\new.exe")==Antigravity,"old and new locations overlap");
+    const auto repeated=merge({replacement},during,limited,deadline-1);
+    expect(repeated.size()==2 && merge({replacement},repeated,limited,deadline).size()==1,"writes do not reset the grace period");
+    const auto restored=merge({replacement,custom},repeated,limited,deadline-1);
+    expect(merge({replacement},restored,limited,deadline+1).size()==2,"rediscovery cancels retirement");
+    const auto locked=span(Claude,L"\\device\\guardtestnovolume\\apps\\claude\\");
+    const auto offline=merge(partial,{locked},limited,start);
+    expect(!gone(locked.low) && merge(partial,offline,limited,deadline).size()==2,"volume that does not answer");
+    std::vector<Span> many;
+    for(int i=0;i<64;++i) {
+        const auto path=span(Claude,L"\\device\\guardtestnovolume\\apps\\n"+std::to_wstring(i)+L"\\");
+        many.insert(many.end(),6,path);
+    }
+    expect(merge(partial,many,limited,start).size()==65 && !limited,"six filters count as one range");
+    many.push_back(locked);
+    const auto kept=merge(partial,many,limited,start);
+    expect(limited && kept.size()==66 && find(kept,locked.low+L"app.exe")==Claude &&
+           find(kept,partial[0].low+L"new.exe")==Gemini,"many missing paths do not hide a new one");
+    for(const auto &rule:many) expect(find(kept,rule.low+L"app.exe")==Claude,"no old path silently dropped");
+    expect(merge(partial,{locked},limited,deadline).size()==2 && !limited,"normal scan resumes");
+    expect(stamp(L"ab")==0x089c4407b545986aull,"stamp");
+    bool early=false;
+    for(const auto &root:UserRoots) early|=!wcscmp(root.path,LR"(AppData\Local\Claude-Data\Claude_pzs8sxrjxfjjc\claude-code)");
+    expect(early,"new package folder is covered before it exists");
     RemoveDirectoryW((base+L"\\one").c_str());
     RemoveDirectoryW(base.c_str());
 

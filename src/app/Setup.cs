@@ -10,6 +10,9 @@ using Microsoft.Win32;
 // Privileged steps. Each runs in its own elevated process and exits. The service
 // program does the real work, so it can also repair and remove without this window.
 static class Setup {
+    // A development build has no service inside. It must never change the installed protection,
+    // neither from its window nor from the command line.
+    public static readonly bool Preview=Assembly.GetExecutingAssembly().GetManifestResourceInfo("service")==null;
     public static readonly string Folder=Path.Combine(ProgramFiles(),"AITunGuard");
     public static readonly string Service=Path.Combine(Folder,"AITunGuard.exe");
     public static readonly string Window=Path.Combine(Folder,"AI-TUN-Guard.exe");
@@ -31,6 +34,7 @@ static class Setup {
     }
     // Returns the exit code, or -1 when the user declined the Windows prompt.
     public static int Elevate(string command) {
+        if(Preview) return 3;
         try {
             using(var p=Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,command) {
                 Verb="runas",UseShellExecute=true })) { p.WaitForExit(); return p.ExitCode; }
@@ -40,7 +44,17 @@ static class Setup {
         }
     }
     public static int Run(string command) {
+        if(Preview) return 3;
         if(!Elevated()) return Elevate(command); // Windows Settings starts the removal without rights
+        // The service serializes its own changes. Also cover the earlier extraction and
+        // window swap, including launches from two different package directories.
+        bool first;
+        using(new System.Threading.Mutex(false,@"Global\AITunGuard-Setup",out first)) {
+            if(!first) return 4;
+            return Manage(command);
+        }
+    }
+    static int Manage(string command) {
         try {
             if(command=="--install") Install();
             else if(command=="--repair") Repair();
@@ -68,21 +82,44 @@ static class Setup {
             if(data==null) throw new IOException("This build does not contain the service");
             using(var file=File.Create(fresh)) data.CopyTo(file);
         }
+        // Window and service change together. The service program returns to its previous
+        // version when the new one fails, so the window has to do the same.
+        bool swap=!String.Equals(source,Window,StringComparison.OrdinalIgnoreCase),moved=false;
+        string old=null;
         try {
-            if(!String.Equals(source,Window,StringComparison.OrdinalIgnoreCase)) {
-                // An open window keeps its file in use. Windows still allows renaming it.
-                string old=Window+".old";
-                if(File.Exists(old)) try { File.Delete(old); } catch(Exception) { old=Window+"."+DateTime.Now.Ticks+".old"; }
-                if(File.Exists(Window)) File.Move(Window,old);
-                try { File.Copy(source,Window); }
-                catch(Exception) { if(File.Exists(old)) { File.Delete(Window); File.Move(old,Window); } throw; }
+            if(swap) {
+                old=Aside();
+                moved=true;
+                File.Copy(source,Window);
             }
             Call(fresh,"install");
-        } finally { if(File.Exists(fresh)) File.Delete(fresh); }
+        } catch(Exception problem) {
+            // If the first rename failed, the original window is still in place.
+            if(moved) try {
+                string failed=Aside();
+                if(old!=null) File.Move(old,Window);
+                if(failed!=null) try { File.Delete(failed); } catch(IOException) { }
+            } catch(Exception restore) {
+                throw new IOException("Window rollback failed. "+restore.Message+" "+problem.Message,restore);
+            }
+            throw;
+        } finally { try { File.Delete(fresh); } catch(Exception) { } }
         // Versions before 1.0 kept a copy of the PowerShell edition here.
         string saved=Path.Combine(Folder,"previous-edition");
         try { if(Directory.Exists(saved)) Directory.Delete(saved,true); } catch(Exception) { } // harmless if it stays
         Register();
+        // Only clean backups after both programs have been installed successfully.
+        try {
+            foreach(string left in Directory.GetFiles(Folder,"AI-TUN-Guard.exe*.old"))
+                try { File.Delete(left); } catch(IOException) { } // still open
+        } catch(Exception) { }
+    }
+    // An open window keeps its file in use. Windows still allows renaming it.
+    static string Aside() {
+        if(!File.Exists(Window)) return null;
+        string name=Window+"."+DateTime.UtcNow.Ticks+".old";
+        File.Move(Window,name);
+        return name;
     }
     static void Repair() {
         if(!File.Exists(Service) || !File.Exists(Window)) { Install(); return; }
@@ -100,7 +137,7 @@ static class Setup {
         using(var key=Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AITunGuard")) {
             key.SetValue("DisplayName","AI-TUN-Guard");
             key.SetValue("DisplayIcon",Window);
-            key.SetValue("DisplayVersion",Assembly.GetExecutingAssembly().GetName().Version.ToString(3));
+            key.SetValue("DisplayVersion",new Version(FileVersionInfo.GetVersionInfo(Window).FileVersion).ToString(3)); // not of this file, a repair may come from another one
             key.SetValue("Publisher","AI-TUN-Guard");
             key.SetValue("UninstallString","\""+Window+"\" --uninstall");
             key.SetValue("NoModify",1);
@@ -120,7 +157,9 @@ static class Setup {
     // Only after the new protection is confirmed active.
     static void Retire() {
         if(!LegacyPresent) return;
-        if(State.Read().Kind!=Kind.Protected) throw new IOException("The new protection is not active yet");
+        var current=State.Read();
+        if(current.Kind!=Kind.Protected || current.Limited || current.FamilyError!=0)
+            throw new IOException("The new protection is not confirmed yet");
         // Every program it still blocks must already be covered here.
         var programs=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         dynamic firewall=Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2"));

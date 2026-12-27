@@ -13,13 +13,17 @@ RULES = {
     "UUID": re.compile(r"(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b"),
     "credential field": re.compile(r"""(?im)^\s*["']?(?:password|passwd|private-key|client-secret|auth-token)["']?\s*:\s*["']?[a-z0-9+/=_-]{6,}"""),
 }
+# Interfaces that Windows documents publicly. Exactly these values, nothing similar.
+WINDOWS_INTERFACES = {"bcc18b79-ba16-442f-80c4-8a59c30c463b"}  # IShellItemImageFactory
 EMAIL = re.compile(r"(?i)(?<![\w.+-])[\w.+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}\b")
 NOREPLY = re.compile(r"(?i)[a-z0-9_+\[\]-]+@users\.noreply\.github\.com")
 ASSET = re.compile(r"(?:apple|microsoft|steam|category-games)@cn\.(?:list|srs)")
 
 
 def findings(text):
-    issues = {label for label, pattern in RULES.items() if pattern.search(text)}
+    issues = {label for label, pattern in RULES.items() if label != "UUID" and pattern.search(text)}
+    if any(value.lower() not in WINDOWS_INTERFACES for value in RULES["UUID"].findall(text)):
+        issues.add("UUID")
     for address in EMAIL.findall(text):
         if not (NOREPLY.fullmatch(address) or ASSET.fullmatch(address)):
             issues.add("personal email")

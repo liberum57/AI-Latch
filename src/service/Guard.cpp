@@ -10,11 +10,11 @@
 namespace {
 constexpr wchar_t Service[]=L"AITunGuard";
 constexpr wchar_t Title[]=L"AI-TUN-Guard";
-constexpr char Version[]="1.1.0";
+constexpr char Version[]="1.2.0";
 SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;
-volatile LONG rescan=0; // someone signed in or the computer woke up
+volatile LONG rescan=0; // 1: session or power change, 2: release profile handles on logoff
 constexpr DWORD RefreshStartup=128;
 
 // Only an explicit manual start setting opts out of persistent filters.
@@ -35,39 +35,75 @@ std::wstring folder(const std::wstring &file) { return file.substr(0,file.find_l
 
 struct Report {
     std::string state="starting",problem;
-    int filters=0,repairs=0,spans[catalog::AppCount]={};
+    int filters=0,repairs=0,spans[catalog::AppCount+1]={}; // last slot: legacy ranges
+    bool limited=false;
+    DWORD familyError=0;
     long long changed=0;
     bool persistent=true;
+    std::string ranges; // stamps of the active ranges, 16 digits each
 };
+constexpr int Interval=60; // seconds between two confirmations
+bool touch(const std::wstring &file) {
+    HANDLE h=CreateFileW(file.c_str(),FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                         nullptr,OPEN_EXISTING,0,nullptr);
+    if(h==INVALID_HANDLE_VALUE) return false;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    const bool ok=SetFileTime(h,nullptr,nullptr,&now)!=0;
+    CloseHandle(h);
+    return ok;
+}
 // Readable by everyone, writable only by administrators and the service.
-// It never contains paths, addresses or user names.
+// It never contains paths, addresses or user names. Its time tells when the rules were last
+// confirmed, so a window can notice a service that is running but no longer working.
 bool publish(const Report &r,const std::wstring &dir=folder(self())) {
     static std::string last;
-    char body[640];
-    int n=snprintf(body,sizeof body,
+    // Only the fixed public identifiers of committed rules, never installed app data.
+    static const std::string families=[] {
+        std::string names="[";
+        for(const auto *name:filters::Families) {
+            if(names.size()>1) names+=',';
+            names+='"';
+            for(;*name;++name) names+=static_cast<char>(*name);
+            names+='"';
+        }
+        return names+"]";
+    }();
+    const bool active=r.state=="protected" || r.state=="waiting";
+    char head[640]; // readReport needs these fields within the first 640 bytes
+    int n=snprintf(head,sizeof head,
         "{\"version\":\"%s\",\"state\":\"%s\",\"filters\":%d,\"repairs\":%d,"
-        "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"problem\":\"%s\",\"persistent\":%s}\n",
+        "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"problem\":\"%s\",\"persistent\":%s,"
+        "\"interval\":%d,\"unassigned\":%d,\"limited\":%s,\"families\":%s,\"familyError\":%lu,\"ranges\":\"",
         Version,r.state.c_str(),r.filters,r.repairs,r.spans[0],r.spans[1],r.spans[2],r.spans[3],
-        r.changed,r.problem.c_str(),r.persistent?"true":"false");
-    if(n<=0 || n>=static_cast<int>(sizeof body)) return false;
-    if(last==body) return true;
-    std::wstring file=dir+L"status.json",fresh=file+L".new";
+        r.changed,r.problem.c_str(),r.persistent?"true":"false",Interval,
+        r.spans[catalog::Unassigned],r.limited?"true":"false",
+        active && !r.familyError?families.c_str():"[]",r.familyError);
+    if(n<=0 || n>=static_cast<int>(sizeof head)) return false;
+    const std::string body=std::string(head,static_cast<size_t>(n))+r.ranges+"\"}\n";
+    const std::wstring file=dir+L"status.json",fresh=file+L".new";
+    if(last==body && touch(file)) return true;
     HANDLE h=CreateFileW(fresh.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if(h==INVALID_HANDLE_VALUE) return false;
-    DWORD written=0;
-    bool ok=WriteFile(h,body,static_cast<DWORD>(n),&written,nullptr) && written==static_cast<DWORD>(n);
-    CloseHandle(h);
-    if(!ok || !MoveFileExW(fresh.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING)) return false;
+    bool ok=h!=INVALID_HANDLE_VALUE;
+    if(ok) {
+        const DWORD size=static_cast<DWORD>(body.size());
+        DWORD written=0;
+        ok=WriteFile(h,body.data(),size,&written,nullptr) && written==size;
+        CloseHandle(h);
+    }
+    if(ok) ok=MoveFileExW(fresh.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING)!=0;
+    if(!ok) { DeleteFileW(file.c_str()); last.clear(); return false; } // an old report must not speak for now
     last=body;
     return true;
 }
 
 class Worker {
     std::unique_ptr<filters::Engine> engine;
+    catalog::InstallWatch installs;
     std::vector<catalog::Span> spans;
     UINT64 current=0;
-    ULONGLONG scanned=0;
-    bool settled=false;
+    ULONGLONG nextScan=0,nextInstall=0;
+    bool settled=false,told=false;
     HANDLE changes=nullptr;
     Report report;
 
@@ -80,31 +116,71 @@ class Worker {
         FwpmFilterSubscribeChanges0(engine->raw(),&want,removed,nullptr,&changes);
     }
 public:
+    // Use the existing service thread. Registry bursts have a separate cooldown so
+    // a change to the tunnel, a stop request or rule repair can always interrupt it.
+    void wait() const {
+        const auto now=GetTickCount64();
+        const DWORD timeout=!healthy()?3000:now>=nextScan?0:static_cast<DWORD>(nextScan-now);
+        HANDLE signals[]={wake,installs.event()};
+        const DWORD count=healthy() && signals[1]?2:1;
+        const DWORD reason=WaitForMultipleObjects(count,signals,FALSE,timeout);
+        if(reason==WAIT_OBJECT_0) Sleep(150); // adapters and rules change in bursts
+        else if(reason==WAIT_OBJECT_0+1) {
+            const auto tick=GetTickCount64();
+            if(nextInstall>tick) WaitForSingleObject(wake,static_cast<DWORD>(nextInstall-tick));
+        } else if(reason==WAIT_FAILED) WaitForSingleObject(wake,3000);
+    }
     // One idempotent pass. Rules that are already right stay, so open connections survive.
     void pass() {
         try {
             if(!engine) connect();
             bool rescanned=false;
-            // The timer wakes us every minute, so a new account or custom folder waits no longer than that.
-            if(InterlockedExchange(&rescan,0) || spans.empty() || GetTickCount64()-scanned>=55000) {
-                auto fresh=catalog::discover();
-                if(fresh.empty()) throw filters::Failure("empty catalog",ERROR_NOT_FOUND);
+            const auto now=GetTickCount64();
+            const LONG session=InterlockedExchange(&rescan,0);
+            const bool update=installs.pending();
+            const bool periodic=now>=nextScan;
+            if(session || spans.empty() || periodic || (update && now>=nextInstall)) {
+                // Notice the first write immediately. Keep the event signalled for
+                // subsequent writes until a follow-up scan reads the completed entry.
+                if(update) nextInstall=now+1000;
+                auto fresh=catalog::discover(&installs,session!=2);
+                if(spans.empty()) {
+                    auto prior=engine->remembered();
+                    if(fresh.empty()) {
+                        if(prior.empty()) throw filters::Failure("empty catalog",ERROR_NOT_FOUND);
+                        fresh=catalog::reduce(std::set<catalog::Span>(prior.begin(),prior.end()));
+                        report.limited=true;
+                    } else fresh=catalog::merge(fresh,prior,report.limited,now);
+                } else if(fresh.empty()) { fresh=spans; report.limited=true; }
+                else fresh=catalog::merge(fresh,spans,report.limited,now);
                 rescanned=fresh.size()!=spans.size() || !std::equal(fresh.begin(),fresh.end(),spans.begin(),
-                    [](const catalog::Span &a,const catalog::Span &b) { return a.low==b.low; });
-                spans=fresh;
-                scanned=GetTickCount64();
-                for(int &n:report.spans) n=0;
-                for(const auto &s:spans) ++report.spans[s.app];
+                    [](const catalog::Span &a,const catalog::Span &b) { return a.low==b.low && a.app==b.app; });
+                spans.swap(fresh); // keep new removal deadlines even when the rules did not change
+                nextScan=GetTickCount64()+Interval*1000;
+                for(const auto &s:spans)
+                    if(s.checkRemovalAt>now && s.checkRemovalAt<nextScan) nextScan=s.checkRemovalAt;
+                if(rescanned) {
+                    for(int &n:report.spans) n=0;
+                    report.ranges.clear();
+                    for(const auto &s:spans) {
+                        ++report.spans[s.app];
+                        char text[17];
+                        snprintf(text,sizeof text,"%016llx",static_cast<unsigned long long>(catalog::stamp(s.low)));
+                        report.ranges+=text;
+                    }
+                }
             }
             const UINT64 luid=tunnel::find();
             const bool keep=automatic();
             const auto change=engine->apply(spans,luid,keep);
             // Anything we had to restore after a settled pass was changed by someone else.
-            if(settled && !rescanned && luid==current && report.persistent==keep && change.added) ++report.repairs;
+            if(settled && !rescanned && luid==current && report.persistent==keep &&
+               !report.familyError && change.added) ++report.repairs;
             report.persistent=keep;
             current=luid;
             settled=true;
             report.filters=change.total;
+            report.familyError=change.familyError;
             std::string state=luid?"protected":"waiting";
             if(state!=report.state) { report.state=state; report.changed=static_cast<long long>(time(nullptr)); }
             report.problem.clear();
@@ -116,9 +192,9 @@ public:
             report.state="error";
             report.problem=std::string(e.what())+" "+std::to_string(e.code);
         }
-        publish(report);
+        told=publish(report);
     }
-    bool healthy() const { return report.problem.empty(); }
+    bool healthy() const { return told && report.problem.empty(); }
     // A report must never outlive the process it describes.
     void mark(const char *state) { report.state=state; report.changed=static_cast<long long>(time(nullptr)); publish(report); }
 };
@@ -129,15 +205,16 @@ void report(DWORD state,DWORD error=NO_ERROR) {
     s.dwCurrentState=state;
     s.dwWin32ExitCode=error;
     if(state==SERVICE_RUNNING) s.dwControlsAccepted=SERVICE_ACCEPT_STOP|SERVICE_ACCEPT_SHUTDOWN|
-        SERVICE_ACCEPT_POWEREVENT|SERVICE_ACCEPT_SESSIONCHANGE;
+        SERVICE_ACCEPT_POWEREVENT|SERVICE_ACCEPT_SESSIONCHANGE|SERVICE_ACCEPT_TIMECHANGE;
     if(state==SERVICE_START_PENDING || state==SERVICE_STOP_PENDING) { s.dwCheckPoint=1; s.dwWaitHint=30000; }
     SetServiceStatus(registration,&s);
 }
-DWORD WINAPI control(DWORD code,DWORD,void*,void*) {
+DWORD WINAPI control(DWORD code,DWORD eventType,void*,void*) {
     if(code==SERVICE_CONTROL_STOP || code==SERVICE_CONTROL_SHUTDOWN) InterlockedExchange(&stopping,1);
     else if(code==SERVICE_CONTROL_INTERROGATE) return NO_ERROR;
-    else if(code==SERVICE_CONTROL_POWEREVENT || code==SERVICE_CONTROL_SESSIONCHANGE) InterlockedExchange(&rescan,1);
-    else if(code!=RefreshStartup) return ERROR_CALL_NOT_IMPLEMENTED;
+    else if(code==SERVICE_CONTROL_SESSIONCHANGE && eventType==WTS_SESSION_LOGOFF) InterlockedExchange(&rescan,2);
+    else if(code==SERVICE_CONTROL_POWEREVENT || code==SERVICE_CONTROL_SESSIONCHANGE) InterlockedCompareExchange(&rescan,1,0);
+    else if(code!=RefreshStartup && code!=SERVICE_CONTROL_TIMECHANGE) return ERROR_CALL_NOT_IMPLEMENTED;
     SetEvent(wake);
     return NO_ERROR;
 }
@@ -157,9 +234,8 @@ void WINAPI run(DWORD,LPWSTR*) {
         report(SERVICE_RUNNING);
         SetProcessWorkingSetSize(GetCurrentProcess(),static_cast<SIZE_T>(-1),static_cast<SIZE_T>(-1));
         while(!stopping) {
-            DWORD reason=WaitForSingleObject(wake,worker.healthy()?60000:3000);
+            worker.wait();
             if(stopping) break;
-            if(reason==WAIT_OBJECT_0) Sleep(150); // adapters and rules change in bursts
             worker.pass();
         }
         report(SERVICE_STOP_PENDING);
@@ -223,9 +299,9 @@ bool ready(SC_HANDLE service,const std::wstring &dir,const char *expected="") {
 }
 // Running is not enough. The new program must report a completed first pass.
 bool begin(SC_HANDLE service,const std::wstring &dir) {
-    DeleteFileW((dir+L"status.json").c_str());
+    const bool cleared=DeleteFileW((dir+L"status.json").c_str())!=0 || GetLastError()==ERROR_FILE_NOT_FOUND;
     if(!StartServiceW(service,0,nullptr) && GetLastError()!=ERROR_SERVICE_ALREADY_RUNNING) return false;
-    return ready(service,dir);
+    return cleared && ready(service,dir);
 }
 void configure(SC_HANDLE service,const std::wstring &command,bool startAtBoot) {
     const DWORD mode=startAtBoot?SERVICE_AUTO_START:SERVICE_DEMAND_START;
@@ -352,12 +428,17 @@ void install(bool repair) {
     if(!fresh) last(QueryServiceStatus(service,&before)!=0,"query before upgrade");
     const bool stayPaused=!fresh && !repair && before.dwCurrentState==SERVICE_STOPPED &&
         readReport(dir).find("\"state\":\"paused\"")!=std::string::npos;
-    bool replaced=false;
+    bool replaced=false,halted=false;
     try {
-        if(!fresh) halt(service);
+        if(!fresh) { halt(service); halted=true; }
         if(_wcsicmp(source.c_str(),exe.c_str())) {
             last(CopyFileW(source.c_str(),(exe+L".new").c_str(),FALSE)!=0,"copy program");
-            replaced=MoveFileExW(exe.c_str(),previous.c_str(),MOVEFILE_REPLACE_EXISTING)!=0;
+            replaced=MoveFileExW(exe.c_str(),previous.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+            if(!replaced) {
+                const DWORD reason=GetLastError();
+                // A missing executable can be repaired. A failed backup must never be overwritten.
+                if(reason!=ERROR_FILE_NOT_FOUND) throw filters::Failure("back up service",reason);
+            }
             last(MoveFileExW((exe+L".new").c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0,"replace program");
         }
         const std::wstring command=L"\""+exe+L"\"";
@@ -371,11 +452,27 @@ void install(bool repair) {
         if(stayPaused) paused(dir);
         else if(!begin(service,dir)) throw filters::Failure("new version did not become ready",ERROR_SERVICE_NOT_ACTIVE);
     } catch(const filters::Failure&) {
-        if(replaced) {
-            halt(service);
-            MoveFileExW(previous.c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+        bool stopped=true;
+        if(replaced && !fresh) {
+            try { halt(service); } catch(const filters::Failure&) { stopped=false; }
+            const DWORD how=MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH;
+            if(!MoveFileExW(previous.c_str(),exe.c_str(),how)) {
+                // A mapped image may only be renamed. Keep both files until the rollback succeeds.
+                const auto failed=exe+L".failed";
+                last(MoveFileExW(exe.c_str(),failed.c_str(),how)!=0,"rollback: move failed service");
+                if(!MoveFileExW(previous.c_str(),exe.c_str(),how)) {
+                    const DWORD reason=GetLastError();
+                    last(MoveFileExW(failed.c_str(),exe.c_str(),how)!=0,"rollback: neither service could be restored");
+                    throw filters::Failure("rollback: restore service",reason);
+                }
+                discard(failed);
+            }
         }
-        if(!fresh) { if(!stayPaused) begin(service,dir); }
+        if(!fresh) {
+            if(!stopped) throw filters::Failure("rollback: service still stopping",ERROR_SERVICE_REQUEST_TIMEOUT);
+            if(halted && before.dwCurrentState==SERVICE_RUNNING && !begin(service,dir))
+                throw filters::Failure("rollback: protection not confirmed",ERROR_SERVICE_NOT_ACTIVE);
+        }
         else { if(service.h) CloseServiceHandle(service.h); service.h=nullptr; uninstall(); }
         throw;
     }

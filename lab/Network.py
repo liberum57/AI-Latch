@@ -160,11 +160,9 @@ def exit_check(online):
     $timer=New-Object Threading.CancellationTokenSource
     $timer.CancelAfter(12000)
     try {
-        $where=$check.Invoke($null,@($timer.Token))
-        if(!$where.Address -or !$where.Country -or !$where.WindowsZone){exit 3}
+        $where=$check.Invoke($null,@(0,$timer.Token,$null))  # no partial results
+        if(!$where.Address -or !$where.Country){exit 3}
         Write-Output 'OK'
-        if($where.Chat){Write-Host 'ChatGPT web trace returned an IP' -ForegroundColor Green}
-        if($where.Claude){Write-Host 'Claude web trace returned an IP' -ForegroundColor Green}
     } catch {
         Write-Output ($_.Exception.GetBaseException().GetType().Name)
     }

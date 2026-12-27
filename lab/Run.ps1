@@ -18,6 +18,14 @@ try {
     & "$PSScriptRoot\..\src\service\Build.ps1" -OutDir $work
     & "$PSScriptRoot\..\src\service\Build.ps1" -OutDir $work -Source "$PSScriptRoot\Broken.cpp" -Name 'Broken.exe'
     & "$PSScriptRoot\..\src\app\Build.ps1" -OutDir $work -Service AITunGuard.exe
+    if ($Test -eq 'Setup') { & "$PSScriptRoot\..\src\app\Build.ps1" -OutDir "$work\broken" -Service Broken.exe }
+    if ($env:GUARD_UPGRADE_FROM -eq '1.1.0') { # never published, so build it from its own commit
+        & git -C "$PSScriptRoot\.." archive --format=zip -o "$work\earlier.zip" 38fc08b src
+        if ($LASTEXITCODE) { throw 'Earlier source is missing' }
+        Expand-Archive "$work\earlier.zip" "$work\old"
+        & "$work\old\src\service\Build.ps1" -OutDir "$work\earlier"
+        & "$work\old\src\app\Build.ps1" -OutDir "$work\earlier" -Service "$work\earlier\AITunGuard.exe"
+    }
     $env:GUARD_LAB = $Test
     python -B "$PSScriptRoot\$Test.py"
     if ($LASTEXITCODE) { throw "$Test experiment failed" }

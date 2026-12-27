@@ -1,38 +1,55 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
+using System.Net.NetworkInformation;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using Timer=System.Windows.Forms.Timer;
 
 [assembly: AssemblyTitle("AI-TUN-Guard")]
 [assembly: AssemblyProduct("AI-TUN-Guard")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
-sealed partial class MainWindow : Form {
+// The frame shared by all pages: navigation, state, theme and administrator actions.
+// Pages are in HomeView.cs, CheckView.cs and SettingsView.cs.
+sealed partial class MainWindow : Form, IZoom {
     const string Choice=@"HKEY_CURRENT_USER\Software\AITunGuard";
+    // Units of the drawing. The window can have any size: the drawing is zoomed to fit and
+    // the pages use extra width. Page coordinates include the title bar.
+    const float X=220,Across=1120,Down=690,Caption=36;
+    float Wide { get { return canvas.Width/Zoom-X-28; } }
+    float Spare { get { return Math.Max(0,Math.Min(130,canvas.Height/Zoom-Down)); } } // height left for wider rows
+    public float Zoom { get; private set; }
     static readonly Version Package=Assembly.GetExecutingAssembly().GetName().Version;
-    static readonly string[] Names={"Codex / ChatGPT","Claude","Gemini","Antigravity"};
+    static readonly bool Preview=Setup.Preview; // actions are only acted out
     static readonly bool Supported=Environment.Is64BitOperatingSystem && Convert.ToInt32(Registry.GetValue(
         @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion","CurrentBuildNumber","0"))>=26100;
 
-    readonly Panel page=new Panel();
-    readonly Banner hero=new Banner();
-    readonly Timer timer=new Timer { Interval=2000 };
-    readonly AppRow[] rows=new AppRow[4];
-    readonly Label headline,description,signals,section,caption,note,footer;
-    readonly GuardButton primary,startup,secondary,remove,language,view,risk;
-    bool chinese=Chinese(),busy,checks;
-    string outcome="";
-    int expanded=-1;
-    State state=new State();
-    readonly float scale;
+    readonly Canvas canvas=new Canvas();
+    readonly NavItem[] nav=new NavItem[3];
+    readonly Notice notice=new Notice();
+    readonly Timer timer=new Timer { Interval=1000 };
     readonly Func<State> read;
     readonly Func<bool> previous;
+    bool chinese=Chinese(),busy,scanning,legacy;
+    int page,look,ticks; // 0 protection, 1 check, 2 settings
+    string outcome="";
+    State state=new State();
+    HashSet<RunningFile>[] running;
+    readonly Cover[] coverage=new Cover[Programs.Count];
+    int? adapterCount;
+    bool scanComplete,refreshAdapters;
+    Kind? acted;       // preview only
+    int actedStart;
 
-    static bool Chinese() {
+    internal static bool Chinese() {
         var chosen=Registry.GetValue(Choice,"Language",null) as string;
         if(chosen!=null) return chosen=="zh";
         var listed=Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\International\User Profile","Languages",null) as string[];
@@ -40,276 +57,261 @@ sealed partial class MainWindow : Form {
             listed!=null && Array.Exists(listed,x=>x.StartsWith("zh"));
     }
     string T(string zh,string en) { return chinese?zh:en; }
-    int Px(int size) { return (int)Math.Round(size*scale); }
-    Font Face(float size,bool bold=false) {
-        return new Font("Microsoft YaHei UI",size*scale,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);
-    }
-    void Place(Control c,int x,int y,int w,int h) { c.SetBounds(Px(x),Px(y),Px(w),Px(h)); }
-    Label Say(float size,bool bold=false,Control parent=null) {
-        var label=new Label { ForeColor=Look.Muted,AutoSize=false,UseMnemonic=false,Font=Face(size,bold),
-            TextAlign=ContentAlignment.MiddleLeft,BackColor=Color.Transparent };
-        (parent??page).Controls.Add(label);
-        return label;
-    }
-    GuardButton ActionButton(bool filled=false) {
-        var b=new GuardButton { FlatStyle=FlatStyle.Flat,ForeColor=filled?Color.White:Look.Green,
-            BackColor=filled?Look.Green:Color.White,UseMnemonic=false,Font=Face(13),Cursor=Cursors.Hand };
-        b.FlatAppearance.BorderColor=filled?Look.Green:Look.Line;
-        b.FlatAppearance.MouseOverBackColor=filled?Look.Ink:Look.Tint(Look.Green,6);
-        b.FlatAppearance.MouseDownBackColor=filled?Look.Muted:Look.Tint(Look.Green,12);
-        page.Controls.Add(b);
-        return b;
-    }
+    static int Px(float size) { return (int)Math.Round(size*Look.Scale); }
     static void Set(Control c,string text) { if(c.Text!=text) c.Text=text; }
+    void Put(Control c,bool show,float x=0,float y=0,float w=0,float h=0) {
+        if(show) c.SetBounds(Px(x),Px(y-Caption),Px(w),Px(h));
+        c.Visible=show;
+    }
+    TControl Add<TControl>(TControl c) where TControl:Control { canvas.Controls.Add(c); return c; }
+    bool Installed { get { return state.Kind!=Kind.Missing; } }
+    // Nothing of ours blocks right now, and one click can change that.
+    bool Off { get { return state.Kind==Kind.Paused || state.Kind==Kind.Manual || state.Kind==Kind.Missing; } }
     bool Newer { get {
         Version installed;
-        return state.Kind!=Kind.Missing && Version.TryParse(state.Version,out installed) &&
+        return Installed && Version.TryParse(state.Version,out installed) &&
             new Version(Package.Major,Package.Minor,Package.Build)>installed;
     } }
 
     public MainWindow():this(State.Read,()=>Setup.LegacyPresent) {}
     internal MainWindow(Func<State> readState,Func<bool> hasPrevious) {
         read=readState; previous=hasPrevious;
-        Text="AI-TUN-Guard   "+Package.ToString(3);
+        Text="AI-TUN-Guard "+Package.ToString(3);
         AutoScaleMode=AutoScaleMode.None;
-        FormBorderStyle=FormBorderStyle.FixedSingle;
         StartPosition=FormStartPosition.CenterScreen;
-        MaximizeBox=false;
-        BackColor=Color.White;
-        AutoScroll=true;
         Icon=Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
-        using(var g=CreateGraphics()) scale=g.DpiX/96f;
-        page.Font=Face(13);
-        Controls.Add(page);
-        page.Controls.Add(hero);
-        Place(hero,18,16,610,136);
-        headline=Say(23,true,hero);
-        description=Say(13.5f,false,hero);
-        signals=Say(12.5f,false,hero);
-        description.ForeColor=Look.Ink;
-        Place(headline,137,10,463,39);
-        Place(description,137,48,453,54);
-        Place(signals,137,101,456,27);
-        primary=ActionButton(true);
-        startup=ActionButton();
-        secondary=ActionButton();
-        section=Say(16,true);
-        section.ForeColor=Look.Ink;
-        view=ActionButton();
-        risk=ActionButton();
-        for(int i=0;i<4;i++) {
-            var row=new AppRow { Text=Names[i],Index=i,Font=Face(14,true) };
-            row.Click+=(s,e)=>{ expanded=expanded==row.Index?-1:row.Index; Draw(); };
-            rows[i]=row;
-            page.Controls.Add(row);
+        using(var g=CreateGraphics()) Look.Scale=Zoom=g.DpiX/96f;
+        canvas.Paint+=(s,e)=>PaintPage(e.Graphics);
+        Controls.Add(canvas);
+        int[] icons={0xEA18,0xE9D9,0xE713};
+        for(int i=0;i<3;i++) {
+            int index=i;
+            nav[i]=Add(new NavItem { Icon=icons[i] });
+            nav[i].Click+=(s,e)=>ShowPage(index);
         }
-        caption=Say(12.5f);
-        note=Say(12.5f);
-        footer=Say(12.5f);
-        InitChecks();
-        remove=ActionButton();
-        remove.ForeColor=Look.Muted;
-        remove.FlatAppearance.BorderSize=0;
-        language=ActionButton();
-        primary.Click+=(s,e)=>Primary();
-        startup.Click+=(s,e)=>ToggleStartup();
-        secondary.Click+=(s,e)=>Retire();
-        remove.Click+=(s,e)=>Remove();
-        language.Click+=(s,e)=> {
-            chinese=!chinese;
-            try { Registry.SetValue(Choice,"Language",chinese?"zh":"en"); }
-            catch(Exception) { outcome=T("语言选择未能保存。","Could not save language preference."); }
-            Draw();
+        Add(notice);
+        InitHome(); InitChecks(); InitSettings();
+        look=SavedLook();
+        ApplyTheme();
+        timer.Tick+=(s,e)=> {
+            Reload(false);
+            if(page==1 && Expired!=expired) Draw();
+            if(++ticks%20==0 || page==0 && ticks%5==0) Scan(ticks%20==0);
         };
-        view.Click+=(s,e)=>ShowPage(checks?0:1);
-        risk.Click+=(s,e)=>ShowPage(riskPage?1:2);
-        timer.Tick+=(s,e)=>Reload(false);
-        Resize+=(s,e)=> { timer.Enabled=WindowState!=FormWindowState.Minimized; };
+        NetworkChange.NetworkAddressChanged+=NetworkChanged;
         FormClosing+=(s,e)=> { if(busy && e.CloseReason==CloseReason.UserClosing) e.Cancel=true; };
+        var area=Screen.FromControl(this).WorkingArea;
+        var frame=Size-ClientSize;
+        float most=Math.Min((area.Width*.96f-frame.Width)/Across,(area.Height*.96f-frame.Height)/Down);
+        MinimumSize=new Size((int)(Across*Math.Min(most,Zoom*.7f))+frame.Width,(int)(Down*Math.Min(most,Zoom*.7f))+frame.Height);
+        ClientSize=SavedSize(area.Size-frame) ?? new Size((int)(Across*Math.Min(most,Zoom)),(int)(Down*Math.Min(most,Zoom)));
+        Fit();
+        Resize+=(s,e)=> { timer.Enabled=WindowState!=FormWindowState.Minimized; if(timer.Enabled) Fit(); };
+        Activated+=(s,e)=> { if(IsHandleCreated) { Reload(false); Scan(true); } };
+        FormClosed+=(s,e)=> {
+            if(WindowState==FormWindowState.Normal) Save("Window",ClientSize.Width+"x"+ClientSize.Height);
+        };
         Reload();
         timer.Start();
     }
+    static Size? SavedSize(Size most) {
+        var saved=(Registry.GetValue(Choice,"Window",null) as string ?? "").Split('x');
+        int w,h;
+        if(saved.Length!=2 || !int.TryParse(saved[0],out w) || !int.TryParse(saved[1],out h) || w<1 || h<1) return null;
+        return new Size(Math.Min(w,most.Width),Math.Min(h,most.Height));
+    }
+    void Fit() {
+        if(ClientSize.Width<1 || ClientSize.Height<1) return;
+        Zoom=Math.Min(ClientSize.Width/Across,ClientSize.Height/Down);
+        canvas.Size=ClientSize;
+        Draw();
+    }
+    protected override void OnShown(EventArgs e) {
+        base.OnShown(e);
+        if(!scanning && !scanComplete) Scan(true); // Activated normally started it already
+        var worker=new Thread(()=> { AppIcons.Load(); Later(Draw); }) { IsBackground=true };
+        worker.SetApartmentState(ApartmentState.STA);
+        worker.Start();
+    }
+    protected override void OnActivated(EventArgs e) {
+        base.OnActivated(e);
+        if(page==1) { ReadLocal(); Draw(); } // back from Windows Settings
+    }
     protected override void Dispose(bool disposing) {
-        if(disposing && !IsDisposed) { timer.Dispose(); ClearChecks(); tips.Dispose(); }
+        if(disposing && !IsDisposed) { NetworkChange.NetworkAddressChanged-=NetworkChanged; timer.Dispose(); if(watcher!=null) watcher.Dispose(); ClearChecks(); beat.Dispose(); }
         base.Dispose(disposing);
     }
+    void Later(Action action) {
+        try { if(!IsDisposed && IsHandleCreated) BeginInvoke(action); } catch(InvalidOperationException) { } // closing
+    }
+
+    // ---- Theme -------------------------------------------------------------
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window,int attribute,ref int value,int size);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("uxtheme.dll")] static extern int SetWindowThemeAttribute(IntPtr window,int kind,ref long options,int size);
+    static bool SystemDark() {
+        return Object.Equals(Registry.GetValue(
+            @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1),0);
+    }
+    internal static int SavedLook() {
+        object saved=Registry.GetValue(Choice,"Appearance",0);
+        return saved is int && (int)saved>=0 && (int)saved<=2?(int)saved:0;
+    }
+    internal static Theme Pick(int look) { return look==2 || look==0 && SystemDark()?Theme.Night:Theme.Light; }
+    void ApplyTheme() {
+        var t=Look.Now=Pick(look);
+        BackColor=canvas.BackColor=t.Back;
+        foreach(Control c in canvas.Controls) c.BackColor=c is NavItem || c is Notice || c==reveal || c==retire || Array.IndexOf(picks,c)>=0?t.Back:t.Card;
+        if(IsHandleCreated) Frame();
+    }
+    // The standard title bar in the colour of the page, without a second caption.
+    void Frame() {
+        var c=Look.Now.Back;
+        int dark=Look.Now.Dark?1:0,back=c.R|c.G<<8|c.B<<16;
+        long hide=3|3L<<32;
+        DwmSetWindowAttribute(Handle,20,ref dark,4);
+        DwmSetWindowAttribute(Handle,35,ref back,4);
+        SetWindowThemeAttribute(Handle,1,ref hide,8);
+    }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Frame(); }
+    protected override void WndProc(ref Message m) {
+        base.WndProc(ref m);
+        if(m.Msg==0x1A && look==0 && !IsDisposed && Look.Now.Dark!=SystemDark()) { ApplyTheme(); Draw(); }
+    }
+
+    // ---- State -------------------------------------------------------------
     void Reload(bool force=true) {
         if(busy) return;
         State last=state;
         state=read();
-        if(!force && state.SameAs(last)) return; // No painting or regional comparisons while idle.
-        if(!force) outcome="";
-        if(checks && (state.Kind!=last.Kind || state.Changed!=last.Changed)) {
-            ClearChecks(); ReadChecks();
+        if(acted.HasValue) {
+            state.Kind=acted.Value; state.Running=state.Active;
+            if(actedStart!=0) state.Startup=actedStart;
         }
+        if(!force && state.SameAs(last)) return; // no painting while idle
+        if(!force) outcome="";
+        if(state.Kind!=last.Kind || state.Changed!=last.Changed) ClearChecks();
+        legacy=previous();
         Draw();
     }
-    void Draw() {
-        bool legacy=previous(),installed=state.Kind!=Kind.Missing;
-        string title,about,signal,action="";
-        Color tone=Look.Green;
-        switch(state.Kind) {
-        case Kind.Protected:
-            title=T("保护中","Protected");
-            about=T("Clash 退出时，受保护的 AI 应用会自动断网。其他软件照常使用。",
-                    "Covered AI apps go offline when Clash stops. Other apps continue as usual.");
-            signal=T("服务运行中    ·    已识别 Clash 虚拟网卡","Service running    ·    Clash adapter detected");
-            action=T("暂停保护","Pause protection");
-            break;
-        case Kind.Waiting:
-            title=T("已阻断，等待 Clash","Blocked until Clash returns");
-            about=T("请打开 Clash 并启用 Tun Mode（虚拟网卡模式）。网卡恢复后会自动解除阻断。",
-                "Open Clash and enable Tun Mode. Access resumes automatically when the adapter returns.");
-            signal=T("服务运行中    ·    未识别到唯一可用的网卡","Service running    ·    No unique Clash adapter");
-            tone=Look.Amber;
-            action=T("暂停保护","Pause protection");
-            break;
-        case Kind.Paused:
-        case Kind.Manual:
-            title=state.Kind==Kind.Paused?T("已暂停保护","Protection paused"):T("保护未启动","Protection is off");
-            about=state.Kind==Kind.Paused?
-                T("后台服务已退出，Guard 的规则已移除。AI 应用可能直接联网。",
-                  "The service is stopped and Guard rules were removed. AI apps may connect directly."):
-                T("服务未运行，无法确认阻断规则。恢复保护后再使用 AI 应用。",
-                  "The service is off. Rule status is unknown. Resume protection before using AI apps.");
-            signal=state.Auto?T("下次开机会自动启动","Starts automatically at next boot"):
-                T("开机自启已关闭，请手动恢复","Automatic startup is off. Resume manually.");
-            tone=Look.Amber;
-            action=T("恢复保护","Resume protection");
-            break;
-        case Kind.Starting:
-            title=T("正在切换状态","Changing state");
-            about=T("正在等待服务确认，请稍候。","Waiting for the service. Please wait.");
-            signal=""; tone=Look.Blue;
-            break;
-        case Kind.Stopped:
-        case Kind.Fault:
-            title=state.Kind==Kind.Stopped?T("后台服务已停止","Service stopped"):T("需要处理","Needs attention");
-            about=T("原有规则可能仍然生效，当前保护无法确认。请先暂停敏感操作并修复。",
-                    "Existing rules may still apply. Pause sensitive work and repair before continuing.");
-            signal=String.IsNullOrEmpty(state.Problem)?T("无法确认保护状态","Protection unconfirmed"):state.Problem;
-            tone=Look.Red;
-            action=T("修复","Repair");
-            break;
-        default:
-            title=T("开启 AI 断线保护","Protect your AI apps");
-            about=Supported?T("只需安装一次。Clash 退出时，受保护的 AI 应用会自动断网。",
-                          "Install once. Covered AI apps go offline when Clash stops."):
-                    T("需要 64 位 Windows 11 24H2 或更新版本。","Requires 64-bit Windows 11 24H2 or later.");
-            signal=T("尚未安装    ·    需要管理员确认","Not installed    ·    Administrator approval required");
-            tone=Look.Blue;
-            action=T("安装","Install");
-            break;
-        }
-        if(Newer) action=T("更新到 ","Update to ")+Package.ToString(3);
-        page.SuspendLayout();
-        hero.Set(state.Kind,tone);
-        Set(headline,busy?T("正在处理…","Working…"):title);
-        headline.ForeColor=tone;
-        Set(description,about); Set(signals,signal);
-        signals.ForeColor=tone;
-        Place(primary,24,166,180,36);
-        primary.Pause=state.Active && !Newer;
-        primary.ForeColor=primary.Pause?Look.Muted:Color.White;
-        primary.BackColor=primary.Pause?Color.White:Look.Green;
-        primary.FlatAppearance.BorderColor=primary.Pause?Look.Line:Look.Green;
-        primary.FlatAppearance.MouseOverBackColor=primary.Pause?Look.Tint(Look.Muted,6):Look.Ink;
-        Set(primary,action);
-        primary.Visible=action!="";
-        primary.Enabled=!busy && (installed || Supported);
-        startup.Visible=installed && !Newer && state.Configurable;
-        startup.Enabled=!busy && state.Kind!=Kind.Starting;
-        Place(startup,395,166,227,36);
-        startup.Switch=state.Auto;
-        Set(startup,state.Auto?T("开机自启   ·   已开启","Start with Windows · On"):
-                               T("开机自启   ·   已关闭","Start with Windows · Off"));
-        startup.ForeColor=state.Auto?Look.Green:Look.Muted;
-        secondary.Visible=legacy && state.Kind==Kind.Protected;
-        Place(secondary,213,166,175,36);
-        Set(secondary,T("停用旧版","Retire the previous edition"));
-        secondary.Enabled=!busy;
-        Set(view,checks?T("返回列表","Back to apps"):T("本机自检","Local check"));
-        Set(risk,riskPage?T("本机自检","Local check"):T("AI 风险检测","AI risk check"));
-        risk.Enabled=view.Enabled=!busy;
-        Set(section,riskPage?T("AI 风险检测","AI risk check"):checks?T("本机自检","Local check"):
-            installed?T("保护范围","Coverage"):T("支持的应用","Supported apps"));
-        Place(section,24,215,275,34);
-        Place(risk,341,215,136,34);
-        Place(view,486,215,136,34);
-        int y=257;
-        for(int i=0;i<4;i++) {
-            var row=rows[i];
-            row.Visible=!checks;
-            if(checks) continue;
-            int n=i<state.Apps.Length?state.Apps[i]:0;
-            bool covered=state.Active && n>0;
-            string status=covered?(state.Kind==Kind.Waiting?T("已阻断","Blocked"):T("已覆盖","Covered")):
-                !installed?T("待安装","Pending"):state.Kind==Kind.Paused?T("已暂停","Paused"):
-                state.Active?T("未覆盖","Not covered"):T("待核实","Unconfirmed");
-            string more=covered?T("已配置 "+n+" 个目录范围。这些目录内的更新也会受保护。",
-                n+" folder ranges configured. Updates within these folders stay covered."):
-                !installed?T("安装后自动覆盖支持的目录。","Covers supported folders after installation."):
-                state.Kind==Kind.Paused?T("恢复保护后会重新应用规则。","Resume to restore rules."):
-                T("无法确认当前覆盖范围，请检查服务或安装位置。","Check the service or installation location.");
-            bool open=expanded==i;
-            var rowTone=covered?tone:state.Active?Look.Red:Look.Muted;
-            if(row.Status!=status || row.Expanded!=open || row.More!=more || row.Tone!=rowTone) {
-                row.Status=status; row.More=more; row.Expanded=open; row.Tone=rowTone;
-                row.AccessibleName=Names[i]+" "+status;
-                row.AccessibleDescription=more;
-                row.Invalidate();
-            }
-            Place(row,24,y,598,open?94:49); y+=open?94:49;
-        }
-        if(checks) y=DrawChecks(y);
-        checkPage.Visible=checks;
-        caption.Visible=!checks;
-        if(!checks) {
-            Set(caption,state.Kind==Kind.Paused?
-                T("仅暂停当前保护。若希望下次开机也不启动，请关闭开机自启。",
-                  "Pause affects this session. Turn off automatic startup to stay off after restart."):installed?
-                T("按安装目录保护，不代表应用已安装或正在联网。Clash 自己的直连不受限制。",
-                "Folder coverage does not confirm app activity or the exit chosen by Clash."):
-                T("需要使用 Mihomo 的 Clash，并启用 Tun Mode（虚拟网卡模式）。",
-                "Requires a Mihomo-based Clash client with Tun Mode enabled."));
-            Place(caption,24,y+3,598,36); y+=40;
-        }
-        string extra=outcome;
-        if(extra=="" && legacy)
-            extra=T("检测到旧版保护。新版的暂停按钮不会停用旧版。","Previous edition detected. Pausing this version does not stop the previous one.");
-        if(extra=="" && state.Active && state.Repairs>0)
-            extra=T("规则已自动恢复 "+state.Repairs+" 次。","Rules restored automatically "+state.Repairs+" times.");
-        note.Visible=extra!="";
-        if(extra!="") {
-            Set(note,extra);
-            note.ForeColor=Look.Ink;
-            Place(note,24,y,598,40); y+=40;
-        }
-        Set(footer,!installed?T("安装后默认随 Windows 启动。","Starts with Windows by default."):
-            state.Active?T("关闭窗口不影响保护。","Closing this window keeps protection on."):
-            T("关闭窗口不会改变当前状态。","Closing the window keeps this state."));
-        Place(footer,24,y+7,369,34);
-        remove.Visible=installed;
-        Set(remove,T("卸载","Uninstall")); remove.Enabled=!busy;
-        Place(remove,410,y+7,106,34);
-        Set(language,chinese?"English":"中文");
-        Place(language,524,y+7,98,34);
-        page.Size=new Size(Px(646),Px(y+58));
-        page.ResumeLayout(false);
-        var screen=Screen.FromControl(this).WorkingArea;
-        int height=Math.Min(page.Height,screen.Height-SystemInformation.CaptionHeight-28);
-        int width=page.Width+(height<page.Height?SystemInformation.VerticalScrollBarWidth:0);
-        var target=new Size(Math.Min(width,screen.Width-16),height);
-        if(ClientSize!=target) {
-            ClientSize=target;
-            if(Visible && Bottom>screen.Bottom) Top=Math.Max(screen.Top,screen.Bottom-Height);
+    int Exposed { get { return state.Active?Array.IndexOf(coverage,Cover.Outside):-1; } }
+    bool MissingGroup { get { return state.Active && Array.IndexOf(state.Apps,0)>=0; } }
+    int PackageOnly { get { return Array.IndexOf(coverage,Cover.PackageOnly); } }
+    bool Uncertain { get { return state.Active && (state.Limited || state.FamilyError!=0 || PackageOnly>=0 ||
+        MissingGroup || Array.IndexOf(coverage,Cover.Unknown)>=0 ||
+        state.Kind==Kind.Protected && adapterCount!=1); } }
+    bool Idle { get { return running!=null && Array.TrueForAll(coverage,x=>x==Cover.Closed); } }
+    string AdapterHint() {
+        if(!scanComplete) return T("正在检查网卡…","Checking adapters…");
+        if(!adapterCount.HasValue) return T("暂时无法读取网卡状态","Adapter status unavailable");
+        if(adapterCount>1) return T("检测到多块 Clash 虚拟网卡，请只保留一块开启","Multiple Clash adapters. Keep only one active.");
+        if(adapterCount==0) return T("请打开 Clash 的 Tun Mode（虚拟网卡模式）","Turn on Tun Mode in Clash.");
+        return T("正在等待服务确认网卡状态","Waiting for the service to confirm the adapter.");
+    }
+    // Which applications run, and whether Clash is there. Nothing is kept.
+    // Windows announces a new or lost adapter, so that part rarely needs a look of its own.
+    void NetworkChanged(object sender,EventArgs e) {
+        Later(()=> { Outdate(); if(!timer.Enabled) return; Reload(false); Scan(true); });
+    }
+    async void Scan(bool adapters) {
+        if(scanning) { refreshAdapters|=adapters; return; }
+        scanning=true;
+        try {
+            int? count=adapterCount;
+            var now=await Task.Run(()=> {
+                if(adapters) count=ExitCheck.AdapterCount();
+                return Programs.Files();
+            });
+            if(IsDisposed || Disposing) return;
+            bool same=scanComplete && count==adapterCount && (running==null)==(now==null);
+            if(same && now!=null)
+                for(int i=0;i<now.Length;i++) same&=running[i].SetEquals(now[i]);
+            scanComplete=true;
+            running=now;
+            adapterCount=count;
+            if(!same) Draw();
+        } finally {
+            scanning=false;
+            if(refreshAdapters && !IsDisposed && !Disposing) { refreshAdapters=false; Scan(true); }
         }
     }
+    void ShowPage(int index) {
+        if(page==index) return;
+        page=index;
+        if(page==1) ReadLocal();
+        Draw();
+        if(page==0 && IsHandleCreated) Scan(false);
+    }
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr window,int message,IntPtr a,IntPtr b);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr window,IntPtr area,IntPtr region,int flags);
+    void Draw() {
+        for(int i=0;i<coverage.Length;i++) coverage[i]=Programs.Coverage(state,running==null?null:running[i]);
+        Look.Scale=Zoom;
+        bool live=Visible && canvas.IsHandleCreated;
+        if(live) SendMessageW(canvas.Handle,11,IntPtr.Zero,IntPtr.Zero); // no painting until everything is in place
+        canvas.SuspendLayout();
+        string[] names={T("保护","Protection"),T("AI 风险检测","AI Risk Check"),T("设置","Settings")};
+        for(int i=0;i<3;i++) {
+            Set(nav[i],names[i]);
+            nav[i].Selected=page==i;
+            Put(nav[i],true,16,116+i*46,184,38);
+            nav[i].TabIndex=i;
+            nav[i].AccessibleDescription=page==i?T("当前页面","Current page"):"";
+            nav[i].Invalidate();
+        }
+        string extra=outcome;
+        if(extra=="" && state.Active && state.Repairs>0)
+            extra=T("规则曾被其他程序改动，已自动恢复 "+state.Repairs+" 次。","Rules were changed by another program and restored "+state.Repairs+" times.");
+        Set(notice,extra);
+        Put(notice,extra!="",16,268,184,extra==""?0:notice.Fit(184));
+        notice.Invalidate();
+        LayoutHome(); LayoutChecks(); LayoutSettings();
+        canvas.ResumeLayout(false);
+        if(live) {
+            SendMessageW(canvas.Handle,11,new IntPtr(1),IntPtr.Zero);
+            RedrawWindow(canvas.Handle,IntPtr.Zero,IntPtr.Zero,0x185); // this and all controls, now
+        } else canvas.Invalidate();
+    }
+    void PaintPage(Graphics g) {
+        var t=Look.Now;
+        Look.Scale=Zoom;
+        g.Clear(t.Back);
+        var s=new Sketch(g);
+        g.TranslateTransform(0,-Caption);
+        s.Shield(24,54,34,Look.Brand,Look.DeepBrand,true);
+        s.Text("AI-TUN-Guard",68,63,15,t.Ink,true,0,140);
+        s.Text(T("版本 ","Version ")+Package.ToString(3),68,82,12,t.Faint,false,0,140);
+        // The same on every page: is it protected right now?
+        string word;
+        Color light=Look.Gray,deep=Look.DeepGray,ink=t.Muted;
+        bool exposed=Exposed>=0;
+        if(busy) word=T("正在处理…","Working…");
+        else if(exposed) { word=T("有应用未覆盖","App not covered"); light=Look.Red; deep=Look.DeepRed; ink=t.Red; }
+        else if(Uncertain) { word=T("保护待确认","Unconfirmed"); light=Look.Amber; deep=Look.DeepAmber; ink=t.Orange; }
+        else if(state.Kind==Kind.Protected) { word=Idle?T("保护已就绪","Ready"):T("保护中","Protected"); light=Look.Green; deep=Look.DeepGreen; ink=t.Green; }
+        else if(state.Kind==Kind.Waiting) { word=T("直连已阻断","Direct blocked"); light=Look.Amber; deep=Look.DeepAmber; ink=t.Orange; }
+        else if(state.Kind==Kind.Starting) word=T("请稍候","One moment");
+        else {
+            word=!Installed?T("尚未安装","Not installed"):Off?T("保护未开启","Protection is off"):T("需要处理","Needs attention");
+            light=Look.Red; deep=Look.DeepRed; ink=t.Red;
+        }
+        float end=canvas.Height/Zoom+Caption;
+        s.Fill(16,end-60,184,40,11,t.Card);
+        s.Shield(28,end-51,22,light,deep,!busy && state.Kind==Kind.Protected && !exposed && !Uncertain);
+        s.Text(word,60,end-40,14,ink,true,0,134);
+        if(Preview) s.Text(T("预览版，不改动真实保护","Preview, protection untouched"),18,end-78,12,t.Orange,true,0,188);
+        if(page==0) PaintHome(s); else if(page==1) PaintChecks(s); else PaintSettings(s);
+    }
+
+    // ---- Actions -----------------------------------------------------------
     bool Ask(string question) {
         return MessageBox.Show(this,question,"AI-TUN-Guard",MessageBoxButtons.OKCancel,MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2)==DialogResult.OK;
     }
-    async void Do(string command,string done) {
+    async void Do(string command,bool home=false) {
         if(busy) return;
         busy=true;
         outcome="";
@@ -317,47 +319,68 @@ sealed partial class MainWindow : Form {
         Draw();
         int code=1;
         string problem="";
-        try { code=await Task.Run(()=>Setup.Elevate(command)); }
-        catch(Exception e) { problem=e.Message; }
+        try {
+            if(Preview) { await Task.Delay(600); Act(command); code=0; }
+            else code=await Task.Run(()=>Setup.Elevate(command));
+        } catch(Exception e) { problem=e.Message; }
         busy=false;
-        if(problem=="" && code!=0) problem=Setup.LastResult();
-        outcome=code==0?done:code==-1?T("已取消，没有任何改动。","Cancelled. No changes."):
+        if(problem=="" && code==1) problem=Setup.LastResult();
+        outcome=code==0?"":code==-1?T("已取消，没有任何改动。","Cancelled. No changes."):
+            code==4?T("另一个窗口正在处理，请稍后重试。","Another operation is in progress. Try again shortly."):
             T("未完成，请核对当前状态。","Not completed. Check current status. ")+problem;
+        if(IsDisposed) return;
+        if(command=="--uninstall" && code==0 && !Preview) try { Background.Set(false); } catch(Exception) { }
+        if(home && code==0) page=0;
         Reload();
-        if(checks) { ReadChecks(); Draw(); }
     }
-    void Primary() {
-        if(state.Kind==Kind.Missing) Do("--install",T("安装完成。","Installed."));
-        else if(Newer) Do("--install",T("更新完成。","Updated."));
-        else if(state.Active) {
-            if(Ask(T("后台服务将退出并移除 Guard 的阻断规则，AI 应用可能直接联网。开机自启的选择保持不变。确定暂停？",
-                     "The service will exit and remove Guard rules. AI apps may connect directly. Your startup choice stays unchanged. Pause?")))
-                Do("--pause",T("已暂停。开机自启设置未变。","Paused. Startup setting unchanged."));
-        } else if(state.Kind==Kind.Paused || state.Kind==Kind.Manual)
-            Do("--resume",T("保护已启动。","Protection started."));
-        else Do("--repair",T("修复完成。","Repaired."));
+    // Shows what the window would look like. The installed protection is not touched.
+    void Act(string command) {
+        if(command=="--pause") acted=Kind.Paused;
+        else if(command=="--uninstall") acted=Kind.Missing;
+        else if(command=="--auto-on" || command=="--auto-off") {
+            actedStart=command=="--auto-on"?2:3;
+            if(!acted.HasValue) acted=state.Kind;
+        } else acted=Kind.Protected;
     }
-    void ToggleStartup() {
-        bool turnOff=state.Auto;
-        if(turnOff && !Ask(T("当前保护状态不变。重启后 Guard 不会自动启动，AI 应用可能直接联网。确定关闭开机自启？",
-             "Current protection stays as it is. After restart Guard will not start automatically and AI apps may connect directly. Turn off automatic startup?"))) return;
-        Do(turnOff?"--auto-off":"--auto-on",T("已更改开机自启，当前运行状态不变。","Startup preference saved. Current state unchanged."));
+    void Enable() {
+        if(Installed) Do("--resume",true);
+        else Do("--install",true);
     }
-    void Retire() {
-        if(Ask(T("将移除旧版的防火墙规则、计划任务和程序，由新版继续保护。",
-                 "Remove the previous edition with its firewall rules and scheduled tasks? The new edition keeps protecting.")))
-            Do("--retire-previous",T("旧版已停用。","The previous edition was retired."));
+    void Upgrade() { Do("--install",true); }
+    void Pause() {
+        if(Ask(T("暂停后，AI 应用可能直接联网。","AI apps may connect directly while paused. ")+
+               (state.Auto?T("下次开机会自动恢复保护。","Protection returns when Windows starts. "):
+                    T("下次开机也不会自动保护。","It will not return by itself when Windows starts. "))+
+               T("确定暂停？","Pause protection?")))
+            Do("--pause");
     }
-    void Remove() {
-        if(Ask(T("卸载后，AI 应用将不再受限，可能直接联网。确定卸载？",
-                 "After removal, AI applications may connect directly. Uninstall?")))
-            Do("--uninstall",T("已卸载。","Uninstalled."));
+    // The same program is already open: show that window instead of a second one. A newer
+    // package lies in another folder and still opens beside it.
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window,int how);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    static bool ShowOther() {
+        using(var me=Process.GetCurrentProcess())
+            foreach(var other in Process.GetProcessesByName(me.ProcessName)) using(other) try {
+                if(other.Id==me.Id || other.SessionId!=me.SessionId || other.MainWindowHandle==IntPtr.Zero ||
+                   other.MainWindowTitle!="AI-TUN-Guard "+Package.ToString(3) || // not one left open by an update
+                   !String.Equals(other.MainModule.FileName,me.MainModule.FileName,StringComparison.OrdinalIgnoreCase)) continue;
+                if(IsIconic(other.MainWindowHandle)) ShowWindow(other.MainWindowHandle,9);
+                return SetForegroundWindow(other.MainWindowHandle);
+            } catch(Exception) { } // it just closed, or belongs to an administrator
+        return false;
     }
     [STAThread]
     static int Main(string[] args) {
-        if(args.Length>0 && args[0].StartsWith("--")) return Setup.Run(args[0]);
+        bool watch=args.Length>0 && args[0]=="--watch";
+        if(!watch && args.Length>0 && args[0].StartsWith("--")) return Setup.Run(args[0]);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        if(watch) { Background.Run(); return 0; }
+        if(ShowOther()) return 0;
         Application.Run(new MainWindow());
         return 0;
     }

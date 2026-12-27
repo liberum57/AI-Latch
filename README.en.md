@@ -7,17 +7,21 @@
 > Checked automatically on disposable Windows machines, including the current official applications without an account. Long signed-in use, sleep and network changes are still being validated in daily use.
 
 - One native service starts with Windows by default. No window needs to stay open.
-- Protects whole installation folders, so updates and renamed helpers are covered before they first run.
+- Updates and renamed helpers inside protected folders are covered before they first run.
+- The development version adds separate package rules for Store Codex, ChatGPT Classic and Claude. A package-only match is shown in amber, pending traffic validation. Other editions retain folder protection.
+- The service rechecks registered locations when Windows reports an installer change. If a location disappears from discovery, its rules remain for at least one minute and until the folder is confirmed gone. A launch outside the protected folders can still precede registration or rule installation.
 - Uses the virtual adapter Clash already has. No change to Clash settings or scripts, no extra adapter, no routing change.
 - No driver, no second proxy core, no telemetry.
 
 **Requirements**: 64-bit Windows 11 24H2 or later, and Clash Verge Rev or another client with a Mihomo core, with Tun Mode on.
 
-**Use**: download `AI-TUN-Guard.exe` from [Releases](https://github.com/liberum57/AI-TUN-Guard/releases/latest), open it, choose Install. Once the window shows Protected, close it. If it shows Blocked, open Clash Verge and turn on Tun Mode. To upgrade, open the newer file and choose Update. Do not uninstall first. A version that does not start is rolled back.
+This guide describes the development version. Its changes have yet to be built or tested. See the [validation record](docs/VALIDATION.md) for earlier releases.
 
-**Daily use**. Search for AI-TUN-Guard in Start to check its status. Pause protection stops the service and removes its blocks, so AI apps may connect directly. Resume protection starts it again. Start with Windows independently controls the next boot. To keep the software installed but inactive, turn off automatic startup and pause protection. Killing the process does not remove the rules.
+**Use**. Download `AI-TUN-Guard.exe` from [Releases](https://github.com/liberum57/AI-TUN-Guard/releases/latest), open it, choose Install. Once the window shows Protection ready or Protected, close it. If it shows Protection unconfirmed, check the reason before using AI apps. If it shows Direct access blocked, open Clash Verge and turn on Tun Mode. To upgrade, open the newer file and choose Update. Do not uninstall first. If the new service fails to start, the installer attempts to restore the previous service and window. Check protection before using AI apps again.
 
-**Privacy**. Local check and the service work offline. In AI risk check, only Run check followed by confirmation contacts ipwho.is, chatgpt.com and claude.ai through the Mihomo adapter. These sites see the request IP. Results stay in memory. Windows language, regional settings and time zone are compared locally. Green means a match and red indicates a difference. Website routes can differ from desktop app routes. No account risk, IP reputation, DNS or WebRTC leak score is inferred.
+**Daily use**. Search for AI-TUN-Guard in Start to check its status. Pause protection stops the service and removes its blocks, so AI apps may connect directly. Turn on protection starts it again. Protect when Windows starts independently controls the next boot. To keep the software installed but inactive, turn off automatic startup and pause protection. Killing the process does not remove the rules. A green Protected beside an application means that it runs from a protected folder. ChatGPT and Codex are one application today and share one row. Alert me to protection issues is off by default. When enabled, a helper checks every five seconds and alerts only while an AI app is running and the same problem was seen twice in a row. Blocked and unconfirmed alerts each appear at most once in ten minutes. A possible direct connection is always reported. Open Guard shows the protection page without starting an online check.
+
+**Privacy**. Local check and the service work offline. AI risk check goes online only after Run check, and only through the Mihomo adapter. It contacts OpenAI or Anthropic, Cloudflare, Akamai, IPinfo and ipip.net. They see the exit IP of the route that Clash uses for them. For ipip.net, a site in China, that is usually the address of your own network. IPinfo is asked about the exit and DNS addresses. Results stay in memory. Windows language, regional settings and time zone are compared locally. Green means supported by evidence, amber a difference, red a refused region or an exit in mainland China, grey unknown. The answer covers this one request, not the route of the desktop apps, and is marked as out of date after 10 minutes or a network change. It proves neither account safety nor the absence of DNS or WebRTC leaks.
 
 **Repair or remove without the window** in an administrator terminal
 

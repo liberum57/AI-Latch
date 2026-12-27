@@ -17,10 +17,10 @@ import time
 import xml.etree.ElementTree as xml
 
 import Common
-from Common import case, shell
+from Common import case, expect, rules, shell
 from Core import prepare
 from Network import Upstream, core, protected
-from Product import APP, INSTALLED, guard
+from Product import APP, INSTALLED, guard, pid, status, until
 
 LOCAL, NPM = Path(os.environ["LOCALAPPDATA"]), Path(os.environ["APPDATA"]) / "npm"
 APPS = {  # name: folders, command
@@ -133,6 +133,8 @@ def decisions(since, extra):
             print("NET helper", helper[0], way, *what, flush=True)
             continue
         out[name][way] += 1
+        if "\\windowsapps\\openai." in data["Application"].lower():  # not the copies it keeps elsewhere
+            out[name]["package " + way] += 1
         if way == "refused":
             refused[(name, *what)] += 1
         if way == "direct":
@@ -172,6 +174,26 @@ def judge(label, out, needed, forbidden=("direct",)):
         case(f"{label}: {name}", check)
 
 
+def identity():
+    """The package rules on their own. Without the folder rules, only Store applications may stay offline."""
+    subprocess.run(["sc.exe", "stop", "AITunGuard"], check=True, timeout=20, capture_output=True)
+    until(lambda: pid() == 0, "service stop, so that it does not repair")
+    try:
+        expect(rules("folders") > 0, True)
+        expect((rules(), rules("packages")), (12, 12))
+        out = phase("package rules only", 20)
+    finally:
+        guard("resume")
+    until(lambda: status().get("state") == "waiting", "folder rules restored")
+    expect(rules() > 12, True)
+    # Without this, a refusal could still come from a folder rule.
+    case("package rules only: an application without a package connects directly",
+         lambda: expect(out["Antigravity"]["direct"] + out["Claude desktop"]["direct"] > 0, True))
+    for name in ("ChatGPT and Codex from the Store", "ChatGPT classic from the Store"):
+        case(f"package rules only, still refused: {name}",
+             lambda name=name: expect((out[name]["package refused"] > 0, out[name]["package direct"]), (True, 0)))
+
+
 def covered(name, folders):
     files = [str(file) for folder in folders for file in Path(folder).rglob("*.exe")]
     if not files:
@@ -195,6 +217,7 @@ def main():
 
     guard("install")
     judge("no Clash, only refusals", phase("no core", 20), "refused", ("direct", "proxy"))
+    case("package rules on their own", identity)
 
     node, token = Upstream(38657), secrets.token_hex(24)
     ways = "".join(f"\n  - PROCESS-PATH-REGEX,(?i).*{word}.*,LabNode" for word in ("anthropic", "openai", "antigravity"))

@@ -8,6 +8,7 @@ import random
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 
 import Common
@@ -76,6 +77,20 @@ def main():
             core = Common.core(token)
             replace_v6()  # takes a few seconds, in which the clients keep trying
 
+    def busy():
+        """Twice as many endless loops as processors."""
+        nonlocal core
+        loops = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(2 * os.cpu_count())]
+        try:
+            for turn in range(4):
+                crash(core)
+                time.sleep(chance.uniform(0, 3))
+                core = Common.core(token)
+                until(lambda: status().get("state") == "protected", f"protected under load, turn {turn + 1}", 60)
+        finally:
+            for loop in loops:
+                loop.kill()
+
     try:
         case("ready", protected, "core start to protected")
         with around_v6() as replace_v6:
@@ -91,6 +106,8 @@ def main():
             storm("adapter restarts while the core is gone", wire, network)
             case("after adapter restarts: protected", protected, "network to protected")
             case("after adapter restarts: proxy", retry, CLIENT)
+            storm("core killed 4 times while every processor is busy", wire, busy)
+            case("after the load: proxy", retry, CLIENT)
         case("every rule is in place", until, lambda: rules() == status().get("filters"), "all rules")
         sample("after everything")
         case("ordinary program still works", retry, CONTROL)

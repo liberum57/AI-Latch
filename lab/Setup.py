@@ -8,12 +8,13 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import time
 import urllib.request
 
 from Core import prepare, ROOT
-from Product import APP, CLIENT, INSTALLED, gone, guard, pid, retry, status, until
+from Product import APP, CLIENT, INSTALLED, breaking, gone, guard, pid, retry, status, until
 import Common
-from Common import case, expect, finish, rules, upstreams
+from Common import Wire, case, denied, expect, finish, rules, upstreams
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 PREVIOUS = Path(os.environ["ProgramFiles"]) / "AI-TUN-Guard"
@@ -68,14 +69,24 @@ def release_package():
     return path
 
 
+START = os.getenv("GUARD_UPGRADE_FROM", "")  # version to start with, empty for this one
+
+
+def earlier():
+    if START == "1.0.0":
+        return release_package()
+    return ROOT / "earlier" / "AI-TUN-Guard.exe" if START else None  # 1.1.0 is built from its own commit
+
+
 def update_button(same, published=False):
     """A newer package offers the update in its window, and one click performs it."""
-    until(lambda: "Uninstall" in buttons(same), "window of the installed version")
+    # Up to 1.1 the removal button was on the first page.
+    until(lambda: {"Settings", "Uninstall"} & set(buttons(same)), "window of the installed version")
     if any(text.startswith("Update to") for text in buttons(same)):
         raise RuntimeError("Offers an update to the same version")
     version, old = status()["version"], pid()
     if published:
-        expect(version, "1.0.0")
+        expect(version, START)
         version = Common.shell("([version](Get-Item .\\AI-TUN-Guard.exe).VersionInfo.FileVersion).ToString(3)")
     else:
         file = INSTALLED / "status.json"
@@ -86,10 +97,20 @@ def update_button(same, published=False):
         ctypes.WinDLL("user32").PostMessageW(wintypes.HWND(buttons(package)[f"Update to {version}"]), 0x00F5, 0, 0)
         until(lambda: pid() not in (0, old) and status().get("version") == version
               and status().get("state") == "protected", "click to updated", 60)
-        until(lambda: any("Updated." in text for text in buttons(package)), "message")
+        # Success has no message of its own: the offer goes away and the normal control returns.
+        until(lambda: "Pause protection" in buttons(package), "window after the update")
         expect(any(text.startswith("Update to") for text in buttons(package)), False)
     finally:
         package.kill()
+
+
+def failed_update():
+    """A package whose service cannot start. Window and service must both return."""
+    files = [INSTALLED / name for name in ("AI-TUN-Guard.exe", "AITunGuard.exe")]
+    before = [file.read_bytes() for file in files]
+    app("--install", ROOT / "broken" / "AI-TUN-Guard.exe", 1)
+    until(lambda: status().get("state") == "protected", "rollback to protected")
+    expect([file.read_bytes() == data for file, data in zip(files, before)], [True, True])
 
 
 def previous_rules():
@@ -116,8 +137,8 @@ def main():
     if CLIENT.name.lower() not in listed.lower():
         raise RuntimeError("The previous edition does not restrict the test client")
 
-    published = os.getenv("GUARD_UPGRADE_SMOKE") == "true"
-    case("install the package", app, "--install", release_package() if published else None)
+    published, old = bool(START), earlier()
+    case("install the package", app, "--install", old)
     case("registered in Windows", registered, True)
     case("previous edition untouched", lambda: expect(previous_rules(), before))
     case("no migration without a running proxy", app, "--retire-previous", None, 1)
@@ -133,13 +154,14 @@ def main():
         saved.mkdir()
         (saved / "config.json").write_text("{}")
         if published:
-            case("one-click upgrade from the published 1.0.0 with its window open", update_button, window, True)
+            case(f"one-click upgrade from {START} with its window open", update_button, window, True)
         else:
             case("upgrade with the window open", app, "--install")
         case("the copy kept by older versions is gone", lambda: expect(saved.exists(), False))
         case("after the upgrade: protected", until, lambda: status().get("state") == "protected", "upgrade to protected")
         if not published:
             case("a newer package updates with one click", update_button, window)
+        case("a failed update returns window and service", failed_update)
         case("after the update: proxy works", retry, CLIENT)
         case("retire the previous edition", app, "--retire-previous", installed)
         case("previous rules are gone", lambda: expect(previous_rules(), 0))
@@ -167,6 +189,71 @@ def main():
     finally:
         window.kill()
         core.terminate()
+        core.wait(timeout=10)
+    if published:
+        renewal(old)
+
+
+def renewal(old):
+    """Every rule has another key in this version, so all of them are replaced at once. Watched on the wire."""
+    wire, token, key = Wire(), secrets.token_hex(24), KEY.replace("AITunGuard", "GuardCustom")
+    custom = Path("C:/GuardCustom/Antigravity") / CLIENT.name
+    custom.parent.mkdir(parents=True)
+    shutil.copyfile(CLIENT, custom)
+    core = Common.core(token)
+
+    def fresh():
+        app("--uninstall", INSTALLED / "AI-TUN-Guard.exe")
+        app("--install", old)
+        until(lambda: status().get("state") == "protected", f"{START} protected", 40)
+
+    def replace():
+        """The proxy dies in the middle of it."""
+        with subprocess.Popen([str(ROOT / "AI-TUN-Guard.exe"), "--install"]) as setup:
+            time.sleep(0.7)
+            core.kill()
+            core.wait(timeout=10)
+            expect(setup.wait(timeout=120), 0)
+
+    try:
+        app("--install", old)
+        until(lambda: status().get("state") == "protected", f"{START} protected", 40)
+        before = status()["filters"]
+        for value, data in (("DisplayName", "Antigravity"), ("InstallLocation", str(custom.parent))):
+            subprocess.run(["reg", "add", key, "/v", value, "/d", data, "/f"], check=True, capture_output=True, timeout=10)
+        until(lambda: status().get("filters", 0) > before, f"{START} covers the folder", 75)
+        # From here on only the old rules know this folder, as after its user signed out.
+        subprocess.run(["sc.exe", "stop", "AITunGuard"], check=True, timeout=20, capture_output=True)
+        until(lambda: pid() == 0, "old service stopped")
+        subprocess.run(["reg", "delete", key, "/f"], check=True, capture_output=True, timeout=10)
+        breaking(f"upgrade from {START}", wire, lambda: app("--install"))
+        case("upgraded: protected", until, lambda: status().get("state") == "protected", "upgrade to protected")
+        case("upgraded: no old rule is left", lambda: expect(rules(), status()["filters"]))
+        case("upgraded: proxy", retry, CLIENT)
+        case("upgraded: physical address refused", denied, wire, CLIENT, "tcp-bound")
+        case("upgraded: a folder known only to the old rules", denied, wire, custom, "tcp-bound")
+
+        fresh()
+        breaking(f"upgrade from {START} while the proxy dies", wire, replace)
+        case("upgraded without a proxy: waiting", until, lambda: status().get("state") == "waiting", "upgrade to waiting")
+        case("upgraded without a proxy: offline", denied, wire, CLIENT)
+        core = Common.core(token)
+        case("proxy back: protected", until, lambda: status().get("state") == "protected", "proxy to protected", 40)
+
+        if START != "1.0.0":  # had no such choices
+            fresh()
+            app("--auto-off", INSTALLED / "AI-TUN-Guard.exe")
+            app("--pause", INSTALLED / "AI-TUN-Guard.exe")
+            app("--install")
+            case("upgrade keeps a pause and manual startup", lambda: expect(
+                (status()["state"], rules(), pid(), Common.shell("(Get-Service AITunGuard).StartType")), ("paused", 0, 0, "Manual")))
+            app("--resume")
+            case("resumed: protected", until, lambda: status().get("state") == "protected", "resume")
+            case("resumed: proxy", retry, CLIENT)
+        app("--uninstall", INSTALLED / "AI-TUN-Guard.exe")
+        case("removed again: no rules", lambda: expect(rules(), 0))
+    finally:
+        core.kill()
         core.wait(timeout=10)
 
 

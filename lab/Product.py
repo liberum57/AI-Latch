@@ -143,6 +143,13 @@ def flows(name, exe):
             case(f"{name}: {kind} v{family} through the proxy", Plain.check, exe, family, kind)
 
 
+def package_rules(per_family):
+    report = status()
+    expect(report["familyError"], 0)
+    expect(set(report["families"]), {"OpenAI.Codex_2p2nqsd0c76g0", "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0", "Claude_pzs8sxrjxfjjc"})
+    expect(rules("packages"), 3 * per_family)
+
+
 def controls(wire):
     def verify(enabled, active):
         start = shell("(Get-Service AITunGuard).StartType.ToString()")
@@ -199,6 +206,7 @@ def main():
 
     guard("install")
     case("waits without a proxy core", until, lambda: status().get("state") == "waiting", "first install")
+    case("independent package blocks without a tunnel", package_rules, 4)
     LATER.parent.mkdir(parents=True)
     shutil.copyfile("GuardTestClient.exe", LATER)  # its rule exists before the file does
     for label, exe in (("application", CLIENT), ("later version with a new name", LATER)):
@@ -218,6 +226,7 @@ def main():
             raise RuntimeError("The adapter never became ready")  # everything below depends on it
         # The core creates the adapter about two seconds before it accepts traffic.
         case("first connection after the core start", retry, CLIENT)
+        case("independent package blocks with a tunnel", package_rules, 6)
         flows("application", CLIENT)
         flows("ordinary program", CONTROL)
         case("later version with a new name", Plain.check, LATER, "4", "tcp")
