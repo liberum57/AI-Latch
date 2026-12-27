@@ -211,7 +211,9 @@ sealed partial class MainWindow : Form, IZoom {
     }
     int Exposed { get { return state.Active?Array.IndexOf(coverage,Cover.Outside):-1; } }
     int PackageOnly { get { return Array.IndexOf(coverage,Cover.PackageOnly); } }
-    bool Uncertain { get { return state.Active && (state.Limited || state.FamilyProblem || PackageOnly>=0 ||
+    bool NoRoute { get { return state.Kind==Kind.Protected && state.Observed.HasValue &&
+        (state.Observed==false || !Idle && route==null); } }
+    bool Uncertain { get { return state.Active && (state.Degraded || NoRoute || state.Limited || state.FamilyProblem || PackageOnly>=0 ||
         state.Gap || Array.IndexOf(coverage,Cover.Unknown)>=0 ||
         state.Kind==Kind.Protected && adapterCount!=1 && adapterCount!=0); } }
     // Three words for the user: protected, offline, needs attention. Off and checking are neither.
@@ -235,6 +237,7 @@ sealed partial class MainWindow : Form, IZoom {
         if(!adapterCount.HasValue) return T("暂时无法读取网卡状态","Adapter status unavailable");
         if(adapterCount>1) return T("检测到多块 Clash 虚拟网卡，请只保留一块开启","Multiple Clash adapters. Keep only one active");
         if(adapterCount==0) return T("请打开 Clash 的 Tun Mode（虚拟网卡模式）","Turn on Tun Mode in Clash");
+        if(state.Direct && state.Observed==false) return T("未确认已退出直连，暂时保持断网","Waiting for Clash to confirm a non-direct mode");
         if(state.Direct) return T("Clash 正在直连，请切回 Rule（规则）模式","Clash is direct. Switch it back to Rule mode");
         return T("正在等待服务确认网卡状态","Waiting for the service to confirm the adapter");
     }
@@ -249,10 +252,11 @@ sealed partial class MainWindow : Form, IZoom {
         try {
             int? count=adapterCount;
             Route way=null;
+            bool inspect=state.Kind==Kind.Protected;
             var now=await Task.Run(()=> {
                 if(adapters) count=ExitCheck.AdapterCount();
                 var files=Programs.Files();
-                way=Route.Read(files!=null && Array.Exists(files,x=>x.Count>0));
+                if(inspect && files!=null && Array.Exists(files,x=>x.Count>0)) way=Route.Read();
                 return files;
             });
             if(IsDisposed || Disposing) return;

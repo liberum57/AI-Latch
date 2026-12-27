@@ -17,7 +17,42 @@ SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;
 volatile LONG rescan=0; // 1: session or power change, 2: release profile handles on logoff
-constexpr DWORD RefreshStartup=128;
+constexpr DWORD RefreshStartup=128,PrepareImage=129;
+volatile LONG requested=0;
+// This volatile key is below the administrator-controlled service. One serialized
+// maintenance command, no installed path list, and no persistent request file.
+constexpr wchar_t RequestKey[]=LR"(SYSTEM\CurrentControlSet\Services\AILatch\Prepare)";
+struct Request {
+    HKEY key=nullptr;
+    DWORD result=ERROR_GEN_FAILURE;
+    bool sender=false;
+    Request()=default;
+    Request(const Request&)=delete;
+    Request &operator=(const Request&)=delete;
+    ~Request() {
+        if(!key) return;
+        if(sender) RegDeleteKeyW(HKEY_LOCAL_MACHINE,RequestKey);
+        else RegSetValueExW(key,L"Result",0,REG_DWORD,reinterpret_cast<const BYTE*>(&result),sizeof result);
+        RegCloseKey(key);
+    }
+    void receive(std::vector<catalog::Span> &spans,bool &grown) {
+        if(!InterlockedExchange(&requested,0)) return;
+        if(RegOpenKeyExW(HKEY_LOCAL_MACHINE,RequestKey,0,KEY_QUERY_VALUE|KEY_SET_VALUE,&key)) return;
+        std::vector<wchar_t> path(32768);
+        DWORD bytes=static_cast<DWORD>(path.size()*sizeof(wchar_t));
+        if(RegGetValueW(key,nullptr,L"Image",RRF_RT_REG_SZ,nullptr,path.data(),&bytes)) return;
+        const auto file=catalog::lower(path.data());
+        const int app=catalog::named(file.substr(file.find_last_of(L'\\')+1));
+        if(app<0 || !catalog::acceptable(file,false)) { result=ERROR_INVALID_NAME; return; }
+        if(catalog::find(spans,file)<0) {
+            if(spans.size()>=catalog::DiscoveryLimit) { result=ERROR_TOO_MANY_NAMES; return; }
+            spans.push_back(catalog::image(app,file));
+            std::sort(spans.begin(),spans.end());
+            grown=true;
+        }
+        result=ERROR_IO_PENDING;
+    }
+};
 
 // Only an explicit manual start setting opts out of persistent filters.
 bool automatic(const wchar_t *name=Service) {
@@ -183,6 +218,7 @@ public:
     }
     // One idempotent pass. Rules that are already right stay, so open connections survive.
     void pass() {
+        Request request;
         try {
             if(!engine) { engine.reset(new filters::Engine); nextSubscribe=0; }
             subscribe(GetTickCount64());
@@ -216,6 +252,7 @@ public:
             const UINT64 there=tunnel::find();
             glance(there!=adapter);
             adapter=there;
+            request.receive(spans,grown);
             rescanned|=grown;
             grown=false;
             if(rescanned) tally();
@@ -243,6 +280,7 @@ public:
             report.problem=std::string(e.what())+" "+std::to_string(e.code);
         }
         told=publish(report);
+        if(request.result==ERROR_IO_PENDING) request.result=healthy()?ERROR_SUCCESS:ERROR_GEN_FAILURE;
     }
     bool healthy() const { return told && report.problem.empty(); }
     // A report must never outlive the process it describes.
@@ -261,6 +299,7 @@ void report(DWORD state,DWORD error=NO_ERROR) {
 }
 DWORD WINAPI control(DWORD code,DWORD eventType,void*,void*) {
     if(code==SERVICE_CONTROL_STOP || code==SERVICE_CONTROL_SHUTDOWN) InterlockedExchange(&stopping,1);
+    else if(code==PrepareImage) InterlockedExchange(&requested,1);
     else if(code==SERVICE_CONTROL_INTERROGATE) return NO_ERROR;
     else if(code==SERVICE_CONTROL_SESSIONCHANGE && eventType==WTS_SESSION_LOGOFF) InterlockedExchange(&rescan,2);
     else if(code==SERVICE_CONTROL_POWEREVENT || code==SERVICE_CONTROL_SESSIONCHANGE) InterlockedCompareExchange(&rescan,1,0);
@@ -552,6 +591,46 @@ void install(bool repair) {
     former.h=nullptr;
     try { withdraw(manager,Former); tidy(Former,L"AI-TUN-Guard"); } catch(const filters::Failure&) {}
 }
+// Prepare a supported portable image before its first launch. Never start the file.
+// The worker acknowledges only after a committed transaction and a current report.
+void prepare(const wchar_t *path) {
+    Handle manager(OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT));
+    last(manager.h!=nullptr,"service manager");
+    Handle service(OpenServiceW(manager,Service,SERVICE_USER_DEFINED_CONTROL|SERVICE_QUERY_STATUS));
+    last(service.h!=nullptr,"open service");
+    const std::wstring input(path);
+    if(input.size()<4 || input[1]!=L':' || input[2]!=L'\\' || GetDriveTypeW(input.substr(0,3).c_str())!=DRIVE_FIXED)
+        throw filters::Failure("absolute local file required",ERROR_INVALID_NAME);
+    struct File { HANDLE h; ~File() { if(h!=INVALID_HANDLE_VALUE) CloseHandle(h); } };
+    File held{CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr)};
+    last(held.h!=INVALID_HANDLE_VALUE,"open image");
+    std::vector<wchar_t> buffer(32768);
+    DWORD n=GetFinalPathNameByHandleW(held.h,buffer.data(),static_cast<DWORD>(buffer.size()),VOLUME_NAME_NT);
+    if(!n || n>=buffer.size()) throw filters::Failure("resolve image",ERROR_INVALID_NAME);
+    const auto file=catalog::lower(buffer.data());
+    if(!catalog::acceptable(file,false) || !catalog::starts(file,L"\\device\\harddiskvolume") ||
+       catalog::named(file.substr(file.find_last_of(L'\\')+1))<0)
+        throw filters::Failure("unsupported image",ERROR_INVALID_NAME);
+    Request request;
+    request.sender=true;
+    RegDeleteKeyW(HKEY_LOCAL_MACHINE,RequestKey); // a sender may have exited unexpectedly
+    filters::require(RegCreateKeyExW(HKEY_LOCAL_MACHINE,RequestKey,0,nullptr,REG_OPTION_VOLATILE,
+                     KEY_QUERY_VALUE|KEY_SET_VALUE,nullptr,&request.key,nullptr),"prepare request");
+    filters::require(RegSetValueExW(request.key,L"Image",0,REG_SZ,reinterpret_cast<const BYTE*>(file.c_str()),
+                     static_cast<DWORD>((file.size()+1)*sizeof(wchar_t))),"prepare image");
+    SERVICE_STATUS status={};
+    last(ControlService(service,PrepareImage,&status)!=0,"request protection");
+    for(int i=0;i<150;++i) {
+        DWORD result=0,size=sizeof result;
+        if(!RegGetValueW(request.key,nullptr,L"Result",RRF_RT_REG_DWORD,nullptr,&result,&size)) {
+            filters::require(result,"confirm protection");
+            return;
+        }
+        Sleep(100);
+    }
+    throw filters::Failure("confirmation timeout",ERROR_TIMEOUT);
+}
+
 // Read only. Counts per application, and whether one given program is covered.
 int plan(int programs,wchar_t **program) {
     auto spans=catalog::discover();
@@ -582,6 +661,7 @@ int wmain(int argc,wchar_t **argv) {
             HANDLE lock=CreateMutexW(nullptr,TRUE,name);
             if(!lock || GetLastError()==ERROR_ALREADY_EXISTS) throw filters::Failure("maintenance busy",ERROR_BUSY);
         }
+        if(command==L"prepare" && argc==3) { prepare(argv[2]); puts("File covered."); return 0; }
         if(command==L"install" || command==L"repair") { install(command==L"repair"); puts("Installed."); return 0; }
         if(command==L"pause" || command==L"resume" || command==L"auto-on" || command==L"auto-off") {
             manage(command);
@@ -592,6 +672,6 @@ int wmain(int argc,wchar_t **argv) {
         fprintf(stderr,"Failed: %s (%lu)\n",e.what(),e.code);
         return 1;
     }
-    puts("Usage: AILatch.exe install | repair | pause | resume | auto-on | auto-off | uninstall | plan [program ...]");
+    puts("Usage: AILatch.exe install | repair | pause | resume | auto-on | auto-off | uninstall | prepare <program> | plan [program ...]");
     return 2;
 }

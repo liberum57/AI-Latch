@@ -19,6 +19,9 @@ class State {
     public DateTime Changed;
     public bool Running,Limited,Modern;
     public bool Direct; // Clash sends everything out directly, so the service keeps the applications offline
+    public bool? Observed; // null for a previous service
+    public bool Incomplete,NotificationsMissing;
+    public bool Degraded { get { return Incomplete || NotificationsMissing || Kind==Kind.Protected && Observed==false; } }
     public bool Former; // installed under the name used before, AI-TUN-Guard
     public int Unassigned;
     public uint FamilyError;
@@ -41,7 +44,8 @@ class State {
            FamilyError!=other.FamilyError || (Families==null)!=(other.Families==null) ||
            Families!=null && !Families.SetEquals(other.Families) ||
            ranges!=other.ranges || Filters!=other.Filters || Repairs!=other.Repairs ||
-           Direct!=other.Direct || Changed!=other.Changed || Apps.Length!=other.Apps.Length) return false;
+           Observed!=other.Observed || Incomplete!=other.Incomplete || NotificationsMissing!=other.NotificationsMissing ||
+            Direct!=other.Direct || Changed!=other.Changed || Apps.Length!=other.Apps.Length) return false;
         for(int i=0;i<Apps.Length;i++) if(Apps[i]!=other.Apps[i]) return false;
         return true;
     }
@@ -143,6 +147,11 @@ class State {
             if(s.Active) {
                 if(s.Apps.Length!=4 || !String.IsNullOrEmpty(s.Problem)) throw new InvalidDataException();
                 object extra,limited,direct,ports;
+                if(d.ContainsKey("observed") || d.ContainsKey("watching") || d.ContainsKey("incomplete")) {
+                    s.Observed=(bool)d["observed"];
+                    s.Incomplete=(bool)d["incomplete"];
+                    s.NotificationsMissing=!(bool)d["watching"];
+                }
                 if(d.TryGetValue("direct",out direct)) s.Direct=(bool)direct;
                 int closed=d.TryGetValue("ports",out ports)?(int)ports:0; // local ports of Clash, closed meanwhile
                 if(closed<0 || closed>3 || !s.Direct && closed>0 || s.Direct && s.Kind==Kind.Protected) throw new InvalidDataException();

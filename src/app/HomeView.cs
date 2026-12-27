@@ -62,6 +62,9 @@ sealed partial class MainWindow {
                 "Previous rules kept. Newly installed apps may not be covered until the next successful scan."):
                 running==null?T("暂时无法读取运行中的应用，将自动重试。","Cannot read running apps. AI Latch will retry."):
                 on && adapterCount!=1?AdapterHint(true):
+                state.Incomplete?T("运行程序扫描未完成或已达范围上限。请先核对应用位置。","App scan incomplete or limit reached. Check the app locations."):
+                state.NotificationsMissing?T("系统变更通知暂不可用。服务正定期复核并重试订阅。","Change notifications unavailable. The service is checking periodically and retrying."):
+                NoRoute?T("本机规则已就绪，暂时无法核实 Clash 的出口。请检查模式和分流规则。","Local rules are ready. Clash routing is unverified. Check the mode and rules."):
                 state.FamilyProblem?T("应用身份规则未能启用，目录保护仍在。更换安装位置后请核对应用列表。",
                     "Package rules unavailable. Folder rules remain active. Check the list after moving an app."):
                 state.Gap?T("部分应用缺少可确认的目录规则。请查看下方列表。","Some app rules could not be confirmed. Review the list below."):
@@ -75,7 +78,8 @@ sealed partial class MainWindow {
                 T("已核对运行中的应用。Clash 断开时，受保护应用将停止联网。","Running apps checked. Protected apps go offline if Clash stops.");
         } else if(cut) {
             title=T("AI 已断网","AI apps are offline");
-            about=halted?T("Clash 正在直连，已让 AI 应用停网。\n在 Clash 切回 Rule（规则）模式后，几秒内自动恢复。","Clash sends everything out directly, so AI apps are kept offline. Switch Clash back to Rule mode and they return within seconds."):
+            about=halted && state.Observed==false?T("上次确认 Clash 正在直连。等待重新确认期间，AI 应用保持断网。","Clash was last seen in Direct mode. Apps stay offline pending confirmation."):
+                halted?T("Clash 正在直连，已让 AI 应用停网。\n在 Clash 切回 Rule（规则）模式后，几秒内自动恢复。","Clash sends everything out directly, so AI apps are kept offline. Switch Clash back to Rule mode and they return within seconds."):
                 T("没有可用的 Clash 虚拟网卡，AI 应用不会改走直连。\n","No usable Clash adapter, so nothing connects directly. ")+AdapterHint(true);
         } else if(fault) {
             title=T("需要处理","Needs attention");
@@ -136,7 +140,7 @@ sealed partial class MainWindow {
             bool ready=state.Active && state.Apps[i]>0,closed=cover==Cover.Closed;
             bool direct=straight>=0 && !closed && route.Direct(i);
             bool wrong=!state.Active?!Off:cover==Cover.Outside || direct || cover==Cover.Unknown || cover==Cover.PackageOnly ||
-                state.Limited || closed && !ready || on && adapterCount!=1;
+                state.Limited || !closed && (state.Degraded || NoRoute) || closed && !ready || on && adapterCount!=1;
             string word=busy?T("正在处理","Working"):Checking?T("正在检查","Checking"):Off?T("未开启","Off"):
                 wrong?T("需要处理","Needs attention"):closed?T("未运行","Not running"):cut?T("已断网","Offline"):T("保护中","Protected");
             // The line below the name says why.
@@ -147,6 +151,8 @@ sealed partial class MainWindow {
                 cover==Cover.PackageOnly?T("安装位置尚未确认，请先暂停使用","Its folder is not confirmed yet. Pause use"):
                 cover==Cover.Unknown?T("程序位置无法核实，请先暂停使用","Its folder could not be verified. Pause use"):
                 state.Limited?T("安装位置未能完整扫描","Folders were not fully scanned"):
+                !closed && NoRoute?T("规则已就绪，出口未核实","Rules ready, routing unverified"):
+                !closed && state.Degraded?T("保护状态待复核","Protection needs verification"):
                 closed && !ready?T("没有可用的保护规则","No rules for this app"):
                 on && adapterCount!=1?T("虚拟网卡状态未知","Adapter state unknown"):
                 closed?T("规则已就绪，打开后自动保护","Rules ready for when it opens"):T("正在运行","Running");

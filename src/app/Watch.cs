@@ -43,7 +43,7 @@ static class Programs {
         if(!state.Active) return state.Kind==Kind.Fault || state.Kind==Kind.Stopped?Alert.Unconfirmed:Alert.Off;
         if(cover==Cover.Outside) return Alert.Outside;
         if(cover==Cover.Unknown || cover==Cover.PackageOnly || state.Limited) return Alert.Unconfirmed;
-        return state.Kind==Kind.Waiting?Alert.Blocked:direct?Alert.Direct:Alert.None;
+        return state.Kind==Kind.Waiting?Alert.Blocked:direct?Alert.Direct:state.Degraded?Alert.Unconfirmed:Alert.None;
     }
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(int access,bool inherit,int id);
@@ -144,7 +144,11 @@ sealed class Incident {
     readonly DateTime[] until=new DateTime[6]; // by Alert
     int shown=-1,seen=-1;
     Alert last,next;
-    public Step Next(int index,Alert problem,DateTime now) {
+    Route prior;
+    public Step Next(int index,Alert problem,DateTime now,Route sample=null) {
+        // A previously cached observation does not confirm a second sighting.
+        if(problem==Alert.Direct && sample!=null && Object.ReferenceEquals(prior,sample)) return Step.Keep;
+        prior=problem==Alert.Direct?sample:null;
         if(problem==Alert.None) {
             bool open=last!=Alert.None;
             shown=seen=-1; last=next=Alert.None;
@@ -202,7 +206,7 @@ static class Invite {
     public static void Again() { if(Setup.Preview) done=false; }
     // Only behind confirmed protection. A problem is reported instead, and comes first.
     public static bool Fits(State state,HashSet<RunningFile> files) {
-        return state.Kind==Kind.Protected && Programs.Coverage(state,files)==Cover.Inside && !state.Limited;
+        return state.Kind==Kind.Protected && Programs.Coverage(state,files)==Cover.Inside && !state.Limited && !state.Degraded;
     }
 }
 
@@ -211,7 +215,7 @@ enum Mood { Wait, Good, Bad }
 static class Tray {
     public static Mood Of(State state,Alert problem) {
         if(state.Kind==Kind.Starting) return Mood.Wait;
-        return state.Kind==Kind.Protected && problem==Alert.None && !state.Limited && !state.FamilyProblem && !state.Gap?Mood.Good:Mood.Bad;
+        return state.Kind==Kind.Protected && problem==Alert.None && !state.Degraded && !state.Limited && !state.FamilyProblem && !state.Gap?Mood.Good:Mood.Bad;
     }
     public static string Word(State state,Alert problem,bool zh) {
         var mood=Of(state,problem);
@@ -219,6 +223,8 @@ static class Tray {
         if(mood==Mood.Wait) return zh?"正在检查":"Checking";
         if(state.Active && problem==Alert.Outside) return zh?"需要处理，有应用不在保护范围":"Needs attention, app not covered";
         if(state.Active && problem==Alert.Direct) return zh?"需要处理，Clash 正在直连":"Needs attention, Clash is direct";
+        if(state.Kind==Kind.Waiting && state.Direct && state.Observed==false) return zh?"已断网，等待确认模式":"Offline, waiting for mode confirmation";
+        if(state.Kind==Kind.Protected && state.Observed==false) return zh?"规则已就绪，出口未核实":"Rules ready, routing unverified";
         if(state.Kind==Kind.Waiting && state.Direct) return zh?"AI 已断网，Clash 正在直连":"AI apps offline, Clash is direct";
         if(state.Kind==Kind.Waiting) return zh?"AI 已断网，Clash 未就绪":"AI apps offline, Clash not ready";
         if(state.Active) return zh?"需要处理，请打开查看":"Needs attention, open to see why";
@@ -268,24 +274,31 @@ sealed class Watcher : IDisposable {
         try {
             bool[] windows=null;
             Route route=null;
+            var report=state();
             var files=await Task.Run(()=> {
                 if(Invite.Due) windows=new bool[Programs.Count];
                 var now=Programs.Files(windows);
-                route=Route.Read(now!=null && Array.Exists(now,x=>x.Count>0));
+                if(report.Kind==Kind.Protected && now!=null && Array.Exists(now,x=>x.Count>0)) route=Route.Read();
                 return now;
             });
-            if(disposed || files==null) return;
+            if(disposed) return;
+            if(files==null) {
+                if(Seen!=null) Seen(report,Alert.Unconfirmed);
+                incident.Next(-1,Alert.None,DateTime.UtcNow);
+                return;
+            }
             int index=-1;
             Alert problem=Alert.None;
-            var report=state();
             for(int i=0;i<files.Length;i++) {
                 if(files[i].Count==0) continue;
                 var next=Programs.Problem(report,Programs.Coverage(report,files[i]),route!=null && route.Direct(i));
+                if(next==Alert.None && report.Kind==Kind.Protected && report.Observed.HasValue && route==null)
+                    next=Alert.Unconfirmed;
                 if((int)next>(int)problem) { index=i; problem=next; }
             }
             // Direct mode is worth a red icon even before an application is opened.
             if(Seen!=null) Seen(report,problem==Alert.None && report.Kind==Kind.Protected && route!=null && route.All?Alert.Direct:problem);
-            var step=incident.Next(index,problem,DateTime.UtcNow);
+            var step=incident.Next(index,problem,DateTime.UtcNow,route);
             int first=windows==null?-1:opening.Next(windows,i=>step==Incident.Step.Keep && problem==Alert.None &&
                 reminder==null && Invite.Fits(report,files[i]));
             if(step==Incident.Step.Keep) {
@@ -483,7 +496,7 @@ sealed class Background : ApplicationContext {
         menu.MenuItems.Add(zh?"打开 AI Latch":"Open AI Latch",(s,e)=>Open(-1));
         menu.MenuItems.Add(zh?"关闭图标和提醒":"Turn off icon and reminders",(s,e)=> { Choose(false); Tick(); });
         watcher.Seen+=Paint;
-        Paint(State.Read(),Alert.None);
+        Paint(State.Read(),Alert.Unconfirmed);
         tray.ContextMenu=menu;
         tray.MouseClick+=(s,e)=> { if(e.Button==MouseButtons.Left) Open(-1); };
         timer.Tick+=(s,e)=>Tick();

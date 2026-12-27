@@ -55,6 +55,7 @@ class Client {
         throw new InvalidOperationException("No physical address");
     }
     static int Main(string[] args) {
+        if(args[0]=="hold") { Console.ReadLine(); return 0; }
         if(args[0]=="plain") {
             // udpto never calls connect. *-bound and *-tunnel pick the source address first.
             bool udp=args[1].StartsWith("udp"), to=args[1]=="udpto";
@@ -87,8 +88,10 @@ class Client {
         if(args[0]=="storm") {
             // Many attempts from one process. Refusals must stay cheap.
             int ok=0,refused=0,other=0,count=int.Parse(args[3]);
+            var samples=new long[count];
             var clock=System.Diagnostics.Stopwatch.StartNew();
             System.Threading.Tasks.Parallel.For(0,count,new System.Threading.Tasks.ParallelOptions{MaxDegreeOfParallelism=64},_=>{
+                long started=clock.ElapsedTicks;
                 using(var c=new TcpClient(AddressFamily.InterNetwork)) {
                     c.ReceiveTimeout=c.SendTimeout=8000;
                     try {
@@ -101,8 +104,12 @@ class Client {
                         else System.Threading.Interlocked.Increment(ref other);
                     } catch(System.IO.IOException) { System.Threading.Interlocked.Increment(ref other); }
                 }
+                samples[_]=(clock.ElapsedTicks-started)*1000000/System.Diagnostics.Stopwatch.Frequency;
             });
-            Console.WriteLine("ok {0} refused {1} other {2} ms {3}",ok,refused,other,clock.ElapsedMilliseconds);
+            clock.Stop();
+            Array.Sort(samples);
+            Console.WriteLine("ok {0} refused {1} other {2} ms {3} p95_us {4} p99_us {5}",ok,refused,other,clock.ElapsedMilliseconds,
+                samples[(count*95-1)/100],samples[(count*99-1)/100]);
             return 0;
         }
         if(args[0]=="talk") return Talk(args[1],int.Parse(args[2]));

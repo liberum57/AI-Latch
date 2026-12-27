@@ -35,6 +35,15 @@ static class AppTests {
         string data=start+Stamp(Folder)+Stamp(@"\device\harddiskvolume3\apps\antigravity")+"\"}";
         var state=State.Parse(live,2,data);
         Check(state.Kind==Kind.Protected && state.Ranges.Count==2,"report with ranges");
+        string single=Folder+"claude.exe";
+        var exact=State.Parse(live,2,data.Replace(Stamp(Folder),Stamp(single+"\0")));
+        Check(exact.Covers(single)==true && exact.Covers(single+".helper.exe")==false,"single image includes the terminator");
+        string details=data.Replace("\"interval\":60","\"interval\":60,\"observed\":false,\"watching\":true,\"incomplete\":false");
+        var unavailable=State.Parse(live,2,details);
+        Check(unavailable.Degraded && unavailable.Observed==false && !state.SameAs(unavailable),"core not observed");
+        Check(State.Parse(live,2,details.Replace("\"watching\":true","\"watching\":false")).NotificationsMissing,"subscription failure");
+        Check(State.Parse(live,2,details.Replace("\"incomplete\":false","\"incomplete\":true")).Incomplete,"incomplete scan");
+        Check(State.Parse(live,2,details.Replace("\"watching\":true,","")).Kind==Kind.Fault,"partial evidence report");
         const string family="Claude_pzs8sxrjxfjjc";
         string identity=data.Replace("\"filters\":12","\"filters\":30").Replace("\"interval\":60",
             "\"interval\":60,\"families\":[\"OpenAI.Codex_2p2nqsd0c76g0\",\"OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0\",\""+family+"\"],\"familyError\":0");
@@ -89,6 +98,14 @@ static class AppTests {
             !way("claude.exe","notanthropic.com","DIRECT").Direct(1) && !way("chrome.exe","claude.ai","DIRECT").Direct(1),"normal connections");
         Check(Route.Parse(rule.Replace("rule","direct"),null).Direct(3) && !Route.Parse(rule,"{\"connections\":null}").Direct(0) &&
             Route.Parse(rule.Replace("true","false"),null)==null,"modes of Clash");
+        var directSample=way("claude.exe","api.anthropic.com","DIRECT");
+        Check(!directSample.CanCache && way("claude.exe","api.anthropic.com","Node").CanCache,"only normal answers cached");
+        var eventLog=new Incident();
+        var time=DateTime.UtcNow;
+        Check(eventLog.Next(1,Alert.Direct,time,directSample)==Incident.Step.Keep &&
+            eventLog.Next(1,Alert.Direct,time.AddSeconds(5),directSample)==Incident.Step.Keep &&
+            eventLog.Next(1,Alert.Direct,time.AddSeconds(10),way("claude.exe","api.anthropic.com","DIRECT"))==Incident.Step.Show,"independent evidence");
+        Check(Route.Parse(rule,"{}")==null && Route.Parse(rule.Replace("rule","unknown"),null)==null,"missing route details");
         Check(Route.Same(null,null) && !Route.Same(null,Route.Parse(rule,null)) && Route.Same(Route.Parse(rule,null),Route.Parse(rule,null)),"same route");
         Check(State.Parse(live,2,Data,9999).Kind==Kind.Protected,"version 1.1 does not confirm");
         Check(State.Parse(live,2,start+Stamp(Folder)+"\"}").Kind==Kind.Fault,"ranges do not add up");
@@ -136,6 +153,9 @@ static class AppTests {
         Check(Tray.Of(good,Alert.None)==Mood.Good && Tray.Of(good,Alert.Unconfirmed)==Mood.Bad && Tray.Of(good,Alert.Outside)==Mood.Bad && Tray.Of(good,Alert.Direct)==Mood.Bad,"icon follows the applications");
         Check(Tray.Of(Sample("waiting"),Alert.None)==Mood.Bad && Tray.Of(Sample("paused"),Alert.None)==Mood.Bad &&
             Tray.Of(new State { Kind=Kind.Starting },Alert.None)==Mood.Wait,"icon follows the service");
+        good.Observed=false;
+        Check(Tray.Of(good,Alert.None)==Mood.Bad && Programs.Problem(good,Cover.Inside)==Alert.Unconfirmed,"no green on unknown");
+        good.Observed=true;
         good.FamilyError=50;
         Check(!good.FamilyProblem && Tray.Of(good,Alert.None)==Mood.Good,"no package rules before Windows 11 24H2");
         good.FamilyError=5;

@@ -76,17 +76,68 @@ def closed(exe, port):
         raise RuntimeError(f"Local port not closed: {done.returncode}")
 
 
-def unlisted():
+def prepared(wire):
+    image = ROOT / "Portable" / "codex.exe"
+    image.parent.mkdir()
+    similar = image.with_name("codex.exe.helper.exe")
+    for path in (image, similar):
+        shutil.copyfile(CONTROL, path)
+    guard("prepare", image)
+    denied(wire, image)
+    wire.expect(similar, True)
+    guard("repair")
+    denied(wire, image)
+    wire.expect(similar, True)
+    if subprocess.run([str(ROOT / "AILatch.exe"), "prepare", str(similar)], timeout=20).returncode == 0:
+        raise RuntimeError("Accepted an unrelated program")
+
+
+def unlisted(wire):
     copy = ROOT / "Unlisted" / "claude.exe"
     copy.parent.mkdir(exist_ok=True)
-    shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe", copy)  # only has to keep running
+    shutil.copyfile(CONTROL, copy)
     before = status()["apps"][1]
-    proc = subprocess.Popen([str(copy), "/d", "/k"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    proc = subprocess.Popen([str(copy), "hold"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
     try:
-        until(lambda: status()["apps"][1] > before, "unknown place to covered", 25)
+        until(lambda: status()["apps"][1] > before, "unknown place to covered", 12)
+        denied(wire, copy, "tcp-bound")
+        Plain.check(copy, "4", "tcp")
     finally:
         proc.kill()
         proc.wait(timeout=5)
+
+
+def transition(token, wire):
+    """Measure the polling window separately from enforcement after commit."""
+    import threading
+    stop = threading.Event()
+    observations = []
+
+    def probe():
+        while not stop.is_set():
+            started = time.monotonic()
+            result = subprocess.run([str(CLIENT), "reach", "38650"], timeout=6).returncode
+            observations.append((started, result))
+            stop.wait(0.08)
+
+    thread = threading.Thread(target=probe)
+    thread.start()
+    try:
+        until(lambda: any(code == 0 for _, code in observations), "pre-switch control", 8)
+        before = time.monotonic()
+        packets = wire.count
+        switch(token, "direct")
+        until(lambda: status().get("direct") is True, "direct mode to offline", 10)
+        committed = time.monotonic()
+        time.sleep(1)
+    finally:
+        stop.set()
+        thread.join()
+    after = [c for t, c in observations if t >= committed]
+    last = max((t - before for t, c in observations if c == 0 and t >= before), default=0)
+    print(f"TRANSITION confirmation {committed-before:.3f}s last local success {last:.3f}s probes after {len(after)}")
+    expect(bool(after) and all(c == 1 for c in after), True)
+    expect(wire.count, packets)
 
 
 def sample(label):
@@ -251,6 +302,8 @@ def main():
     case("no proxy: ordinary program connects directly, udp", wire.expect, CONTROL, True, "udp")
     case("no proxy: similar folder name is not restricted", wire.expect, SIBLING, True)
     case("pause and startup are independent, including across upgrades", controls, wire)
+    case("rule and adapter notifications active", lambda: expect(status().get("watching"), True))
+    case("portable file protected on first launch and after repair, sibling unaffected", prepared, wire)
 
     core = Common.core(token)
     try:
@@ -281,8 +334,8 @@ def main():
 
         case("proxy running, IPv6 route around it: only the ordinary program leaves", refused_v6)
 
-        switch(token, "direct")
-        case("Direct mode noticed", until, lambda: status().get("direct") is True, "direct mode to offline", 15)
+        case("core response verified", until, lambda: status().get("observed") is True, "core observation", 12)
+        case("Direct transition measured from before the switch", transition, token, wire)
         case("Direct mode: application offline", denied, wire, CLIENT)
         case("Direct mode: local proxy port closed", closed, CLIENT, 38650)
         case("Direct mode: ordinary program unaffected", reachable, CONTROL, 38650)
@@ -295,7 +348,7 @@ def main():
         case("Global mode without a node noticed", until, lambda: status().get("direct") is True, "global direct to offline", 15)
         switch(token, "rule")
         case("rule mode after Global", until, lambda: status().get("state") == "protected", "global to protected", 15)
-        case("a copy from an unknown place is covered", unlisted)
+        case("a copy from an unknown place is covered", unlisted, wire)
 
         sample("protected idle")
         old = pid()

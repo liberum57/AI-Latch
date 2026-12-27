@@ -14,6 +14,7 @@ sealed class Route {
     public readonly bool All; // Clash is in Direct mode
     readonly bool[] apps;
     Route(bool all,bool[] direct) { All=all; apps=direct; }
+    public bool CanCache { get { return !All && !Array.Exists(apps,x=>x); } }
     public bool Direct(int index) { return All || apps[index]; }
     public static bool Same(Route a,Route b) {
         if(a==null || b==null) return a==b;
@@ -44,8 +45,13 @@ sealed class Route {
         object tun,on,list;
         var adapter=all.TryGetValue("tun",out tun)?tun as Dictionary<string,object>:null;
         if(adapter==null || !adapter.TryGetValue("enable",out on) || !Object.Equals(on,true)) return null;
+        var mode=Value(all,"mode").ToLowerInvariant();
+        if(mode!="rule" && mode!="global" && mode!="direct") return null;
         var direct=new bool[Programs.Count];
-        if(connections!=null && ((Dictionary<string,object>)reader.DeserializeObject(connections)).TryGetValue("connections",out list) && list!=null)
+        if(connections!=null) {
+            var rows=reader.DeserializeObject(connections) as Dictionary<string,object>;
+            if(rows==null || !rows.TryGetValue("connections",out list)) return null;
+            if(list!=null)
             foreach(Dictionary<string,object> one in (object[])list) {
                 var data=(Dictionary<string,object>)one["metadata"];
                 var chain=one["chains"] as object[]; // the way out comes first
@@ -55,38 +61,53 @@ sealed class Route {
                 int index=Programs.Which(program);
                 if(index>=0 && Belongs(index,host!=""?host:Value(data,"sniffHost"))) direct[index]=true;
             }
-        return new Route(Value(all,"mode").Equals("direct",StringComparison.OrdinalIgnoreCase),direct);
+        }
+        return new Route(mode=="direct",direct);
     }
 
     const int Most=8<<20,Wait=1500;
     static readonly object gate=new object();
     static Route last;
-    static bool detailed;
-    static DateTime until;
-    // details: an AI application is running, so look at the connections too. Takes a moment, not for the window thread.
-    public static Route Read(bool details) {
+    static string preferred;
+    static readonly System.Diagnostics.Stopwatch clock=System.Diagnostics.Stopwatch.StartNew();
+    static long until;
+    // Both calls share a monotonic deadline, including the search for a replacement pipe.
+    static Route Probe(string name,long end) {
+        try {
+            string settings=Get(name,"/configs",end);
+            var mode=Parse(settings,null);
+            if(mode==null || mode.All) return mode;
+            return Parse(settings,Get(name,"/connections",end));
+        } catch(Exception) { return null; }
+    }
+    public static Route Read() {
         lock(gate) {
-            var now=DateTime.UtcNow;
-            if(now<until && until-now<TimeSpan.FromSeconds(10) && (detailed || !details)) return last;
-            Route found=null;
-            try {
-                foreach(string path in Directory.GetFiles(@"\\.\pipe\")) {
+            long now=clock.ElapsedMilliseconds;
+            if(last!=null && now<until) return last;
+            long end=now+Wait;
+            Route found=preferred==null?null:Probe(preferred,end);
+            if(found==null && clock.ElapsedMilliseconds<end) try {
+                foreach(string path in Directory.EnumerateFiles(@"\\.\pipe\")) {
+                    if(clock.ElapsedMilliseconds>=end) break;
                     string name=path.Substring(9);
-                    if(name.IndexOf("mihomo",StringComparison.OrdinalIgnoreCase)<0) continue;
-                    try { found=Parse(Get(name,"/configs"),details?Get(name,"/connections"):null); } catch(Exception) { }
-                    if(found!=null) break;
+                    if(name==preferred || name.IndexOf("mihomo",StringComparison.OrdinalIgnoreCase)<0) continue;
+                    found=Probe(name,end);
+                    if(found!=null) { preferred=name; break; }
                 }
-            } catch(Exception) { } // the list of pipes could not be read
-            last=found; detailed=details; until=DateTime.UtcNow.AddSeconds(9);
+            } catch(Exception) { } // pipe enumeration is optional
+            if(found==null) preferred=null;
+            last=found;
+            until=found!=null && found.CanCache?now+9000:0;
             return found;
         }
     }
-    static string Get(string name,string what) {
+    static string Get(string name,string what,long end) {
         // Whoever made the pipe learns who asks, but cannot act on behalf of this user.
         using(var pipe=new NamedPipeClientStream(".",name,PipeDirection.InOut,PipeOptions.Asynchronous,TokenImpersonationLevel.Identification))
         using(var all=new MemoryStream()) {
-            var end=DateTime.UtcNow.AddMilliseconds(Wait);
-            pipe.Connect(300);
+            long left=end-clock.ElapsedMilliseconds;
+            if(left<=0) throw new System.TimeoutException();
+            pipe.Connect((int)Math.Min(300,left));
             var ask=Encoding.ASCII.GetBytes("GET "+what+" HTTP/1.0\r\nHost: localhost\r\n\r\n");
             pipe.EndWrite(InTime(pipe.BeginWrite(ask,0,ask.Length,null,null),end));
             var part=new byte[32768];
@@ -103,8 +124,8 @@ sealed class Route {
             return answer.Substring(body+4);
         }
     }
-    static IAsyncResult InTime(IAsyncResult work,DateTime end) {
-        double left=(end-DateTime.UtcNow).TotalMilliseconds;
+    static IAsyncResult InTime(IAsyncResult work,long end) {
+        long left=end-clock.ElapsedMilliseconds;
         if(!work.IsCompleted && (left<=0 || !work.AsyncWaitHandle.WaitOne((int)Math.Min(left,Wait)))) throw new System.TimeoutException();
         return work;
     }
