@@ -1,4 +1,4 @@
-// Pure path decisions plus temporary directories. No WFP handle is opened.
+// Pure path decisions plus temporary directories and a volatile registry key. No WFP handle is opened.
 #include "Catalog.h"
 #include <cstdio>
 static int failures=0;
@@ -80,6 +80,25 @@ int wmain() {
     expect(early,"new package folder is covered before it exists");
     RemoveDirectoryW((base+L"\\one").c_str());
     RemoveDirectoryW(base.c_str());
+
+    // A change between two subscriptions is not lost.
+    const std::wstring lab=L"Software\\GuardCatalog"+std::to_wstring(GetCurrentProcessId());
+    HKEY lists[2]={};
+    for(int i=0;i<2;++i) RegCreateKeyExW(HKEY_CURRENT_USER,(lab+L"\\"+std::to_wstring(i)).c_str(),0,nullptr,
+                                         REG_OPTION_VOLATILE,KEY_ALL_ACCESS,nullptr,&lists[i],nullptr);
+    {
+        InstallWatch watch;
+        watch.reset();
+        watch.listen(HKEY_CURRENT_USER,lab+L"\\0",0);
+        expect(lists[0] && lists[1] && !watch.pending(),"quiet before a change");
+        RegSetValueExW(lists[0],L"InstallLocation",0,REG_SZ,reinterpret_cast<const BYTE*>(L"x"),4);
+        watch.listen(HKEY_CURRENT_USER,lab+L"\\1",0);
+        expect(watch.pending(),"change between two subscriptions");
+        watch.reset();
+        expect(!watch.pending(),"a new generation starts quiet");
+    }
+    for(HKEY key:lists) if(key) RegCloseKey(key);
+    RegDeleteTreeW(HKEY_CURRENT_USER,lab.c_str());
 
     auto live=discover();
     expect(!live.empty() && live.size()<400,"live catalog size");

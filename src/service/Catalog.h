@@ -197,31 +197,28 @@ inline int owner(const std::wstring &display) {
     if(starts(s,L"antigravity") || starts(s,L"google antigravity")) return Antigravity;
     return -1;
 }
-// Only the service supplies a watcher. A single manual-reset event covers all installer
-// lists. Each scan subscribes before reading a list, so writes during the scan wake us
-// again. Closing a registry key can signal its event, hence a new event per generation.
+// Only the service supplies a watcher. Each scan subscribes before reading a list, so writes
+// during the scan wake us again. Every list has its own event: Windows clears the event at each
+// subscription, so with a shared one the next list would erase the only signal of the last.
+// Closing a registry key can signal its event, hence new events per generation.
 class InstallWatch {
-    HANDLE changed=nullptr;
-    std::vector<HKEY> keys;
+    std::vector<std::pair<HKEY,HANDLE>> lists;
     void close() {
-        for(HKEY key:keys) RegCloseKey(key);
-        keys.clear();
-        if(changed) CloseHandle(changed);
-        changed=nullptr;
+        for(const auto &list:lists) { RegCloseKey(list.first); CloseHandle(list.second); }
+        lists.clear();
     }
 public:
     InstallWatch()=default;
     InstallWatch(const InstallWatch &)=delete;
     InstallWatch &operator=(const InstallWatch &)=delete;
     ~InstallWatch() { close(); }
-    HANDLE event() const { return changed; }
-    bool pending() const { return changed && WaitForSingleObject(changed,0)==WAIT_OBJECT_0; }
-    void reset() {
-        close();
-        changed=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    void events(std::vector<HANDLE> &out) const { for(const auto &list:lists) out.push_back(list.second); }
+    bool pending() const {
+        return std::any_of(lists.begin(),lists.end(),[](const auto &list) { return WaitForSingleObject(list.second,0)==WAIT_OBJECT_0; });
     }
+    void reset() { close(); }
     void listen(HKEY hive,const std::wstring &path,REGSAM view) {
-        if(!changed) return;
+        if(lists.size()>=MAXIMUM_WAIT_OBJECTS-1) return; // one place belongs to the service itself
         HKEY key;
         const LONG result=RegOpenKeyExW(hive,path.c_str(),0,KEY_NOTIFY|view,&key);
         const bool subtree=result==ERROR_SUCCESS;
@@ -233,8 +230,10 @@ public:
             if(RegOpenKeyExW(hive,parent.c_str(),0,KEY_NOTIFY|view,&key)) return;
         }
         const DWORD filter=REG_NOTIFY_CHANGE_NAME | (subtree?REG_NOTIFY_CHANGE_LAST_SET:0);
-        if(RegNotifyChangeKeyValue(key,subtree,filter,changed,TRUE)==ERROR_SUCCESS) keys.push_back(key);
-        else RegCloseKey(key); // optional optimisation, periodic discovery still runs
+        const HANDLE changed=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        if(changed && RegNotifyChangeKeyValue(key,subtree,filter,changed,TRUE)==ERROR_SUCCESS) { lists.emplace_back(key,changed); return; }
+        RegCloseKey(key); // optional optimisation, periodic discovery still runs
+        if(changed) CloseHandle(changed);
     }
 };
 inline void installed(std::set<Span> &out,HKEY hive,const std::wstring &path,REGSAM view,bool user,InstallWatch *watch) {

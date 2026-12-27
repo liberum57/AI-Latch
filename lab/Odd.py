@@ -139,11 +139,15 @@ def place(folder):
 def chosen(wire):
     """Installed into a folder of the user's choice. Windows announces it, nobody waits for the next scan."""
     before = status()["filters"]
-    for turn in range(3):  # the scan every minute cannot be this quick three times
+    # The scan every minute cannot be this quick every time. The pauses move the writes across the
+    # moment in which the service subscribes again, where a signal was once lost.
+    for turn in range(20):
         exe, had = place(Path(f"C:/GuardFast{turn}/Claude")), status()["filters"]
         listed(f"GuardFast{turn}", exe.parent)
-        until(lambda: status().get("filters", 0) > had, "rules for a new installation", 6)
-        refused(wire, exe)
+        until(lambda: status().get("filters", 0) > had, "rules for a new installation", 4)
+        if turn < 2:
+            refused(wire, exe)
+        time.sleep(turn % 5 * 0.35)
     # An update removes the old copy first and brings it back a little later.
     unlisted("GuardFast0")
     shutil.rmtree("C:/GuardFast0")
@@ -152,7 +156,7 @@ def chosen(wire):
     listed("GuardFast0", "C:/GuardFast0/Claude")
     time.sleep(65)
     refused(wire, Path("C:/GuardFast0/Claude") / CLIENT.name)
-    for turn in range(3):
+    for turn in range(20):
         unlisted(f"GuardFast{turn}")
         shutil.rmtree(f"C:/GuardFast{turn}")
     until(lambda: status().get("filters") == before, "rules of removed installations", 90)

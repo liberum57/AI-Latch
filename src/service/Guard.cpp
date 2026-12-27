@@ -121,11 +121,12 @@ public:
     void wait() const {
         const auto now=GetTickCount64();
         const DWORD timeout=!healthy()?3000:now>=nextScan?0:static_cast<DWORD>(nextScan-now);
-        HANDLE signals[]={wake,installs.event()};
-        const DWORD count=healthy() && signals[1]?2:1;
-        const DWORD reason=WaitForMultipleObjects(count,signals,FALSE,timeout);
+        std::vector<HANDLE> signals{wake};
+        if(healthy()) installs.events(signals);
+        const DWORD count=static_cast<DWORD>(signals.size());
+        const DWORD reason=WaitForMultipleObjects(count,signals.data(),FALSE,timeout);
         if(reason==WAIT_OBJECT_0) Sleep(150); // adapters and rules change in bursts
-        else if(reason==WAIT_OBJECT_0+1) {
+        else if(reason>WAIT_OBJECT_0 && reason<WAIT_OBJECT_0+count) {
             const auto tick=GetTickCount64();
             if(nextInstall>tick) WaitForSingleObject(wake,static_cast<DWORD>(nextInstall-tick));
         } else if(reason==WAIT_FAILED) WaitForSingleObject(wake,3000);
