@@ -5,35 +5,22 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <algorithm>
-#include <cstdlib>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Data.Json.h>
+#pragma comment(lib,"windowsapp.lib")
 #include <string>
 #include <vector>
 
 namespace clash {
 
 struct Way {
+    bool observed=false;       // fresh evidence from the active core
     bool direct=false;         // everything leaves without a node
     std::vector<UINT16> ports; // the local proxy ports, which lead the same way. Only while direct
-    bool operator==(const Way &o) const { return direct==o.direct && ports==o.ports; }
+    bool operator==(const Way &o) const { return observed==o.observed && direct==o.direct && ports==o.ports; }
 };
 
-// The core writes compact JSON. These read one plain value and need no parser.
-inline std::string text(const std::string &json,const std::string &key) {
-    const std::string start="\""+key+"\":\"";
-    size_t from=json.find(start);
-    if(from==std::string::npos) return "";
-    from+=start.size();
-    const size_t end=json.find('"',from);
-    if(end==std::string::npos) return "";
-    const std::string value=json.substr(from,end-from);
-    return value.find('\\')==std::string::npos?value:""; // an escaped name cannot be followed
-}
-inline UINT16 port(const std::string &json,const std::string &key) {
-    const std::string start="\""+key+"\":";
-    const size_t from=json.find(start);
-    const unsigned long value=from==std::string::npos?0:strtoul(json.c_str()+from+start.size(),nullptr,10);
-    return value<65536?static_cast<UINT16>(value):0;
-}
 inline std::string escape(const std::string &name) {
     static const char hex[]="0123456789ABCDEF";
     std::string out;
@@ -46,31 +33,60 @@ inline std::string escape(const std::string &name) {
 }
 // ask(path) returns the body of a successful answer, or nothing. False: no usable answer.
 template<class Ask> bool read(Ask ask,Way &way,bool &adapter) {
-    const std::string settings=ask("/configs"),mode=text(settings,"mode");
-    if(mode.empty()) return false;
-    adapter=settings.find("\"tun\":{\"enable\":true")!=std::string::npos;
-    Way now;
-    now.direct=mode=="direct";
-    if(mode=="global") {
-        // Follow the choice of the one group that counts, through groups inside groups.
-        std::string name="GLOBAL";
-        for(int i=0;i<6 && !name.empty();++i) {
-            const std::string one=ask("/proxies/"+escape(name));
-            if(one.empty()) return false;
-            name=text(one,"now");
-            if(name.empty()) now.direct=text(one,"type")=="Direct";
+    // The built-in JSON reader understands reordered properties, whitespace, escapes and UTF-8.
+    // Missing or invalid evidence must not silently become a non-direct decision.
+    try {
+        using namespace winrt::Windows::Data::Json;
+        struct Apartment {
+            Apartment() { winrt::init_apartment(winrt::apartment_type::multi_threaded); }
+            ~Apartment() { winrt::uninit_apartment(); }
+        };
+        static thread_local Apartment apartment;
+        (void)apartment;
+        const auto parse=[&](const std::string &path) {
+            return JsonObject::Parse(winrt::to_hstring(ask(path)));
+        };
+        const auto settings=parse("/configs");
+        const auto mode=settings.GetNamedString(L"mode");
+        adapter=settings.GetNamedObject(L"tun").GetNamedBoolean(L"enable");
+        Way now;
+        now.observed=true;
+        now.direct=mode==L"direct";
+        if(mode==L"global") {
+            std::vector<std::string> visited;
+            std::string name="GLOBAL";
+            for(;;) {
+                if(visited.size()>=12 || std::find(visited.begin(),visited.end(),name)!=visited.end()) return false;
+                visited.push_back(name);
+                const auto one=parse("/proxies/"+escape(name));
+                const auto type=one.GetNamedString(L"type");
+                if(type.empty()) return false;
+                if(one.HasKey(L"now")) {
+                    name=winrt::to_string(one.GetNamedString(L"now"));
+                    if(name.empty()) return false;
+                    continue;
+                }
+                if(type==L"Selector" || one.HasKey(L"all")) return false;
+                now.direct=type==L"Direct";
+                break;
+            }
+        } else if(!now.direct && mode!=L"rule") return false;
+        if(now.direct) for(const wchar_t *key:{L"port",L"socks-port",L"mixed-port"}) {
+            if(!settings.HasKey(key)) continue;
+            const double port=settings.GetNamedNumber(key);
+            if(!(port>=0 && port<=65535) || port!=static_cast<UINT16>(port)) return false;
+            if(port!=0) now.ports.push_back(static_cast<UINT16>(port));
         }
-    }
-    if(now.direct) for(const char *key:{"port","socks-port","mixed-port"})
-        if(const UINT16 p=port(settings,key)) now.ports.push_back(p);
-    std::sort(now.ports.begin(),now.ports.end());
-    now.ports.erase(std::unique(now.ports.begin(),now.ports.end()),now.ports.end());
-    way=now;
-    return true;
+        std::sort(now.ports.begin(),now.ports.end());
+        now.ports.erase(std::unique(now.ports.begin(),now.ports.end()),now.ports.end());
+        way=now;
+        return true;
+    } catch(const winrt::hresult_error &) { return false; }
 }
 
 // One request. Everything together ends at the given time, also when the other side hangs.
 inline std::string request(const std::wstring &name,const std::string &what,ULONGLONG end) {
+    if(GetTickCount64()>=end) return "";
     // Whoever made the pipe learns who asks, but cannot act as this service.
     const HANDLE pipe=CreateFileW((L"\\\\.\\pipe\\"+name).c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,
         FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr);
@@ -131,20 +147,23 @@ class Core {
     }
 public:
     Way way;
-    // True when the answer changed. No answer keeps the last one, no pipe forgets it.
+    // Losing a pipe is not evidence that the core stopped using Direct.
+    // Only a fresh answer from the TUN owner can lift a previous Direct decision.
     bool refresh() {
         const ULONGLONG end=GetTickCount64()+800;
         Way now=way,other;
-        bool adapter=false,found=!known.empty() && ask(known,now,adapter,end) && adapter;
-        if(!found) {
-            const auto all=pipes();
+        now.observed=false;
+        bool adapter=false;
+        const std::wstring previous=known;
+        if(!known.empty() && ask(known,other,adapter,end) && adapter) now=other;
+        else {
             known.clear();
-            if(all.empty()) now=Way();
-            // The core with the adapter counts. Without one, any core that answers.
-            for(const auto &name:all) {
-                if(!ask(name,other,adapter,end)) continue;
-                if(adapter || known.empty()) { now=other; known=name; }
-                if(adapter) break;
+            for(const auto &name:pipes()) {
+                if(name==previous || GetTickCount64()>=end) continue;
+                if(!ask(name,other,adapter,end) || !adapter) continue;
+                now=other;
+                known=name;
+                break;
             }
         }
         const bool changed=!(now==way);

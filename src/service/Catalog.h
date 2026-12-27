@@ -25,6 +25,9 @@ struct Span {
     int app;
     std::wstring low,high;
     ULONGLONG checkRemovalAt=0; // transient only, never part of a rule or its identity
+    // Windows app IDs include their terminating NUL. Keep that terminator for an
+    // exact file, including in its identity and report stamp. Prefixes omit it.
+    bool exact() const { return !low.empty() && low.back()==L'\0'; }
     bool operator<(const Span &o) const { return low!=o.low?low<o.low:app<o.app; }
 };
 
@@ -175,7 +178,12 @@ inline void add(std::set<Span> &out,int app,const std::wstring &dos,bool user) {
         return;
     }
     for(const std::wstring &path:{device(dos),resolve(dos)})
-        if(acceptable(lower(path),user)) out.insert(span(app,path));
+        if(acceptable(lower(path),user)) {
+            auto entry=span(app,path);
+            if(entry.low.size()>=4 && !entry.low.compare(entry.low.size()-4,4,L".exe"))
+                entry=span(app,entry.low+L'\0');
+            out.insert(entry);
+        }
 }
 
 inline std::wstring text(HKEY key,const wchar_t *sub,const wchar_t *value) {
@@ -295,8 +303,13 @@ inline std::vector<Span> discover(InstallWatch *watch=nullptr,bool watchUsers=tr
         installed(out,HKEY_LOCAL_MACHINE,LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall)",view,false,watch);
     return reduce(out);
 }
+inline Span image(int app,std::wstring file) {
+    file.push_back(L'\0');
+    return span(app,file);
+}
 inline int find(const std::vector<Span> &spans,std::wstring nt) {
     nt=lower(nt);
+    nt.push_back(L'\0');
     for(const auto &s:spans) if(starts(nt,s.low)) return s.app;
     return -1;
 }
@@ -311,9 +324,11 @@ inline int named(const std::wstring &file) {
 // A copy may run from a place that no list knows. Add exactly that file, never its folder, and
 // keep it like any other range until the file is gone. A name can only add a block, so a false
 // one harms nobody but itself. True when something was added.
-inline bool running(std::vector<Span> &spans) {
+constexpr size_t DiscoveryLimit=400;
+inline bool running(std::vector<Span> &spans,bool &incomplete) {
+    incomplete=false;
     const HANDLE list=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
-    if(list==INVALID_HANDLE_VALUE) return false;
+    if(list==INVALID_HANDLE_VALUE) { incomplete=true; return false; }
     std::set<Span> extra;
     std::vector<wchar_t> path;
     PROCESSENTRY32W item={};
@@ -322,14 +337,18 @@ inline bool running(std::vector<Span> &spans) {
         const int app=named(item.szExeFile);
         if(app<0) continue;
         const HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,item.th32ProcessID);
-        if(!process) continue;
+        if(!process) { if(GetLastError()==ERROR_ACCESS_DENIED) incomplete=true; continue; }
         path.resize(32768);
         DWORD size=static_cast<DWORD>(path.size());
         const bool ok=QueryFullProcessImageNameW(process,PROCESS_NAME_NATIVE,path.data(),&size)!=0;
         CloseHandle(process);
-        if(!ok || !size) continue;
+        if(!ok || !size) { if(!ok) incomplete=true; continue; }
         const std::wstring file=lower(std::wstring(path.data(),size));
-        if(find(spans,file)<0 && acceptable(file,false) && spans.size()+extra.size()<400) extra.insert(span(app,file));
+        if(find(spans,file)>=0) continue;
+        if(!acceptable(file,false)) { incomplete=true; continue; }
+        const auto single=image(app,file);
+        if(spans.size()+extra.size()>=DiscoveryLimit && !extra.count(single)) incomplete=true;
+        else extra.insert(single);
     }
     CloseHandle(list);
     if(extra.empty()) return false;
@@ -348,7 +367,8 @@ inline bool gone(const std::wstring &low) {
     if(h==INVALID_HANDLE_VALUE) return false;
     CloseHandle(h);
     WIN32_FIND_DATAW item;
-    h=FindFirstFileW((all+low+L"*").c_str(),&item);
+    const std::wstring pattern=low.back()==L'\0'?low.substr(0,low.size()-1):low+L"*";
+    h=FindFirstFileW((all+pattern).c_str(),&item);
     if(h!=INVALID_HANDLE_VALUE) { FindClose(h); return false; }
     const DWORD error=GetLastError();
     return error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND;

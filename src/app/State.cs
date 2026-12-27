@@ -55,7 +55,8 @@ class State {
             h=unchecked((h^c)*1099511628211UL);
             if(Ranges.Contains(h)) return true;
         }
-        return false;
+        // Single-image stamps also include the terminating NUL, never a prefix.
+        return Ranges.Contains(unchecked(h*1099511628211UL));
     }
 
     static int StartMode(string service) {

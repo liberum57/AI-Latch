@@ -12,7 +12,7 @@ namespace {
 constexpr wchar_t Service[]=L"AILatch";
 constexpr wchar_t Former[]=L"AITunGuard"; // service and folder up to the first builds of 1.2.0
 constexpr wchar_t Title[]=L"AI Latch";
-constexpr char Version[]="1.2.0";
+constexpr char Version[]="1.2.1";
 SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;
@@ -38,7 +38,7 @@ std::wstring folder(const std::wstring &file) { return file.substr(0,file.find_l
 struct Report {
     std::string state="starting",problem;
     int filters=0,repairs=0,spans[catalog::AppCount+1]={}; // last slot: legacy ranges
-    bool limited=false;
+    bool limited=false,incomplete=false,watching=false;
     DWORD familyError=0;
     clash::Way way; // of the core itself
     long long changed=0;
@@ -46,7 +46,8 @@ struct Report {
     std::string ranges; // stamps of the active ranges, 16 digits each
 };
 constexpr int Interval=60; // seconds between two confirmations
-constexpr DWORD Glance=5000; // milliseconds between two questions to the core
+constexpr DWORD ModeCheck=2000,ProcessCheck=5000;
+void WINAPI networkChanged(void*,MIB_IPINTERFACE_ROW*,MIB_NOTIFICATION_TYPE) { SetEvent(wake); }
 bool touch(const std::wstring &file) {
     HANDLE h=CreateFileW(file.c_str(),FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                          nullptr,OPEN_EXISTING,0,nullptr);
@@ -78,12 +79,14 @@ bool publish(const Report &r,const std::wstring &dir=folder(self())) {
     int n=snprintf(head,sizeof head,
         "{\"version\":\"%s\",\"state\":\"%s\",\"filters\":%d,\"repairs\":%d,"
         "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"problem\":\"%s\",\"persistent\":%s,"
-        "\"interval\":%d,\"unassigned\":%d,\"limited\":%s,\"families\":%s,\"familyError\":%lu,\"direct\":%s,\"ports\":%d,\"ranges\":\"",
+        "\"interval\":%d,\"unassigned\":%d,\"limited\":%s,\"families\":%s,\"familyError\":%lu,\"direct\":%s,\"ports\":%d,"
+        "\"observed\":%s,\"incomplete\":%s,\"watching\":%s,\"ranges\":\"",
         Version,r.state.c_str(),r.filters,r.repairs,r.spans[0],r.spans[1],r.spans[2],r.spans[3],
         r.changed,r.problem.c_str(),r.persistent?"true":"false",Interval,
         r.spans[catalog::Unassigned],r.limited?"true":"false",
         active && !r.familyError?families.c_str():"[]",r.familyError,
-        active && r.way.direct?"true":"false",active?static_cast<int>(r.way.ports.size()):0);
+        active && r.way.direct?"true":"false",active?static_cast<int>(r.way.ports.size()):0,
+        r.way.observed?"true":"false",r.incomplete?"true":"false",r.watching?"true":"false");
     if(n<=0 || n>=static_cast<int>(sizeof head)) return false;
     const std::string body=std::string(head,static_cast<size_t>(n))+r.ranges+"\"}\n";
     const std::wstring file=dir+L"status.json",fresh=file+L".new";
@@ -108,26 +111,41 @@ class Worker {
     std::vector<catalog::Span> spans;
     clash::Core core;
     UINT64 current=0,adapter=0; // the adapter that may be used, and the one that is there
-    ULONGLONG nextScan=0,nextInstall=0,nextGlance=0;
-    int glances=0;
+    ULONGLONG nextScan=0,nextInstall=0,nextGlance=0,nextProcess=0,nextSubscribe=0;
     bool settled=false,told=false,grown=false;
-    HANDLE changes=nullptr;
+    HANDLE changes=nullptr,network=nullptr;
     Report report;
 
     static void CALLBACK removed(void*,const FWPM_FILTER_CHANGE0*) { SetEvent(wake); }
-    void connect() {
-        engine.reset(new filters::Engine);
+    void subscribe(ULONGLONG now) {
+        if(now<nextSubscribe) return;
+        nextSubscribe=now+15000;
+        if(!network && NotifyIpInterfaceChange(AF_UNSPEC,networkChanged,nullptr,FALSE,&network)) network=nullptr;
         // Wake immediately when someone deletes one of our filters.
         FWPM_FILTER_SUBSCRIPTION0 want={};
+        FWPM_FILTER_ENUM_TEMPLATE0 mine={};
+        mine.providerKey=const_cast<GUID*>(&filters::Provider);
+        mine.enumType=FWP_FILTER_ENUM_OVERLAPPING;
+        mine.actionMask=0xffffffff;
+        want.enumTemplate=&mine;
         want.flags=FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_DELETE;
-        FwpmFilterSubscribeChanges0(engine->raw(),&want,removed,nullptr,&changes);
+        if(!changes && FwpmFilterSubscribeChanges0(engine->raw(),&want,removed,nullptr,&changes)) changes=nullptr;
+        report.watching=network && changes;
     }
-    // Two things that Windows does not announce: the mode of the core, and every third time a copy
-    // that runs from an unknown place. Costs well under a millisecond. True when the rules change.
-    bool glance() {
-        nextGlance=GetTickCount64()+Glance;
-        bool changed=core.refresh();
-        if(!spans.empty() && glances++%3==0 && catalog::running(spans)) changed=grown=true;
+    // Neither timer depends on how many network events fired during the last interval.
+    bool glance(bool adapterChanged=false) {
+        const auto now=GetTickCount64();
+        bool changed=false;
+        if(adapterChanged || now>=nextGlance) {
+            changed=core.refresh();
+            nextGlance=now+(adapterChanged?500:core.way.observed?ModeCheck:ProcessCheck);
+        }
+        if(!spans.empty() && now>=nextProcess) {
+            nextProcess=now+ProcessCheck;
+            const bool previous=report.incomplete;
+            if(catalog::running(spans,report.incomplete)) changed=grown=true;
+            if(previous!=report.incomplete) changed=true;
+        }
         return changed;
     }
     void tally() {
@@ -141,11 +159,14 @@ class Worker {
         }
     }
 public:
+    ~Worker() { if(network) CancelMibChangeNotify2(network); }
     // Use the existing service thread. Registry bursts have a separate cooldown so
     // a change to the tunnel, a stop request or rule repair can always interrupt it.
     void wait() { while(!due()) {} }
     bool due() {
-        const auto now=GetTickCount64(),next=nextGlance<nextScan?nextGlance:nextScan;
+        const auto now=GetTickCount64();
+        auto next=std::min({nextGlance,nextScan,nextProcess});
+        if(!report.watching) next=std::min(next,nextSubscribe);
         const DWORD timeout=!healthy()?3000:now>=next?0:static_cast<DWORD>(next-now);
         std::vector<HANDLE> signals{wake};
         if(healthy()) installs.events(signals);
@@ -156,13 +177,15 @@ public:
             const auto tick=GetTickCount64();
             if(nextInstall>tick) WaitForSingleObject(wake,static_cast<DWORD>(nextInstall-tick));
         } else if(reason==WAIT_FAILED) WaitForSingleObject(wake,3000);
-        else if(reason==WAIT_TIMEOUT && healthy() && GetTickCount64()<nextScan) return glance(); // nothing else is due
+        else if(reason==WAIT_TIMEOUT && healthy() && GetTickCount64()<nextScan &&
+                (report.watching || GetTickCount64()<nextSubscribe)) return glance(); // nothing else is due
         return true;
     }
     // One idempotent pass. Rules that are already right stay, so open connections survive.
     void pass() {
         try {
-            if(!engine) connect();
+            if(!engine) { engine.reset(new filters::Engine); nextSubscribe=0; }
+            subscribe(GetTickCount64());
             bool rescanned=false;
             const auto now=GetTickCount64();
             const LONG session=InterlockedExchange(&rescan,0);
@@ -191,11 +214,8 @@ public:
             }
             // Ask a core that just started at once, and again after a moment: its pipe may come later.
             const UINT64 there=tunnel::find();
-            if(there!=adapter || now>=nextGlance) {
-                glance();
-                if(there!=adapter) nextGlance=now+1000;
-                adapter=there;
-            }
+            glance(there!=adapter);
+            adapter=there;
             rescanned|=grown;
             grown=false;
             if(rescanned) tally();
@@ -248,15 +268,11 @@ DWORD WINAPI control(DWORD code,DWORD eventType,void*,void*) {
     SetEvent(wake);
     return NO_ERROR;
 }
-void WINAPI networkChanged(void*,MIB_IPINTERFACE_ROW*,MIB_NOTIFICATION_TYPE) { SetEvent(wake); }
-
 void WINAPI run(DWORD,LPWSTR*) {
     wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     registration=RegisterServiceCtrlHandlerExW(Service,control,nullptr);
     if(!wake || !registration) return;
     report(SERVICE_START_PENDING);
-    HANDLE network=nullptr;
-    NotifyIpInterfaceChange(AF_UNSPEC,networkChanged,nullptr,FALSE,&network);
     {
         Worker worker;
         worker.mark("starting");
@@ -272,7 +288,6 @@ void WINAPI run(DWORD,LPWSTR*) {
         // Stopping is not a request for direct access. The filters remain.
         worker.mark("stopped");
     }
-    if(network) CancelMibChangeNotify2(network);
     report(SERVICE_STOPPED);
 }
 

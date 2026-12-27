@@ -49,8 +49,9 @@ struct Blob {
 };
 struct Image {
     Blob low,high;
+    bool exact;
     FWP_RANGE0 range={};
-    explicit Image(const catalog::Span &s):low(s.low),high(s.high) {
+    explicit Image(const catalog::Span &s):low(s.low),high(s.high),exact(s.exact()) {
         range.valueLow.type=range.valueHigh.type=FWP_BYTE_BLOB_TYPE;
         range.valueLow.byteBlob=&low.value;
         range.valueHigh.byteBlob=&high.value;
@@ -58,6 +59,12 @@ struct Image {
     Image(const Image&)=delete;
     void set(FWPM_FILTER_CONDITION0 &c) {
         c.fieldKey=FWPM_CONDITION_ALE_APP_ID;
+        if(exact) {
+            c.matchType=FWP_MATCH_EQUAL;
+            c.conditionValue.type=FWP_BYTE_BLOB_TYPE;
+            c.conditionValue.byteBlob=&low.value;
+            return;
+        }
         c.matchType=FWP_MATCH_RANGE;
         c.conditionValue.type=FWP_RANGE_TYPE;
         c.conditionValue.rangeValue=&range;
@@ -258,7 +265,17 @@ public:
                 if(!wcscmp(f.displayData.description,catalog::Names[i])) { app=i; break; }
             for(UINT32 i=0;i<f.numFilterConditions;++i) {
                 const FWPM_FILTER_CONDITION0 &c=f.filterCondition[i];
-                if(!(c.fieldKey==FWPM_CONDITION_ALE_APP_ID) || c.matchType!=FWP_MATCH_RANGE ||
+                if(!(c.fieldKey==FWPM_CONDITION_ALE_APP_ID)) continue;
+                if(c.matchType==FWP_MATCH_EQUAL && c.conditionValue.type==FWP_BYTE_BLOB_TYPE) {
+                    const auto *blob=c.conditionValue.byteBlob;
+                    if(!blob || !blob->data || blob->size<2*sizeof(wchar_t) || blob->size%sizeof(wchar_t)) continue;
+                    std::wstring path(blob->size/sizeof(wchar_t),L'\0');
+                    memcpy(&path[0],blob->data,blob->size);
+                    if(path.find(L'\0')==path.size()-1 && catalog::acceptable(path,false))
+                        out.push_back(catalog::span(app,path));
+                    continue;
+                }
+                if(c.matchType!=FWP_MATCH_RANGE ||
                    c.conditionValue.type!=FWP_RANGE_TYPE) continue;
                 const auto *range=c.conditionValue.rangeValue;
                 if(!range || range->valueLow.type!=FWP_BYTE_BLOB_TYPE || range->valueHigh.type!=FWP_BYTE_BLOB_TYPE) continue;
@@ -269,7 +286,11 @@ public:
                 memcpy(&path[0],low->data,low->size);
                 auto saved=catalog::span(app,path);
                 if(saved.low==path && catalog::acceptable(path,false) &&
-                   !memcmp(saved.high.data(),high->data,high->size)) out.push_back(saved);
+                   !memcmp(saved.high.data(),high->data,high->size)) {
+                    // Migrate the single-file prefix rules of 1.2.0 in the same transaction.
+                    if(path.size()>=4 && !path.compare(path.size()-4,4,L".exe")) saved=catalog::image(app,path);
+                    out.push_back(saved);
+                }
             }
         });
         return out;
