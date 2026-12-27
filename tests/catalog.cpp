@@ -32,6 +32,12 @@ int wmain() {
     expect(named(L"Codex.exe")==ChatGPT && named(L"CLAUDE.EXE")==Claude && named(L"Antigravity IDE.exe")==Antigravity &&
            named(L"claude.dll")<0 && named(L"claude-helper.exe")<0 && named(L"antigravity")<0,"program names");
 
+    const auto binary=v+L"tools\\claude.exe";
+    const auto exact=image(Claude,binary);
+    expect(exact.exact() && find({exact},binary)==Claude && find({exact},binary+L".helper.exe")==-1,
+           "a discovered executable never matches a longer name");
+    expect(reduce({exact,span(Claude,v+L"tools\\")}).size()==1,"directory supersedes exact file");
+
     // What the core says, without a core.
     const std::string rule=R"({"port":0,"socks-port":7891,"mixed-port":7890,"tun":{"enable":true,"device":"x"},"mode":"rule","find-process-mode":"strict"})";
     std::string mode=rule,first=R"({"all":["DIRECT"],"name":"GLOBAL","now":"Group A","type":"Selector"})",second=R"({"name":"Group A","type":"Direct"})";
@@ -50,6 +56,20 @@ int wmain() {
     expect(!clash::read(answer,way,adapter) && way.direct,"no answer changes nothing");
     mode="";
     expect(!clash::read(answer,way,adapter),"no core");
+
+    mode=R"({"tun": { "device":"lab","enable" : true }, "mode" : "direct", "port":7890,"mixed-port":7890})";
+    expect(clash::read(answer,way,adapter) && adapter && way.observed && way.direct && way.ports.size()==1,"JSON order and port deduplication");
+    for(const char *invalid:{"{",R"({"mode":"other","tun":{"enable":true}})",R"({"mode":"direct","port":65536,"tun":{"enable":true}})"}) {
+        mode=invalid;
+        expect(!clash::read(answer,way,adapter) && way.direct,"invalid answer retains the last decision");
+    }
+    now("global");
+    first=R"({"type":"Selector","now":"Group\u0020A"})"; second=R"({"type":"Direct"})";
+    expect(clash::read(answer,way,adapter) && way.direct,"escaped group name");
+    second=R"({"type":"Selector","now":"GLOBAL"})";
+    expect(!clash::read(answer,way,adapter) && way.direct,"group loop cannot clear Direct");
+    second=R"({"type":"Selector"})";
+    expect(!clash::read(answer,way,adapter) && way.direct,"incomplete group cannot clear Direct");
 
     wchar_t temp[MAX_PATH]={};
     GetTempPathW(MAX_PATH,temp);
