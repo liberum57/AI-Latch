@@ -27,9 +27,8 @@ class Pipe {
                     WriteFile(h,answer.data(),static_cast<DWORD>(answer.size()),&size,nullptr);
                     FlushFileBuffers(h);
                 }
-                DisconnectNamedPipe(h);
             }
-            CloseHandle(h);
+            CloseHandle(h); // like the core, which closes its end instead of disconnecting
         }
     }
 public:

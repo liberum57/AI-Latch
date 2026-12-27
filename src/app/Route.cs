@@ -71,6 +71,7 @@ sealed class Route {
     static string preferred;
     static readonly System.Diagnostics.Stopwatch clock=System.Diagnostics.Stopwatch.StartNew();
     static long until;
+    static bool missed; // one silent moment, not reported yet
     // Both calls share a monotonic deadline. Every pipe has its own share of the time, so one
     // that hangs cannot hide the others.
     public static Route Probe(string name,int share) { return Probe(name,clock.ElapsedMilliseconds+share); }
@@ -97,7 +98,13 @@ sealed class Route {
                     if(found!=null) { preferred=name; break; }
                 }
             } catch(Exception) { } // pipe enumeration is optional
-            if(found==null) preferred=null;
+            if(found!=null) missed=false;
+            else {
+                preferred=null;
+                until=0;
+                // Asked again in a few seconds, before a busy core turns everything red.
+                if(last!=null && last.CanCache && !missed) { missed=true; return last; }
+            }
             last=found;
             until=found!=null && found.CanCache?now+9000:0;
             return found;
