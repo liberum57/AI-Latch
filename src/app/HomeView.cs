@@ -41,43 +41,42 @@ sealed partial class MainWindow {
         bool cut=Cut,fault=state.Kind==Kind.Fault || state.Kind==Kind.Stopped,on=state.Kind==Kind.Protected && !cut;
         int exposed=Exposed,straight=Straight;
         string title,about;
-        Color light=Look.Gray,deep=Look.DeepGray;
         if(Checking) {
             title=T("正在检查…","Checking…");
             about=state.Active?T("正在核对运行中的应用和虚拟网卡。","Checking running apps and the adapter."):
                 T("正在等待后台服务确认。","Waiting for the background service.");
         } else if(exposed>=0) {
-            title=T("需要处理","Needs attention"); light=Look.Red; deep=Look.DeepRed;
+            title=T("需要处理","Needs attention");
             about=T(Called(exposed)+" 的运行位置不在保护范围内，可能直接联网。\n请先退出应用，检查安装位置。",
                     Called(exposed)+" may connect directly. Close the app and check its installation folder.");
         } else if(straight>=0) {
-            title=T("需要处理","Needs attention"); light=Look.Red; deep=Look.DeepRed;
+            title=T("需要处理","Needs attention");
             about=route.All?T("Clash 处于 Direct（直连）模式，AI 应用会直接联网。\n请在 Clash 切回 Rule（规则）模式。",
                     "Clash is in Direct mode, so AI apps connect directly. Switch Clash back to Rule mode."):
                 T(Called(straight)+" 的连接被 Clash 规则直接发出。\n请先暂停使用，再检查 Clash 的分流规则。",
                     "A Clash rule sends "+Called(straight)+" out directly. Pause use and check the rules in Clash.");
         } else if(Uncertain) {
-            title=T("需要处理","Needs attention"); light=Look.Red; deep=Look.DeepRed;
+            title=T("需要处理","Needs attention");
             about=state.Limited?T("暂时无法完整更新目录。已保留原有规则，新安装的应用可能尚未覆盖。",
                 "Previous rules kept. Newly installed apps may not be covered until the next successful scan."):
                 running==null?T("暂时无法读取运行中的应用，将自动重试。","Cannot read running apps. AI Latch will retry."):
-                on && adapterCount!=1?AdapterHint():
+                on && adapterCount!=1?AdapterHint(true):
                 state.FamilyProblem?T("应用身份规则未能启用，目录保护仍在。更换安装位置后请核对应用列表。",
                     "Package rules unavailable. Folder rules remain active. Check the list after moving an app."):
-                MissingGroup?T("部分应用缺少可确认的目录规则。请查看下方列表。","Some app rules could not be confirmed. Review the list below."):
+                state.Gap?T("部分应用缺少可确认的目录规则。请查看下方列表。","Some app rules could not be confirmed. Review the list below."):
                 PackageOnly>=0 && System.Array.IndexOf(coverage,Cover.Unknown)<0?
                     T(Called(PackageOnly)+" 仅匹配身份规则，安装目录尚未确认。请先暂停使用，等待目录复核。",
                       Called(PackageOnly)+" matches only a package rule. Pause use until its folder is confirmed."):
                 T("部分应用的运行位置无法核实，请先暂停使用这些应用。","Some app paths could not be verified. Pause use of those apps.");
         } else if(on) {
-            title=T("保护中","Protected"); light=Look.Green; deep=Look.DeepGreen;
+            title=T("保护中","Protected");
             about=Idle?T("当前未发现运行中的 AI 应用。关闭窗口后保护仍然有效。","No AI apps detected. Protection stays on when you close this window."):
                 T("已核对运行中的应用。Clash 断开时，受保护应用将停止联网。","Running apps checked. Protected apps go offline if Clash stops.");
         } else if(cut) {
-            title=T("AI 已断网","AI apps are offline"); light=Look.Amber; deep=Look.DeepAmber;
-            about=T("没有可用的 Clash 虚拟网卡，AI 应用不会改走直连。\n","No usable Clash adapter, so nothing connects directly. ")+AdapterHint();
+            title=T("AI 已断网","AI apps are offline");
+            about=T("没有可用的 Clash 虚拟网卡，AI 应用不会改走直连。\n","No usable Clash adapter, so nothing connects directly. ")+AdapterHint(true);
         } else if(fault) {
-            title=T("需要处理","Needs attention"); light=Look.Red; deep=Look.DeepRed;
+            title=T("需要处理","Needs attention");
             about=T("暂时无法确认保护是否有效，请先不要使用 AI 应用。\n点击修复即可重新检查，不需要联网。",
                     "Protection cannot be confirmed. Avoid AI apps until it is repaired. Repair works offline.");
         } else if(!Installed) {
@@ -95,10 +94,9 @@ sealed partial class MainWindow {
         if(busy) {
             title=T("正在处理…","Working…");
             about=T("完成后将重新核对保护状态。","The status is checked again when finished.");
-            light=Look.Gray; deep=Look.DeepGray;
         }
         s.Card(X,48,Wide,276);
-        s.Shield(X+30,74,82,light,deep,Fine);
+        s.Emblem(X+30,75,80,Tone);
         s.Text(title,X+136,98,28,t.Ink,true,0,Wide-330);
         s.Wrap(about,X+137,121,Wide-335,62,14,t.Muted);
         canvas.AccessibleName=title+". "+about;
@@ -108,22 +106,22 @@ sealed partial class MainWindow {
         bool clash=adapterCount==1;
         float y=242,a=X+Wide*.12f,b=X+Wide*.373f,c=X+Wide*.627f,d=X+Wide*.88f;
         bool warned=straight>=0 && exposed<0;
-        Color line=busy || Checking || exposed>=0 || Uncertain && !warned?t.Line:on?Look.Green:cut?Look.Amber:t.Line;
+        Color line=busy || Checking || exposed>=0 || Uncertain && !warned?t.Line:on?Look.Green:cut?Look.Red:t.Line;
         s.Link(a+38,b-34,y,line,false);
         s.Link(b+34,c-34,y,line,cut);
         s.Link(c+34,d-34,y,warned?Look.Red:on?line:t.Line,false);
         s.Fill(a-25,y-25,50,50,13,t.Dark?t.Track:t.Pill);
         for(int i=0;i<4;i++) s.App(i,a-19+i%2*20.5f,y-19+i/2*20.5f,17.5f);
-        s.Shield(b-21,y-21,42,state.Active?Look.Brand:Look.Gray,state.Active?Look.DeepBrand:Look.DeepGray,!busy && state.Active && !Checking && !Uncertain && exposed<0);
+        s.Emblem(b-20,y-20,40,Tone);
         s.Clash(c-21,y-21,42,clash);
         s.Glyph(0xE774,d,y+.5f,34,cut?t.Faint:Look.Accented);
         s.Text(T("AI 应用","AI apps"),a,y+42,12.5f,t.Muted,false,1,160);
-        bool settled=state.Active || Checking;
-        s.Text(settled?Product:Off?T("AI Latch 未开启","AI Latch is off"):T("AI Latch 需要处理","Check AI Latch"),b,y+42,12.5f,
+        bool settled=state.Active || Checking || !Installed;
+        s.Text(!Installed?T("AI Latch 未安装","Not installed"):settled?Product:Off?T("AI Latch 未开启","AI Latch is off"):T("AI Latch 需要处理","Check AI Latch"),b,y+42,12.5f,
             settled?t.Muted:t.Red,!settled,1,160);
         bool quiet=clash && !warned || !scanComplete;
         s.Text(warned?T("Clash 正在直连","Clash is direct"):quiet?"Clash":!adapterCount.HasValue?T("网卡状态未知","Adapter unknown"):adapterCount>1?T("多块虚拟网卡","Multiple adapters"):
-            T("Clash 未连接","Clash not connected"),c,y+42,12.5f,quiet?t.Muted:warned?t.Red:t.Orange,!quiet,1,160);
+            T("Clash 未连接","Clash not connected"),c,y+42,12.5f,quiet?t.Muted:t.Red,!quiet,1,160);
         s.Text(T("互联网","Internet"),d,y+42,12.5f,t.Muted,false,1,140);
 
         s.Text(T("应用保护状态","App protection"),X+6,353,15,t.Ink,true,0,300);
@@ -151,12 +149,12 @@ sealed partial class MainWindow {
                 on && adapterCount!=1?T("虚拟网卡状态未知","Adapter state unknown"):
                 closed?T("规则已就绪，打开后自动保护","Rules ready for when it opens"):T("正在运行","Running");
             bool calm=busy || Checking || Off || !wrong && closed;
-            var ink=calm?t.Muted:wrong?t.Red:cut?t.Orange:t.Muted;
+            var ink=calm?t.Muted:wrong || cut?t.Red:t.Muted;
             s.App(i,X+24,top+half-21,42);
             s.Text(i==0?T("ChatGPT 与 Codex","ChatGPT and Codex"):Names[i],X+84,why==""?top+half:top+half-10,15,t.Ink,true,0,330);
             if(why!="") s.Text(why,X+84,top+half+12,12.5f,t.Faint,false,0,430);
             s.Text(word,X+Wide-24,top+half,13.5f,ink,false,2,200);
-            s.Badge(X+Wide-41-s.Width(word,13.5f),top+half,calm?Mark.Off:wrong?Mark.Bad:cut?Mark.Warn:Mark.Good);
+            s.Badge(X+Wide-41-s.Width(word,13.5f),top+half,calm?Mark.Off:wrong || cut?Mark.Bad:Mark.Good);
             if(i<Names.Length-1) s.Line(X+84,top+tall,X+Wide-24,top+tall);
         }
     }

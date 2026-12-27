@@ -181,6 +181,7 @@ static class Setup {
         link.Save();
         // Windows may have looked while the file was being replaced, and would keep showing a blank page.
         foreach(string path in new[] { Window,Shortcut(MainWindow.Product) }) SHChangeNotify(0x2000,0x1005,path,IntPtr.Zero); // item updated, path, wait
+        SHChangeNotify(0x08000000,0x1000,null,IntPtr.Zero); // all icons: the taskbar keeps its own copy
         using(var key=Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AILatch")) {
             key.SetValue("DisplayName",MainWindow.Product);
             key.SetValue("DisplayIcon",Window);

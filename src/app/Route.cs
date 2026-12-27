@@ -6,7 +6,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Web.Script.Serialization;
 
-// Does Clash itself send an AI application out directly? The rules of Guard end at the virtual
+// Does Clash itself send an AI application out directly? The rules of AI Latch end at the virtual
 // adapter, so only Clash knows. Asked over the local pipe of its core, which needs no password
 // and no network. Read only. The answer stays in memory and nothing of it is shown or kept
 // beyond "direct or not". Null when there is no such pipe: unknown is not reported as fine or bad.

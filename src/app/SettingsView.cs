@@ -141,15 +141,16 @@ sealed partial class MainWindow {
         Check(s,1,T("后台服务","Background service"),!Installed?T("未安装","Not installed"):state.Running?T("正在运行","Running"):
             T("未运行","Not running"),state.Running?Mark.Good:idle?Mark.Off:Mark.Bad);
         Check(s,2,T("Clash 虚拟网卡","Clash adapter"),Straight>=0?T("已连接，但 Clash 正在直连","Connected, but Clash is direct"):adapterCount==1?T("已连接","Connected"):AdapterHint(),
-            Straight>=0?Mark.Bad:adapterCount==1?Mark.Good:adapterCount.HasValue?Mark.Warn:Mark.Off);
+            Straight>=0?Mark.Bad:adapterCount==1?Mark.Good:adapterCount.HasValue?Mark.Bad:Mark.Off);
         Check(s,3,T("阻断规则","Block rules"),state.Active?state.Limited?T("保留原有规则，待复核","Previous rules kept, review pending"):
+            state.Gap?T("部分应用缺少目录规则","Folder rules missing for some apps"):
             state.FamilyError!=0 && !state.FamilyProblem?T("共 "+state.Filters+" 条，此 Windows 版本仅支持目录规则",state.Filters+" folder rules. This Windows has no package rules"):
             state.FamilyError!=0?T("仅目录规则，身份规则未启用","Folder rules only. Package rules unavailable"):
             state.Families!=null?T("共 "+state.Filters+" 条，含 "+state.Families.Count+" 个应用身份",
                 state.Filters+" rules, including "+state.Families.Count+" package families"):
             T("服务报告 "+state.Filters+" 条",state.Filters+" reported by service"):
             idle && state.Kind!=Kind.Manual?T("未启用","Not active"):T("需要处理","Needs attention"),
-            state.Active?state.Limited || state.FamilyProblem?Mark.Warn:Mark.Good:idle?Mark.Off:Mark.Bad);
+            state.Active?state.Limited || state.FamilyProblem || state.Gap?Mark.Bad:Mark.Good:idle?Mark.Off:Mark.Bad);
 
         s.Text(T("版本与维护","Version and maintenance"),X+6,380,15,t.Ink,true);
         s.Card(X,Care,Wide,Deep*3);

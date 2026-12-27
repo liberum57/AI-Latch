@@ -24,8 +24,8 @@ interface IZoom { float Zoom { get; } }
 
 static class Look {
     public static readonly Color Blue=Color.FromArgb(0,113,227),Green=Color.FromArgb(52,199,89),DeepGreen=Color.FromArgb(18,161,80),
-        Red=Color.FromArgb(255,69,58),DeepRed=Color.FromArgb(200,30,30),Amber=Color.FromArgb(255,159,10),DeepAmber=Color.FromArgb(240,120,0),
-        Gray=Color.FromArgb(167,167,173),DeepGray=Color.FromArgb(124,124,130),Brand=Color.FromArgb(5,195,164),DeepBrand=Color.FromArgb(0,67,80);
+        Red=Color.FromArgb(255,69,58),Amber=Color.FromArgb(255,159,10),
+        Gray=Color.FromArgb(167,167,173);
     static readonly Color[] Accents={DeepGreen,Color.FromArgb(184,73,34),Color.FromArgb(71,92,210),Color.FromArgb(107,66,164)};
     public static Theme Now=Theme.Light;
     public static Color Accented { get { return Now.Dark?Color.FromArgb(64,156,255):Blue; } }
@@ -190,22 +190,13 @@ sealed class Sketch {
     static Pen Round(Color c,float width) {
         return new Pen(c,width) { StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round };
     }
-    public void Shield(float x,float y,float size,Color light,Color deep,bool tick) {
+    public void Emblem(float x,float y,float size,Color tone) {
+        var line=Look.Now.Dark?Look.Now.Ink:global::Emblem.Ink;
         var keep=G.Save();
+        float real=size*G.Transform.Elements[0];
         G.TranslateTransform(x,y);
         G.ScaleTransform(size/256f,size/256f);
-        using(var p=new GraphicsPath())
-        using(var fill=new LinearGradientBrush(new PointF(60,0),new PointF(190,256),light,deep))
-        using(var pen=Round(Color.White,22)) {
-            p.AddBezier(114,11,124,7,132,7,142,11); p.AddLine(142,11,218,40);
-            p.AddBezier(218,40,230,45,233,50,233,65); p.AddBezier(233,65,233,155,210,207,141,244);
-            p.AddBezier(141,244,132,249,124,249,115,244); p.AddBezier(115,244,46,207,23,155,23,65);
-            p.AddBezier(23,65,23,50,26,45,38,40);
-            p.CloseFigure();
-            G.FillPath(fill,p);
-            if(tick) G.DrawLines(pen,new[]{new Point(78,128),new Point(113,162),new Point(181,90)});
-            else { G.DrawLine(pen,128,78,128,140); G.DrawLine(pen,128,181,128,182); }
-        }
+        global::Emblem.Draw(G,real,line,tone==Look.Gray?line:tone);
         G.Restore(keep);
     }
     public void Badge(float x,float y,Color tone,Mark mark,float size=18) {

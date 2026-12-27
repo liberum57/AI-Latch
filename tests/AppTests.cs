@@ -130,7 +130,17 @@ static class AppTests {
         Check(!good.FamilyProblem && Tray.Of(good,Alert.None)==Mood.Good,"no package rules before Windows 11 24H2");
         good.FamilyError=5;
         Check(good.FamilyProblem && Tray.Of(good,Alert.None)==Mood.Bad,"rejected package rules");
-        foreach(Mood mood in Enum.GetValues(typeof(Mood))) using(var icon=Tray.Draw(mood,16)) Check(icon.Width==16,"icon size");
+        foreach(Mood mood in Enum.GetValues(typeof(Mood))) foreach(bool bright in new[]{false,true}) using(var icon=Tray.Draw(mood,24,bright)) using(var image=icon.ToBitmap()) {
+            var core=image.GetPixel(12,12);
+            Color line=bright?Emblem.Ink:Color.White;
+            Check(icon.Width==24 && image.GetPixel(0,0).A==0,"icon without a tile");
+            Check(mood==Mood.Wait?core.ToArgb()==line.ToArgb():mood==Mood.Good?core.G>core.R+80 && core.G>core.B+80:core.R>core.G+80 && core.R>core.B+80,"the core shows the state");
+            bool ring=false; // the shape itself never takes the colour of the state
+            for(int x=0;x<7;x++) ring|=image.GetPixel(x,12).ToArgb()==line.ToArgb();
+            Check(ring,"the line stays visible on this taskbar");
+        }
+        good.FamilyError=0; good.Apps[2]=0;
+        Check(good.Gap && Tray.Of(good,Alert.None)==Mood.Bad,"an application without rules, as in the window");
     }
     static void Logic() {
         var live=ServiceControllerStatus.Running;
@@ -253,11 +263,13 @@ static class AppTests {
             Field("running").SetValue(window,files);
             Check((int)Field("page").GetValue(window)==0,"protection comes first");
             Draw(window,folder,prefix+"home");
+            Check(Get<string>(window,"worn").StartsWith("Good"),"green on the taskbar");
             var primary=Get<Pill>(window,"primary");
             Check(primary.Text==(chinese?"暂停保护":"Pause protection") && primary.Pause,"pause action");
             foreach(var k in new[]{Kind.Missing,Kind.Stopped,Kind.Waiting,Kind.Fault,Kind.Manual,Kind.Paused}) {
                 state.Kind=k;
                 Draw(window,folder,prefix+k);
+                Check(Get<string>(window,"worn").StartsWith(k==Kind.Missing?"Wait":"Bad"),"taskbar icon follows the state");
             }
             Check(primary.Text==(chinese?"开启保护":"Turn on protection"),"one click turns it on");
 
@@ -332,6 +344,10 @@ static class AppTests {
             state.Startup=3;
             Draw(window,folder,prefix+"settings");
             Check(!Get<Toggle>(window,"startup").Checked,"manual startup control");
+            Field("part").SetValue(window,1);
+            Draw(window,folder,prefix+"care");
+            Check(Get<Pill>(window,"repair").Enabled && Get<Pill>(window,"update").Enabled,"maintenance");
+            Field("part").SetValue(window,0);
             state.Startup=2;
             Field("look").SetValue(window,2);
             typeof(MainWindow).GetMethod("ApplyTheme",Private).Invoke(window,null);

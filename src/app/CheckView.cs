@@ -202,7 +202,7 @@ sealed partial class MainWindow {
         } else if(adapterCount!=1) {
             tone=Look.Amber;
             title=adapterCount==0?T("请先打开 Clash","Open Clash first"):T("请确认虚拟网卡","Check the adapter");
-            about=AdapterHint();
+            about=AdapterHint(true);
         } else if(failed) {
             tone=Look.Gray; mark=Mark.Off;
             title=T("没能完成检测","Check not completed");

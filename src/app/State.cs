@@ -30,6 +30,7 @@ class State {
     // which is the case up to version 1.1.
     public HashSet<ulong> Ranges;
     string ranges="";
+    public bool Gap { get { return Active && Array.IndexOf(Apps,0)>=0; } } // an application without any folder rule
     public bool Active { get { return Kind==Kind.Protected || Kind==Kind.Waiting; } }
     public bool Configurable { get { return Startup==2 || Startup==3; } }
     public bool Auto { get { return Startup==2; } }

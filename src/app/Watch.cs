@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -136,7 +137,7 @@ static class Programs {
 // Is a problem worth an interruption? It has to last for two looks, so waking up or a short
 // change stays quiet. While traffic is cut or merely unconfirmed, one reminder in ten minutes is
 // enough, also when a rule of Clash sends single connections out directly, which come and go.
-// A program that Guard does not cover is always reported.
+// A program outside the protected folders is always reported.
 sealed class Incident {
     public enum Step { Keep, Close, Show }
     static readonly TimeSpan Quiet=TimeSpan.FromMinutes(10);
@@ -205,12 +206,12 @@ static class Invite {
     }
 }
 
-// The shield beside the clock. Green is fine, red is worth a look, and the text says why.
+// The mark beside the clock. A green dot is fine, a red one is worth a look, and the text says why.
 enum Mood { Wait, Good, Bad }
 static class Tray {
     public static Mood Of(State state,Alert problem) {
         if(state.Kind==Kind.Starting) return Mood.Wait;
-        return state.Kind==Kind.Protected && problem==Alert.None && !state.Limited && !state.FamilyProblem?Mood.Good:Mood.Bad;
+        return state.Kind==Kind.Protected && problem==Alert.None && !state.Limited && !state.FamilyProblem && !state.Gap?Mood.Good:Mood.Bad;
     }
     public static string Word(State state,Alert problem,bool zh) {
         var mood=Of(state,problem);
@@ -224,13 +225,18 @@ static class Tray {
     }
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
-    public static Icon Draw(Mood mood,int size) {
-        bool good=mood==Mood.Good;
+    // The taskbar has its own light or dark setting, apart from the one for windows.
+    public static bool Bright { get {
+        return Equals(Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","SystemUsesLightTheme",0),1);
+    } }
+    public static Icon Draw(Mood mood,int size,bool bright=false) {
+        Color line=bright?Emblem.Ink:Color.White,core=mood==Mood.Wait?line:mood==Mood.Bad?Look.Red:bright?Look.Green:Emblem.Good;
         using(var image=new Bitmap(size,size)) {
             using(var g=Graphics.FromImage(image)) {
-                var s=new Sketch(g);
-                g.ResetTransform();
-                s.Shield(0,0,size,good?Look.Green:Look.Red,good?Look.DeepGreen:Look.DeepRed,good);
+                g.SmoothingMode=SmoothingMode.AntiAlias;
+                g.PixelOffsetMode=PixelOffsetMode.Half;
+                g.ScaleTransform(size/256f,size/256f);
+                Emblem.Draw(g,size,line,core);
             }
             IntPtr handle=image.GetHicon();
             try { using(var icon=Icon.FromHandle(handle)) return (Icon)icon.Clone(); }
@@ -310,6 +316,7 @@ sealed class Reminder : Form, IZoom {
     const float W=372,H=164;
     readonly int index;
     readonly string title,about;
+    readonly bool calm; // an offer, not a warning
     readonly Pill yes=new Pill { Style=Style.Main },no=new Pill();
     readonly Timer life=new Timer { Interval=25000 };
     public event Action Accepted;
@@ -324,7 +331,7 @@ sealed class Reminder : Form, IZoom {
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window,int attribute,ref int value,int size);
 
     public Reminder(int target,Alert problem,bool zh) {
-        index=target;
+        index=target; calm=problem==Alert.None;
         string name=MainWindow.Called(target);
         if(problem==Alert.None) {
             title=zh?"要检测一下 "+name+" 吗？":"Check "+name+"?";
@@ -395,7 +402,7 @@ sealed class Reminder : Form, IZoom {
         s.App(index,18,18,40);
         s.Text(title,70,30,14.5f,t.Ink,true,0,W-84);
         s.Wrap(about,70,46,W-88,58,12.5f,t.Muted);
-        s.Shield(18,H-42,20,Look.Brand,Look.DeepBrand,true);
+        s.Emblem(18,H-42,20,calm?Look.Green:Look.Red);
         s.Text(MainWindow.Product,44,H-32,12,t.Faint,false,0,80);
     }
     protected override void Dispose(bool disposing) { if(disposing) life.Dispose(); base.Dispose(disposing); }
@@ -439,6 +446,7 @@ sealed class Background : ApplicationContext {
     int missing,starting;
     bool leaving;
     string shown="",next="";
+    bool bright; // taskbar colour the icon was drawn for
     static bool replaced;
     readonly DateTime version=File.GetLastWriteTimeUtc(Setup.Window);
 
@@ -487,11 +495,12 @@ sealed class Background : ApplicationContext {
         starting=mood==Mood.Wait?starting+1:0;
         if(mood==Mood.Wait && starting<12) return;
         string text=MainWindow.Product+": "+Tray.Word(state,problem,MainWindow.Chinese());
-        if(text==shown) { next=""; return; }
-        if(shown!="" && text!=next) { next=text; return; }
-        shown=text; next="";
+        bool now=Tray.Bright;
+        if(text==shown && now==bright) { next=""; return; }
+        if(shown!="" && text!=shown && text!=next) { next=text; return; }
+        shown=text; next=""; bright=now;
         var old=tray.Icon;
-        tray.Icon=Tray.Draw(mood,SystemInformation.SmallIconSize.Width);
+        tray.Icon=Tray.Draw(mood,SystemInformation.SmallIconSize.Width,bright);
         tray.Text=text;
         if(old!=null) old.Dispose();
         else tray.Visible=true;

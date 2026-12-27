@@ -81,8 +81,8 @@ sealed partial class MainWindow : Form, IZoom {
         Text=Product+" "+Package.ToString(3);
         AutoScaleMode=AutoScaleMode.None;
         StartPosition=FormStartPosition.CenterScreen;
-        Icon=Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
         using(var g=CreateGraphics()) Look.Scale=Zoom=g.DpiX/96f;
+        taskbar=2*(int)Math.Round(12*Zoom);
         canvas.Paint+=(s,e)=>PaintPage(e.Graphics);
         Controls.Add(canvas);
         int[] icons={0xEA18,0xE9D9,0xE713};
@@ -108,7 +108,7 @@ sealed partial class MainWindow : Form, IZoom {
         MinimumSize=new Size((int)(Across*Math.Min(most,Zoom*.7f))+frame.Width,(int)(Down*Math.Min(most,Zoom*.7f))+frame.Height);
         ClientSize=SavedSize(area.Size-frame) ?? new Size((int)(Across*Math.Min(most,Zoom)),(int)(Down*Math.Min(most,Zoom)));
         Fit();
-        Resize+=(s,e)=> { timer.Enabled=WindowState!=FormWindowState.Minimized; if(timer.Enabled) Fit(); };
+        Resize+=(s,e)=> { timer.Enabled=WindowState!=FormWindowState.Minimized; if(timer.Enabled) Fit(); else Badge(); };
         Activated+=(s,e)=> { if(IsHandleCreated) { Reload(false); Scan(true); } };
         FormClosed+=(s,e)=> {
             if(WindowState==FormWindowState.Normal) Save("Window",ClientSize.Width+"x"+ClientSize.Height);
@@ -142,6 +142,7 @@ sealed partial class MainWindow : Form, IZoom {
     protected override void Dispose(bool disposing) {
         if(disposing && !IsDisposed) { NetworkChange.NetworkAddressChanged-=NetworkChanged; timer.Dispose(); if(watcher!=null) watcher.Dispose(); if(fetching!=null) fetching.Cancel(); ClearChecks(); beat.Dispose(); }
         base.Dispose(disposing);
+        if(disposing && badge!=null) { badge.Dispose(); badge=null; }
     }
     void Later(Action action) {
         try { if(!IsDisposed && IsHandleCreated) BeginInvoke(action); } catch(InvalidOperationException) { } // closing
@@ -187,6 +188,7 @@ sealed partial class MainWindow : Form, IZoom {
         base.WndProc(ref m);
         if(m.Msg==Asked && Asked!=0) { long index=m.WParam.ToInt64(); if(index>=0 && index<Target.All.Length) OpenCheck((int)index); }
         if(m.Msg==0x1A && look==0 && !IsDisposed && Look.Now.Dark!=SystemDark()) { ApplyTheme(); Draw(); }
+        if(m.Msg==0x1A && badge!=null) Badge(); // also while minimized: the line has to stay visible
     }
 
     // ---- State -------------------------------------------------------------
@@ -205,10 +207,9 @@ sealed partial class MainWindow : Form, IZoom {
         Draw();
     }
     int Exposed { get { return state.Active?Array.IndexOf(coverage,Cover.Outside):-1; } }
-    bool MissingGroup { get { return state.Active && Array.IndexOf(state.Apps,0)>=0; } }
     int PackageOnly { get { return Array.IndexOf(coverage,Cover.PackageOnly); } }
     bool Uncertain { get { return state.Active && (state.Limited || state.FamilyProblem || PackageOnly>=0 ||
-        MissingGroup || Array.IndexOf(coverage,Cover.Unknown)>=0 ||
+        state.Gap || Array.IndexOf(coverage,Cover.Unknown)>=0 ||
         state.Kind==Kind.Protected && adapterCount!=1 && adapterCount!=0); } }
     // Three words for the user: protected, offline, needs attention. Off and checking are neither.
     bool Checking { get { return state.Kind==Kind.Starting || state.Active && !scanComplete; } }
@@ -221,12 +222,17 @@ sealed partial class MainWindow : Form, IZoom {
     } }
     bool Fine { get { return !busy && state.Kind==Kind.Protected && !Checking && !Cut && !Uncertain && Exposed<0 && Straight<0; } }
     bool Idle { get { return running!=null && Array.TrueForAll(coverage,x=>x==Cover.Closed); } }
-    string AdapterHint() {
+    // Stands alone in a table, and with a full stop in a text.
+    string AdapterHint(bool sentence=false) {
+        string hint=AdapterWord();
+        return !sentence || hint.EndsWith("…")?hint:hint+T("。",".");
+    }
+    string AdapterWord() {
         if(!scanComplete) return T("正在检查网卡…","Checking adapters…");
         if(!adapterCount.HasValue) return T("暂时无法读取网卡状态","Adapter status unavailable");
-        if(adapterCount>1) return T("检测到多块 Clash 虚拟网卡，请只保留一块开启","Multiple Clash adapters. Keep only one active.");
-        if(adapterCount==0) return T("请打开 Clash 的 Tun Mode（虚拟网卡模式）","Turn on Tun Mode in Clash.");
-        return T("正在等待服务确认网卡状态","Waiting for the service to confirm the adapter.");
+        if(adapterCount>1) return T("检测到多块 Clash 虚拟网卡，请只保留一块开启","Multiple Clash adapters. Keep only one active");
+        if(adapterCount==0) return T("请打开 Clash 的 Tun Mode（虚拟网卡模式）","Turn on Tun Mode in Clash");
+        return T("正在等待服务确认网卡状态","Waiting for the service to confirm the adapter");
     }
     // Which applications run, and whether Clash is there. Nothing is kept.
     // Windows announces a new or lost adapter, so that part rarely needs a look of its own.
@@ -297,6 +303,24 @@ sealed partial class MainWindow : Form, IZoom {
             SendMessageW(canvas.Handle,11,new IntPtr(1),IntPtr.Zero);
             RedrawWindow(canvas.Handle,IntPtr.Zero,IntPtr.Zero,0x185); // this and all controls, now
         } else canvas.Invalidate();
+        Badge();
+    }
+    // The one colour for the state, wherever the page shows it. Grey says nothing yet.
+    Color Tone { get { return busy || Checking || !Installed?Look.Gray:Fine?Look.Green:Look.Red; } }
+    // The taskbar shows the state too. A minimized window no longer looks, so it makes no claim.
+    Icon badge;
+    string worn="";
+    readonly int taskbar; // the size it is shown at there
+    void Badge() {
+        if(IsDisposed || state==null) return;
+        bool bright=Tray.Bright;
+        var now=Tone;
+        var mood=WindowState==FormWindowState.Minimized || now==Look.Gray?Mood.Wait:now==Look.Green?Mood.Good:Mood.Bad;
+        if(worn==mood+" "+bright) return;
+        worn=mood+" "+bright;
+        var old=badge;
+        Icon=badge=Tray.Draw(mood,taskbar,bright);
+        if(old!=null) old.Dispose();
     }
     void PaintPage(Graphics g) {
         var t=Look.Now;
@@ -304,24 +328,24 @@ sealed partial class MainWindow : Form, IZoom {
         g.Clear(t.Back);
         var s=new Sketch(g);
         g.TranslateTransform(0,-Caption);
-        s.Shield(24,54,34,Look.Brand,Look.DeepBrand,true);
         s.Text(Product,68,63,16,t.Ink,true,0,140);
         s.Text(T("版本 ","Version ")+Package.ToString(3),68,82,12,t.Faint,false,0,140);
         // The same on every page: is it protected right now?
         string word;
-        Color light=Look.Gray,deep=Look.DeepGray,ink=t.Muted;
+        var ink=t.Muted;
         if(busy) word=T("正在处理…","Working…");
         else if(Checking) word=T("正在检查…","Checking…");
-        else if(Fine) { word=T("保护中","Protected"); light=Look.Green; deep=Look.DeepGreen; ink=t.Green; }
-        else if(Cut && Exposed<0 && !Uncertain) { word=T("AI 已断网","AI offline"); light=Look.Amber; deep=Look.DeepAmber; ink=t.Orange; }
+        else if(Fine) { word=T("保护中","Protected"); ink=t.Green; }
+        else if(Cut && Exposed<0 && !Uncertain) { word=T("AI 已断网","AI offline"); ink=t.Red; }
         else {
             word=!Installed?T("尚未安装","Not installed"):Off?T("保护未开启","Protection is off"):T("需要处理","Needs attention");
-            light=Look.Red; deep=Look.DeepRed; ink=t.Red;
+            if(Installed) ink=t.Red;
         }
         float end=canvas.Height/Zoom+Caption;
         s.Fill(16,end-60,184,40,11,t.Card);
-        s.Shield(28,end-51,22,light,deep,Fine);
-        s.Text(word,60,end-40,14,ink,true,0,134);
+        s.Fill(33,end-45,10,10,5,Tone);
+        s.Emblem(25,56,31,Tone);
+        s.Text(word,54,end-40,14,ink,true,0,134);
         if(Preview) s.Text(T("预览版，不改动真实保护","Preview, protection untouched"),18,end-78,12,t.Orange,true,0,188);
         if(page==0) PaintHome(s); else if(page==1) PaintChecks(s); else PaintSettings(s);
     }
