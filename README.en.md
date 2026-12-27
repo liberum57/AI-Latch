@@ -12,14 +12,14 @@ Formerly AI-TUN-Guard. Open the new version and install it over the old name. Pr
 
 - One native service starts with Windows by default. No window needs to stay open.
 - Updates and renamed helpers inside protected folders are covered before they first run.
-- The development version adds separate package rules for Store Codex, ChatGPT Classic and Claude. On their own they block both OpenAI applications in tests. The Store edition of Claude has not been tested separately. A package-only match is still shown as needing attention. Other editions rely on folder protection.
+- Separate package rules exist for the Store editions of Codex, ChatGPT Classic and Claude. On their own they block both OpenAI applications in tests. The Store edition of Claude has not been tested separately. A package-only match is still shown as needing attention. Other editions rely on folder protection.
 - The service rechecks registered locations when Windows reports an installer change. If a location disappears from discovery, its rules remain for at least one minute and until the folder is confirmed gone. A launch outside the protected folders can still precede registration or rule installation.
 - Uses the virtual adapter Clash already has. No change to Clash settings or scripts, no extra adapter, no routing change.
 - No driver, no second proxy core, no telemetry.
 
 **Requirements**: 64-bit Windows 11 24H2 or later (Windows 10 22H2 and earlier Windows 11 can install it and get folder rules only. They are untested themselves. Windows Server 2022, which has no package rules either, passes the tests), and the Clash client described above. Nothing else to configure or install.
 
-This guide describes version 1.2.1, which is in development and not released. The published version is still 1.0.0 under the former name. The new file name starts with 1.2.0. See the [validation record](docs/VALIDATION.md) for what has been tested.
+This guide describes version 1.2.1, the first one published under the new name. See the [validation record](docs/VALIDATION.md) for what has been tested.
 
 **Use**. Download `AI-Latch.exe` from [Releases](https://github.com/liberum57/AI-Latch/releases/latest), open it, choose Install. If no Clash adapter is found, it asks before installing. Once the window shows Protected, close it. If it shows Needs attention, read the reason before using AI apps. If it shows AI apps are offline, open Clash Verge and turn on Tun Mode. To upgrade, choose Check now and then Update now in Settings, or open the newer file and choose Update. Do not uninstall first. If the new service fails to start, the installer attempts to restore the previous service and window. Check protection before using AI apps again.
 
