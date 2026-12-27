@@ -151,7 +151,8 @@ public:
     // Losing a pipe is not evidence that the core stopped using Direct.
     // Only a fresh answer from the TUN owner can lift a previous Direct decision.
     // Every pipe has its own share of the time, so one that hangs cannot hide the others.
-    bool refresh(bool adapterChanged=false) {
+    // present: a tunnel is up. Then a core without one has no say, however it is set itself.
+    bool refresh(bool present,bool adapterChanged=false) {
         const ULONGLONG begin=GetTickCount64(),end=begin+800;
         Way now=way,other;
         now.observed=false;
@@ -168,9 +169,9 @@ public:
             for(const auto &name:pipes()) {
                 if(name==previous || GetTickCount64()>=end) continue;
                 if(!ask(name,other,adapter,std::min(end,GetTickCount64()+250))) continue;
-                heard=true;
+                heard|=adapter || !present;
                 if(!adapter) {
-                    if(other.direct && !now.direct) { now=other; now.observed=false; }
+                    if(!present && other.direct && !now.direct) { now=other; now.observed=false; }
                     continue;
                 }
                 now=other;

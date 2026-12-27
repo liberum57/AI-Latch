@@ -182,7 +182,7 @@ class Worker {
         const auto now=GetTickCount64();
         bool changed=false;
         if(adapterChanged || now>=nextGlance) {
-            changed=core.refresh(adapterChanged);
+            changed=core.refresh(adapter!=0,adapterChanged);
             nextGlance=now+(adapterChanged?500:core.way.observed?ModeCheck:ProcessCheck);
         }
         if(!spans.empty() && now>=nextProcess) {
@@ -260,8 +260,9 @@ public:
             }
             // Ask a core that just started at once, and again after a moment: its pipe may come later.
             const UINT64 there=tunnel::find();
-            glance(there!=adapter);
+            const bool moved=there!=adapter;
             adapter=there;
+            glance(moved);
             request.receive(spans,grown);
             rescanned|=grown;
             grown=false;

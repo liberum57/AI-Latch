@@ -54,30 +54,35 @@ static void search() {
     const std::string aside=R"({"mode":"direct","mixed-port":7999,"tun":{"enable":false}})";
     clash::Core core;
     const Pipe stuck(L"a-mihomo-stuck",""),garbage(L"b-mihomo-garbage","{not json"),other(L"c-mihomo-other",aside);
-    core.refresh();
+    core.refresh(true);
+    expect(!core.way.observed && !core.way.direct,"a core without an adapter has no say beside one");
+    core.refresh(false);
     expect(!core.way.observed && core.way.direct && core.way.ports==std::vector<UINT16>{7999},"a direct core without an adapter");
     {
         const Pipe pipe(L"d-mihomo-lab",rule);
         const auto begin=GetTickCount64();
-        core.refresh();
+        core.refresh(true);
         expect(core.way.observed && !core.way.direct && core.way.ports.empty(),"found beside pipes that hang or lie");
         expect(GetTickCount64()-begin<1000,"the search has a limit");
-        core.refresh();
+        core.refresh(true);
         expect(core.way.observed,"asked again by name");
     }
+    core.refresh(true);
+    core.refresh(true);
+    expect(!core.way.observed && !core.way.direct,"the other core does not take over from a silent one");
 }
 static void silence() {
     const std::string rule=R"({"mode":"rule","tun":{"enable":true}})",direct=R"({"mode":"direct","mixed-port":7890,"tun":{"enable":true}})";
     clash::Core core;
-    { const Pipe pipe(L"mihomo-lab",rule); core.refresh(); }
+    { const Pipe pipe(L"mihomo-lab",rule); core.refresh(true); }
     expect(core.way.observed,"observed");
-    expect(!core.refresh() && core.way.observed,"one silent moment alarms nobody");
-    expect(core.refresh() && !core.way.observed && !core.way.direct,"a second one is reported");
-    { const Pipe pipe(L"mihomo-lab",direct); expect(core.refresh() && core.way.observed && core.way.direct,"back in direct mode"); }
-    for(int i=0;i<4;++i) core.refresh();
+    expect(!core.refresh(true) && core.way.observed,"one silent moment alarms nobody");
+    expect(core.refresh(true) && !core.way.observed && !core.way.direct,"a second one is reported");
+    { const Pipe pipe(L"mihomo-lab",direct); expect(core.refresh(true) && core.way.observed && core.way.direct,"back in direct mode"); }
+    for(int i=0;i<4;++i) core.refresh(true);
     expect(!core.way.observed && core.way.direct && core.way.ports.size()==1,"silence never lifts a direct decision");
-    { const Pipe pipe(L"mihomo-lab",rule); expect(core.refresh() && core.way.observed && !core.way.direct,"only an answer lifts it"); }
-    expect(core.refresh(true) && !core.way.observed,"no patience after the adapter changed");
+    { const Pipe pipe(L"mihomo-lab",rule); expect(core.refresh(true) && core.way.observed && !core.way.direct,"only an answer lifts it"); }
+    expect(core.refresh(true,true) && !core.way.observed,"no patience after the adapter changed");
 }
 int wmain() {
     using namespace catalog;
