@@ -137,8 +137,11 @@ def rule_trip(wire):
                         time.sleep(1.5)
                         state("protected", "unrelated process ignored", 3, inspected=True, direct=False)
                     else:
+                        until(lambda: subprocess.run([str(image), "reach", "38650"], timeout=6).returncode == 1,
+                              "rule: blocked live app", 10)
+                        denied_at = time.monotonic()
                         state("waiting", "rule direct to offline", 10, ruleBlock=True, direct=True)
-                        print(f"RULE confirmation {time.monotonic()-before:.3f}s", flush=True)
+                        print(f"RULE live refusal {denied_at-before:.3f}s full report {time.monotonic()-before:.3f}s", flush=True)
             finally:
                 child.kill()
                 child.wait(timeout=5)

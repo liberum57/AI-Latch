@@ -110,20 +110,24 @@ def unlisted(wire):
 def transition(token, wire):
     """Measure the polling window separately from enforcement after commit."""
     import threading
+    # Keep a named protected program running so the early pass can see it.
+    running = CLIENT.with_name("gemini.exe")
+    shutil.copyfile(CLIENT, running)
+    holder = subprocess.Popen([str(running), "hold"], stdin=subprocess.PIPE)
     stop = threading.Event()
     observations = []
 
     def probe():
         while not stop.is_set():
             started = time.monotonic()
-            result = subprocess.run([str(CLIENT), "reach", "38650"], timeout=6).returncode
-            observations.append((started, result))
+            result = subprocess.run([str(running), "reach", "38650"], timeout=6).returncode
+            observations.append((started, result, time.monotonic()))
             stop.wait(0.08)
 
     thread = threading.Thread(target=probe)
     thread.start()
     try:
-        until(lambda: any(code == 0 for _, code in observations), "pre-switch control", 8)
+        until(lambda: any(code == 0 for _, code, _ in observations), "pre-switch control", 8)
         before = time.monotonic()
         packets = wire.count
         switch(token, "direct")
@@ -133,9 +137,15 @@ def transition(token, wire):
     finally:
         stop.set()
         thread.join()
-    after = [c for t, c in observations if t >= committed]
-    last = max((t - before for t, c in observations if c == 0 and t >= before), default=0)
-    print(f"TRANSITION confirmation {committed-before:.3f}s last local success {last:.3f}s probes after {len(after)}")
+        holder.kill()
+        holder.wait(timeout=5)
+    after = [c for t, c, _ in observations if t >= committed]
+    last = max((t - before for t, c, _ in observations if c == 0 and t >= before), default=0)
+    first = min((finished-before for t, c, finished in observations if t >= before and c == 1), default=None)
+    if first is None:
+        raise RuntimeError("No denied connection after Direct")
+    print(f"TRANSITION confirmation {committed-before:.3f}s first denied probe completed {first:.3f}s "
+          f"last local success {last:.3f}s probes after {len(after)}")
     expect(bool(after) and all(c == 1 for c in after), True)
     expect(wire.count, packets)
 

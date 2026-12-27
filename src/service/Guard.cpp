@@ -300,6 +300,9 @@ public:
             const bool moved=there!=adapter;
             adapter=there;
             glance(moved);
+            const bool urgent=settled && current!=0 && !report.way.direct && core.way.direct;
+            std::set<catalog::Span> live;
+            if(urgent && catalog::running(spans,report.incomplete,&live)) grown=true;
             request.receive(spans,grown);
             rescanned|=grown;
             grown=false;
@@ -308,6 +311,7 @@ public:
             const bool keep=automatic(),same=core.way==report.way;
             // Close even if persistence failed. Never report a healthy pass in that case.
             const bool stored=!core.way.direct || saved.remember(core.way);
+            if(urgent) engine->closeLive(live,core.way.ports,keep);
             const auto change=engine->apply(spans,luid,core.way.ports,keep);
             if(!stored || !saved.remember(core.way)) throw filters::Failure("save block state",ERROR_WRITE_FAULT);
             paths=rescanned;

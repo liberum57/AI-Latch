@@ -341,6 +341,14 @@ static class AppTests {
                 Check(Get<string>(window,"worn").StartsWith(k==Kind.Missing?"Wait":"Bad"),"taskbar icon follows the state");
             }
             Check(primary.Text==(chinese?"开启保护":"Turn on protection"),"one click turns it on");
+            state.Kind=Kind.Waiting;
+            state.Direct=true;
+            state.RuleBlock=true;
+            Draw(window,folder,prefix+"rule-block");
+            Check(primary.Text==(chinese?"复核并重试":"Recheck rules") && !primary.Pause,"retry without pausing protection");
+            state.RuleBlock=false;
+            Draw(window,folder,prefix+"direct-block");
+            Check(primary.Pause && Get<string>(window,"worn").StartsWith("Bad"),"whole core recovers automatically");
 
             // A running program decides about the green mark, not its name.
             state=State.Parse(ServiceControllerStatus.Running,2,Data.Replace("534","24").Replace("[39,37,5,8]","[1,1,1,1]")
@@ -393,11 +401,15 @@ static class AppTests {
             taken[0]=DateTime.UtcNow;
             Draw(window,folder,prefix+"risk");
             Check(!(bool)expired.GetValue(window,null) && probe.Style==Style.Plain,"fresh result");
+            var previous=state;
+            state=State.Parse(ServiceControllerStatus.Running,2,Data);
             state.Direct=true;
+            state.Changed=previous.Changed;
+            typeof(MainWindow).GetMethod("Reload",Private).Invoke(window,new object[]{false});
             Draw(window,null,"direct invalidates exit");
-            Check(!probe.Enabled,"no exit check during direct mode");
-            state.Direct=false;
-            typeof(MainWindow).GetMethod("Outdate",Private).Invoke(window,null);
+            Check(!probe.Enabled && (bool)expired.GetValue(window,null),"direct mode invalidates a fresh result");
+            state=previous;
+            typeof(MainWindow).GetMethod("Reload",Private).Invoke(window,new object[]{false});
             Draw(window,folder,prefix+"expired");
             Check((bool)expired.GetValue(window,null) && probe.Style==Style.Main,"the network changed");
             Get<bool[]>(window,"outdated")[0]=false;

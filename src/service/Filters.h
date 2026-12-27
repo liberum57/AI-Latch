@@ -299,7 +299,8 @@ public:
         return out;
     }
 private:
-    Change sync(const std::vector<catalog::Span> &spans,UINT64 luid,const std::vector<UINT16> &ports,bool persistent,DWORD &familyError) {
+    static std::map<GUID,Rule,Less> desired(const std::vector<catalog::Span> &spans,UINT64 luid,
+                                            const std::vector<UINT16> &ports,bool persistent,bool packages) {
         std::map<GUID,Rule,Less> wanted;
         const auto add=[&](const std::wstring &target,const catalog::Span *span,const wchar_t *family) {
             for(int i=0;i<4;++i) {
@@ -311,7 +312,11 @@ private:
             }
         };
         for(const auto &span:spans) add(std::to_wstring(span.app)+L"|"+span.low,&span,nullptr);
-        if(!familyError) for(const auto *family:Families) add(std::wstring(L"package-v1|")+family,nullptr,family);
+        if(packages) for(const auto *family:Families) add(std::wstring(L"package-v1|")+family,nullptr,family);
+        return wanted;
+    }
+    Change sync(const std::vector<catalog::Span> &spans,UINT64 luid,const std::vector<UINT16> &ports,bool persistent,DWORD &familyError) {
+        auto wanted=desired(spans,luid,ports,persistent,!familyError);
         Transaction transaction(handle);
         owner();
         bool hadFamilies=false;
@@ -338,6 +343,20 @@ private:
         return change;
     }
 public:
+    // When switching from an open tunnel to a block, protect live programs
+    // first. Add only the final block rules, without withdrawing a single old
+    // filter. The full transaction below reuses their keys and always follows,
+    // including after a process exit, a duplicate key or an aborted early pass.
+    void closeLive(const std::set<catalog::Span> &live,const std::vector<UINT16> &ports,bool persistent) {
+        if(live.empty()) return;
+        const std::vector<catalog::Span> active(live.begin(),live.end());
+        const auto priority=desired(active,0,ports,persistent,false);
+        try {
+            Transaction transaction(handle);
+            for(const auto &item:priority) insert(item.first,item.second,0,persistent);
+            transaction.commit();
+        } catch(const Failure &) { /* full pass still required */ }
+    }
     // A rejected first package installation must not prevent the directory rules.
     // Abort the whole transaction before retrying. Never withdraw working package
     // rules on a later failure. The next service pass retries the full set.

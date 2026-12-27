@@ -325,7 +325,7 @@ inline int named(const std::wstring &file) {
 // keep it like any other range until the file is gone. A name can only add a block, so a false
 // one harms nobody but itself. True when something was added.
 constexpr size_t DiscoveryLimit=400;
-inline bool running(std::vector<Span> &spans,bool &incomplete) {
+inline bool running(std::vector<Span> &spans,bool &incomplete,std::set<Span> *live=nullptr) {
     incomplete=false;
     const HANDLE list=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
     if(list==INVALID_HANDLE_VALUE) { incomplete=true; return false; }
@@ -344,11 +344,17 @@ inline bool running(std::vector<Span> &spans,bool &incomplete) {
         CloseHandle(process);
         if(!ok || !size) { if(!ok) incomplete=true; continue; }
         const std::wstring file=lower(std::wstring(path.data(),size));
-        if(find(spans,file)>=0) continue;
+        if(find(spans,file)>=0) {
+            if(live) {
+                const auto full=file+L'\0';
+                for(const auto &s:spans) if(starts(full,s.low)) { live->insert(s); break; }
+            }
+            continue;
+        }
         if(!acceptable(file,false)) { incomplete=true; continue; }
         const auto single=image(app,file);
         if(spans.size()+extra.size()>=DiscoveryLimit && !extra.count(single)) incomplete=true;
-        else extra.insert(single);
+        else { extra.insert(single); if(live) live->insert(single); }
     }
     CloseHandle(list);
     if(extra.empty()) return false;
