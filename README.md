@@ -8,7 +8,7 @@
 
 [English](README.en.md) · [架构](docs/ARCHITECTURE.md) · [验证记录](docs/VALIDATION.md) · [旧版 PowerShell Guard](docs/LEGACY.md)
 
-> 下文描述开发中的 1.2.0，尚未发布。它在一次性 Windows 测试机上做过隔离测试和未登录的官方客户端验证，登录后的长期使用、睡眠和换网仍在日常使用中观察。已发布的是 1.1.0。详见[验证记录](docs/VALIDATION.md)。
+> 下文描述开发中的 1.2.0，尚未发布。它在一次性 Windows 测试机上做过隔离测试和未登录的官方客户端验证，登录后的长期使用、睡眠和换网仍在日常使用中观察。公开发布的仍是旧名称的 1.0.0，新文件名从 1.2.0 起使用。详见[验证记录](docs/VALIDATION.md)。
 
 ## 特点
 

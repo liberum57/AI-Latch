@@ -242,7 +242,8 @@ def renewal(old):
         before = status()["filters"]
         for value, data in (("DisplayName", "Antigravity"), ("InstallLocation", str(custom.parent))):
             subprocess.run(["reg", "add", key, "/v", value, "/d", data, "/f"], check=True, capture_output=True, timeout=10)
-        until(lambda: status().get("filters", 0) > before, f"{START} covers the folder", 75)
+        # The old service looks after a minute without events. A network event shortly before starts that minute anew.
+        until(lambda: status().get("filters", 0) > before, f"{START} covers the folder", 130)
         # From here on only the old rules know this folder, as after its user signed out.
         subprocess.run(["sc.exe", "stop", home().name], check=True, timeout=20, capture_output=True)
         until(lambda: pid() == 0, "old service stopped")
