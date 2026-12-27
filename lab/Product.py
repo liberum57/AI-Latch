@@ -70,6 +70,25 @@ def reachable(exe, port):
     subprocess.run([str(exe), "reach", str(port)], check=True, timeout=10)
 
 
+def closed(exe, port):
+    done = subprocess.run([str(exe), "reach", str(port)], timeout=10)
+    if done.returncode != 1:  # refused by Windows, not merely unanswered
+        raise RuntimeError(f"Local port not closed: {done.returncode}")
+
+
+def unlisted():
+    copy = ROOT / "Unlisted" / "claude.exe"
+    copy.parent.mkdir(exist_ok=True)
+    shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe", copy)  # only has to keep running
+    before = status()["apps"][1]
+    proc = subprocess.Popen([str(copy), "/d", "/k"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    try:
+        until(lambda: status()["apps"][1] > before, "unknown place to covered", 25)
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 def sample(label):
     script = (f"$p=Get-Process -Id {pid()}; $c=$p.TotalProcessorTime.TotalMilliseconds; Start-Sleep 15; $p.Refresh(); "
               "'{0:n2} MiB working set, {1:n2} MiB private, {2:n1} ms CPU in 15 s, {3} threads, {4} handles' -f "
@@ -263,9 +282,20 @@ def main():
         case("proxy running, IPv6 route around it: only the ordinary program leaves", refused_v6)
 
         switch(token, "direct")
-        case("known limit: in Direct mode the core itself connects directly", wire.expect, CLIENT, True)
+        case("Direct mode noticed", until, lambda: status().get("direct") is True, "direct mode to offline", 15)
+        case("Direct mode: application offline", denied, wire, CLIENT)
+        case("Direct mode: local proxy port closed", closed, CLIENT, 38650)
+        case("Direct mode: ordinary program unaffected", reachable, CONTROL, 38650)
+        case("Direct mode: application loopback works", subprocess.run, [str(CLIENT), "pass"], check=True, timeout=15)
         switch(token, "rule")
+        case("rule mode noticed", until, lambda: status().get("state") == "protected", "rule mode to protected", 15)
         case("rule mode again", retry, CLIENT)
+        case("local proxy port open again", reachable, CLIENT, 38650)
+        switch(token, "global")  # its group starts with DIRECT
+        case("Global mode without a node noticed", until, lambda: status().get("direct") is True, "global direct to offline", 15)
+        switch(token, "rule")
+        case("rule mode after Global", until, lambda: status().get("state") == "protected", "global to protected", 15)
+        case("a copy from an unknown place is covered", unlisted)
 
         sample("protected idle")
         old = pid()

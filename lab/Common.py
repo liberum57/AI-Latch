@@ -158,6 +158,7 @@ def core(token):
     Path("config.yaml").write_text(f"""mixed-port: 38650
 allow-lan: false
 external-controller: 127.0.0.1:38653
+external-controller-pipe: \\\\.\\pipe\\mihomo-lab
 secret: "{token}"
 mode: rule
 ipv6: true

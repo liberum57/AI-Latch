@@ -140,8 +140,8 @@ sealed partial class MainWindow {
             T("需要 64 位 Windows 10 22H2 或更新版本","Requires 64-bit Windows 10 22H2 or later"),Supported?Mark.Good:Mark.Bad);
         Check(s,1,T("后台服务","Background service"),!Installed?T("未安装","Not installed"):state.Running?T("正在运行","Running"):
             T("未运行","Not running"),state.Running?Mark.Good:idle?Mark.Off:Mark.Bad);
-        Check(s,2,T("Clash 虚拟网卡","Clash adapter"),Straight>=0?T("已连接，但 Clash 正在直连","Connected, but Clash is direct"):adapterCount==1?T("已连接","Connected"):AdapterHint(),
-            Straight>=0?Mark.Bad:adapterCount==1?Mark.Good:adapterCount.HasValue?Mark.Bad:Mark.Off);
+        Check(s,2,T("Clash 虚拟网卡","Clash adapter"),Straight>=0 || state.Direct && adapterCount==1?T("已连接，但 Clash 正在直连","Connected, but Clash is direct"):adapterCount==1?T("已连接","Connected"):AdapterHint(),
+            Straight>=0 || state.Direct?Mark.Bad:adapterCount==1?Mark.Good:adapterCount.HasValue?Mark.Bad:Mark.Off);
         Check(s,3,T("阻断规则","Block rules"),state.Active?state.Limited?T("保留原有规则，待复核","Previous rules kept, review pending"):
             state.Gap?T("部分应用缺少目录规则","Folder rules missing for some apps"):
             state.FamilyError!=0 && !state.FamilyProblem?T("共 "+state.Filters+" 条，此 Windows 版本仅支持目录规则",state.Filters+" folder rules. This Windows has no package rules"):

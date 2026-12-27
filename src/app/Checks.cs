@@ -82,14 +82,13 @@ class ExitLocation {
     // Empty, zero or null means it could not be verified.
     public int Delay,ApiDelay;   // milliseconds for one complete request
     public bool? Refused;        // the service rejects this territory
-    public string Udp="",UdpCountry="";               // the address UDP leaves from
+    public string Udp="",UdpCountry="",UdpNetwork=""; // the address UDP leaves from
     public string Dns="",DnsCountry="",DnsNetwork=""; // the server that finally looks up names
+    public Repute Known=new Repute(); // what a database says about the address
     public string Status=""; // none, minor, major, critical or maintenance, from its status page
 
-    // The big public resolvers answer from many places. Another region alone means nothing there.
-    public bool PublicDns { get { return Regex.IsMatch(DnsNetwork,@"\A(Google|Cloudflare|Quad9|Cisco OpenDNS)\b"); } }
-    public bool DnsOff { get { return DnsCountry!="" && DnsCountry!=Country && !PublicDns; } }
-    public bool UdpOff { get { return UdpCountry!="" && UdpCountry!=Country; } }
+    // UDP leaves like the sites in China, while the service sees another address.
+    public bool UdpDirect { get { return Udp!="" && Udp==Home && Udp!=Address; } }
     // One exit for sites in China and for the service. In Direct mode Clash sends everything out
     // the same way, past the block of the service. One node for all sites looks just the same.
     // Different exits prove nothing about the application.
@@ -174,8 +173,10 @@ class ExitLocation {
 
 // What is known about an address, and what a site in China reports.
 sealed class Info { public string Country="",City="",Asn="",Network=""; }
+// One database, passed on as it is and without a score. Null and empty mean it did not say.
+sealed class Repute { public string Type=""; public bool? Vpn,Proxy,Tor,Crawler,Abuse; }
 static class Registrar {
-    public const string IpInfo="ipinfo.io",China="myip.ipip.net";
+    public const string IpInfo="ipinfo.io",China="myip.ipip.net",Repute="proxycheck.io";
     static Dictionary<string,object> Read(string json) {
         return (Dictionary<string,object>)new JavaScriptSerializer { MaxJsonLength=16384,RecursionLimit=8 }.DeserializeObject(json);
     }
@@ -190,6 +191,17 @@ static class Registrar {
         if(!ExitLocation.ValidCountry(country as string)) throw new InvalidDataException();
         var owner=Regex.Match(Clean(org),@"\A(AS[0-9]{1,10})(?: (.+))?\z");
         return new Info { Country=(string)country,City=Clean(city),Asn=owner.Groups[1].Value,Network=owner.Groups[2].Value };
+    }
+    public static Repute Judge(string json,string ip) {
+        object row,part,value;
+        if(!Read(json).TryGetValue(ip,out row)) throw new InvalidDataException(); // no free question left, for example
+        var all=(Dictionary<string,object>)row;
+        var found=(Dictionary<string,object>)all["detections"];
+        Func<string,bool?> says=name=>found.TryGetValue(name,out value)?value as bool?:null;
+        string type=all.TryGetValue("network",out part) && ((Dictionary<string,object>)part).TryGetValue("type",out value)?Clean(value):"";
+        var r=new Repute { Type=says("hosting")==true?"Hosting":type,Vpn=says("vpn"),Proxy=says("proxy"),Tor=says("tor"),Crawler=says("scraper"),Abuse=says("compromised") };
+        if(all.TryGetValue("attack_history",out part) && part!=null) r.Abuse=true;
+        return r;
     }
     public static string[] Home(string json) { // address and place, in Chinese
         var data=(Dictionary<string,object>)Read(json)["data"];
@@ -363,6 +375,7 @@ static class ExitCheck {
         int delay=0,apiDelay=0;
         bool? refused=null;
         Info exit=new Info(),server=new Info(),other=new Info();
+        var repute=new Repute();
         object gate=new object(); // for everything above
         Func<ExitLocation> compose=()=> {
             // What the service itself says comes first.
@@ -372,9 +385,9 @@ static class ExitCheck {
             r.General=general; r.GeneralCountry=ExitLocation.ValidCountry(generalCountry)?generalCountry:"";
             r.Home=home[0]; r.HomePlace=home[1];
             r.City=exit.Country==land?exit.City:""; r.Asn=exit.Asn; r.Network=exit.Network;
-            r.Udp=udp; r.UdpCountry=udp!="" && udp==seen?land:other.Country;
+            r.Udp=udp; r.UdpCountry=udp!="" && udp==seen?land:other.Country; r.UdpNetwork=udp!="" && udp==seen?exit.Network:other.Network;
             r.Dns=dns; r.DnsCountry=server.Country; r.DnsNetwork=server.Network;
-            r.Delay=delay; r.ApiDelay=apiDelay; r.Refused=refused; r.Status=status;
+            r.Delay=delay; r.ApiDelay=apiDelay; r.Refused=refused; r.Status=status; r.Known=repute;
             return r;
         };
         using(var own=CancellationTokenSource.CreateLinkedTokenSource(token)) try {
@@ -445,6 +458,15 @@ static class ExitCheck {
                     if(code!=200) return;
                     string found=Regex.Match(body,"\"indicator\"\\s*:\\s*\"(none|minor|major|critical|maintenance)\"").Groups[1].Value;
                     lock(gate) status=found;
+                },
+                ()=> {
+                    known.Task.Wait(stop);
+                    if(seen=="") return;
+                    int code;
+                    string body=Brief(nic,Registrar.Repute,"/v3/"+seen,stop,out code);
+                    if(code!=200) return;
+                    var found=Registrar.Judge(body,seen);
+                    lock(gate) repute=found;
                 }
             };
             int next=-1;

@@ -18,8 +18,10 @@ concurrency:
 
 # Only a failure on main fails the run, because GitHub mails about every failed run.
 # On other branches the run is green even when a job failed: read each job.
+# [build] in the message only builds the package, for a local trial before the tests.
 jobs:
   guard-tests:
+    if: ${{ !contains(github.event.head_commit.message, '[build]') }}
     runs-on: windows-latest
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     timeout-minutes: 15
@@ -37,6 +39,7 @@ jobs:
         run: python -B -m unittest discover -s tests -v
 
   service-build:
+    if: ${{ !contains(github.event.head_commit.message, '[build]') }}
     runs-on: windows-2025
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     timeout-minutes: 6
@@ -49,7 +52,7 @@ jobs:
         run: ./tests/test_service.ps1 -OutDir "$env:RUNNER_TEMP\service"
 
   product-lab:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]')
     # Server 2022 has the older kernel (20348) without package rules, like Windows 10 and Windows 11 before 24H2.
     runs-on: ${{ matrix.system }}
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
@@ -67,7 +70,7 @@ jobs:
         run: ./lab/Run.ps1 -Test Product
 
   network-lab:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]')
     # Server 2022 has the older kernel (20348) without package rules, like Windows 10 and Windows 11 before 24H2.
     runs-on: ${{ matrix.system }}
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
@@ -87,7 +90,7 @@ jobs:
         run: ./lab/Run.ps1 -Test Network
 
   setup-lab:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]')
     runs-on: windows-2025
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     timeout-minutes: 20
@@ -107,7 +110,7 @@ jobs:
         run: ./lab/Run.ps1 -Test Setup
 
   stress-lab:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]')
     runs-on: windows-2025
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     timeout-minutes: 25
@@ -124,7 +127,7 @@ jobs:
         run: ./lab/Run.ps1 -Test ${{ matrix.test }}
 
   real-lab:
-    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[real]')
+    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]') && contains(github.event.head_commit.message, '[real]')
     runs-on: windows-2025
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     timeout-minutes: 20
@@ -157,7 +160,7 @@ jobs:
           if-no-files-found: error
 
   soak:
-    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[soak]')
+    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]') && contains(github.event.head_commit.message, '[soak]')
     runs-on: windows-2025
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     timeout-minutes: 50

@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 // The real icons of the installed applications, read from the Start menu when the
 // window opens. No third-party artwork is stored in this project.
@@ -47,19 +48,41 @@ static class AppIcons {
            name.IndexOf("mihomo",StringComparison.OrdinalIgnoreCase)>=0) return 4;
         return -1;
     }
+    // The usual names. Asking for them takes a third of the time of a walk through the Start menu.
+    static readonly string[] Usual={"0OpenAI.Codex_2p2nqsd0c76g0!App","0OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0!ChatGPT",
+        "1Claude_pzs8sxrjxfjjc!Claude","1com.squirrel.AnthropicClaude.claude","2com.google.gemini.windows",
+        "3electron.app.Antigravity","4io.github.clash-verge-rev.clash-verge-rev"};
+    static readonly ManualResetEvent usual=new ManualResetEvent(false);
+    static bool Complete { get { return Clash!=null && Array.IndexOf(Apps,null)<0; } }
+    // Started before the window, so that its first picture normally has the real icons.
+    public static void Start() {
+        var worker=new Thread(Load) { IsBackground=true };
+        worker.SetApartmentState(ApartmentState.STA);
+        worker.Start();
+    }
+    public static event Action Found; // everything is read, on the loading thread
+    public static void Wait(int milliseconds) { usual.WaitOne(milliseconds); }
+    static void Take(int index,string id) {
+        if((index==4?Clash:Apps[index])!=null) return;
+        var image=Read(id);
+        if(image==null) return;
+        if(index==4) Clash=new AppIcon(image); else Apps[index]=new AppIcon(image);
+    }
     // Needs a single-threaded apartment. Missing icons fall back to drawn symbols.
     public static void Load() {
-        try {
+        try { foreach(string known in Usual) Take(known[0]-'0',known.Substring(1)); }
+        catch(Exception) { } // decoration only
+        usual.Set();
+        if(!Complete) try {
             dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
             foreach(dynamic item in shell.NameSpace("shell:AppsFolder").Items()) {
                 string id=item.Path;
                 int index=Match((string)item.Name,id);
-                if(index<0 || (index==4?Clash:Apps[index])!=null) continue;
-                var image=Read(id);
-                if(image==null) continue;
-                if(index==4) Clash=new AppIcon(image); else Apps[index]=new AppIcon(image);
+                if(index>=0) Take(index,id);
             }
-        } catch(Exception) { } // decoration only
+        } catch(Exception) { }
+        var found=Found;
+        if(found!=null) found();
     }
 
     [StructLayout(LayoutKind.Sequential)] struct Extent { public int Width,Height; }

@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <sddl.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <set>
 #include <string>
@@ -55,9 +56,22 @@ inline const Root UserRoots[]={
     {ChatGPT,LR"(.vscode\extensions\openai.)"},
     {ChatGPT,LR"(.cursor\extensions\openai.)"},
     {ChatGPT,LR"(.antigravity\extensions\openai.)"},
+    {ChatGPT,LR"(.windsurf\extensions\openai.)"},
+    {ChatGPT,LR"(.vscode-insiders\extensions\openai.)"},
     {Claude,LR"(.vscode\extensions\anthropic.)"},
     {Claude,LR"(.cursor\extensions\anthropic.)"},
     {Claude,LR"(.antigravity\extensions\anthropic.)"},
+    {Claude,LR"(.windsurf\extensions\anthropic.)"},
+    {Claude,LR"(.vscode-insiders\extensions\anthropic.)"},
+    // Other package managers for the command-line programs. The version is the open part.
+    {ChatGPT,LR"(AppData\Roaming\nvm\*\node_modules\@openai\)"},
+    {Claude,LR"(AppData\Roaming\nvm\*\node_modules\@anthropic-ai\)"},
+    {ChatGPT,LR"(.bun\install\global\node_modules\@openai\)"},
+    {Claude,LR"(.bun\install\global\node_modules\@anthropic-ai\)"},
+    {ChatGPT,LR"(scoop\apps\codex\)"},
+    {Claude,LR"(scoop\apps\claude-code\)"},
+    {ChatGPT,LR"(AppData\Local\Programs\OpenAI\)"},
+    {Claude,LR"(.claude\local\)"},
     {Gemini,LR"(AppData\Local\Google\Gemini\)"},
     {Antigravity,LR"(AppData\Local\Programs\Antigravity)"},
     {Antigravity,LR"(AppData\Local\antigravity-updater\)"},
@@ -70,6 +84,8 @@ inline const Root VolumeRoots[]={
     {Claude,LR"(WindowsApps\Claude_)"},
     {ChatGPT,LR"(Program Files\WinGet\Packages\OpenAI.)"},
     {Claude,LR"(Program Files\WinGet\Packages\Anthropic.)"},
+    {ChatGPT,LR"(Program Files\nodejs\node_modules\@openai\)"},
+    {Claude,LR"(Program Files\nodejs\node_modules\@anthropic-ai\)"},
     {Gemini,LR"(Program Files\Google\Gemini\)"},
     {Antigravity,LR"(Program Files\Antigravity)"},
 };
@@ -279,6 +295,48 @@ inline std::vector<Span> discover(InstallWatch *watch=nullptr,bool watchUsers=tr
         installed(out,HKEY_LOCAL_MACHINE,LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall)",view,false,watch);
     return reduce(out);
 }
+inline int find(const std::vector<Span> &spans,std::wstring nt) {
+    nt=lower(nt);
+    for(const auto &s:spans) if(starts(nt,s.low)) return s.app;
+    return -1;
+}
+// By the name of its program file, the same names as in Watch.cs, or -1.
+inline int named(const std::wstring &file) {
+    const std::wstring s=lower(file);
+    if(s==L"chatgpt.exe" || s==L"codex.exe") return ChatGPT;
+    if(s==L"claude.exe") return Claude;
+    if(s==L"gemini.exe") return Gemini;
+    return starts(s,L"antigravity") && s.size()>4 && !s.compare(s.size()-4,4,L".exe")?Antigravity:-1;
+}
+// A copy may run from a place that no list knows. Add exactly that file, never its folder, and
+// keep it like any other range until the file is gone. A name can only add a block, so a false
+// one harms nobody but itself. True when something was added.
+inline bool running(std::vector<Span> &spans) {
+    const HANDLE list=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+    if(list==INVALID_HANDLE_VALUE) return false;
+    std::set<Span> extra;
+    std::vector<wchar_t> path;
+    PROCESSENTRY32W item={};
+    item.dwSize=sizeof item;
+    for(BOOL more=Process32FirstW(list,&item);more;more=Process32NextW(list,&item)) {
+        const int app=named(item.szExeFile);
+        if(app<0) continue;
+        const HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,item.th32ProcessID);
+        if(!process) continue;
+        path.resize(32768);
+        DWORD size=static_cast<DWORD>(path.size());
+        const bool ok=QueryFullProcessImageNameW(process,PROCESS_NAME_NATIVE,path.data(),&size)!=0;
+        CloseHandle(process);
+        if(!ok || !size) continue;
+        const std::wstring file=lower(std::wstring(path.data(),size));
+        if(find(spans,file)<0 && acceptable(file,false) && spans.size()+extra.size()<400) extra.insert(span(app,file));
+    }
+    CloseHandle(list);
+    if(extra.empty()) return false;
+    extra.insert(spans.begin(),spans.end());
+    spans=reduce(extra);
+    return true;
+}
 // True only when the volume answers and nothing is left under this name. A locked disk, a
 // refused permission or any other failure is no proof that an application was removed.
 inline bool gone(const std::wstring &low) {
@@ -326,11 +384,6 @@ inline UINT64 stamp(const std::wstring &low) {
     UINT64 h=14695981039346656037ull;
     for(wchar_t c:low) h=(h^c)*1099511628211ull;
     return h;
-}
-inline int find(const std::vector<Span> &spans,std::wstring nt) {
-    nt=lower(nt);
-    for(const auto &s:spans) if(starts(nt,s.low)) return s.app;
-    return -1;
 }
 
 }

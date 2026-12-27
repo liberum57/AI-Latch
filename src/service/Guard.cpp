@@ -1,6 +1,7 @@
 // AI Latch (first named AI-TUN-Guard) background service. One small process, driven by Windows events.
 #include "Filters.h"
 #include "Tunnel.h"
+#include "Clash.h"
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -39,11 +40,13 @@ struct Report {
     int filters=0,repairs=0,spans[catalog::AppCount+1]={}; // last slot: legacy ranges
     bool limited=false;
     DWORD familyError=0;
+    clash::Way way; // of the core itself
     long long changed=0;
     bool persistent=true;
     std::string ranges; // stamps of the active ranges, 16 digits each
 };
 constexpr int Interval=60; // seconds between two confirmations
+constexpr DWORD Glance=5000; // milliseconds between two questions to the core
 bool touch(const std::wstring &file) {
     HANDLE h=CreateFileW(file.c_str(),FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                          nullptr,OPEN_EXISTING,0,nullptr);
@@ -71,15 +74,16 @@ bool publish(const Report &r,const std::wstring &dir=folder(self())) {
         return names+"]";
     }();
     const bool active=r.state=="protected" || r.state=="waiting";
-    char head[640]; // readReport needs these fields within the first 640 bytes
+    char head[768]; // readReport needs the state within the first 640 bytes
     int n=snprintf(head,sizeof head,
         "{\"version\":\"%s\",\"state\":\"%s\",\"filters\":%d,\"repairs\":%d,"
         "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"problem\":\"%s\",\"persistent\":%s,"
-        "\"interval\":%d,\"unassigned\":%d,\"limited\":%s,\"families\":%s,\"familyError\":%lu,\"ranges\":\"",
+        "\"interval\":%d,\"unassigned\":%d,\"limited\":%s,\"families\":%s,\"familyError\":%lu,\"direct\":%s,\"ports\":%d,\"ranges\":\"",
         Version,r.state.c_str(),r.filters,r.repairs,r.spans[0],r.spans[1],r.spans[2],r.spans[3],
         r.changed,r.problem.c_str(),r.persistent?"true":"false",Interval,
         r.spans[catalog::Unassigned],r.limited?"true":"false",
-        active && !r.familyError?families.c_str():"[]",r.familyError);
+        active && !r.familyError?families.c_str():"[]",r.familyError,
+        active && r.way.direct?"true":"false",active?static_cast<int>(r.way.ports.size()):0);
     if(n<=0 || n>=static_cast<int>(sizeof head)) return false;
     const std::string body=std::string(head,static_cast<size_t>(n))+r.ranges+"\"}\n";
     const std::wstring file=dir+L"status.json",fresh=file+L".new";
@@ -102,9 +106,11 @@ class Worker {
     std::unique_ptr<filters::Engine> engine;
     catalog::InstallWatch installs;
     std::vector<catalog::Span> spans;
-    UINT64 current=0;
-    ULONGLONG nextScan=0,nextInstall=0;
-    bool settled=false,told=false;
+    clash::Core core;
+    UINT64 current=0,adapter=0; // the adapter that may be used, and the one that is there
+    ULONGLONG nextScan=0,nextInstall=0,nextGlance=0;
+    int glances=0;
+    bool settled=false,told=false,grown=false;
     HANDLE changes=nullptr;
     Report report;
 
@@ -116,12 +122,31 @@ class Worker {
         want.flags=FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_DELETE;
         FwpmFilterSubscribeChanges0(engine->raw(),&want,removed,nullptr,&changes);
     }
+    // Two things that Windows does not announce: the mode of the core, and every third time a copy
+    // that runs from an unknown place. Costs well under a millisecond. True when the rules change.
+    bool glance() {
+        nextGlance=GetTickCount64()+Glance;
+        bool changed=core.refresh();
+        if(!spans.empty() && glances++%3==0 && catalog::running(spans)) changed=grown=true;
+        return changed;
+    }
+    void tally() {
+        for(int &n:report.spans) n=0;
+        report.ranges.clear();
+        for(const auto &s:spans) {
+            ++report.spans[s.app];
+            char text[17];
+            snprintf(text,sizeof text,"%016llx",static_cast<unsigned long long>(catalog::stamp(s.low)));
+            report.ranges+=text;
+        }
+    }
 public:
     // Use the existing service thread. Registry bursts have a separate cooldown so
     // a change to the tunnel, a stop request or rule repair can always interrupt it.
-    void wait() const {
-        const auto now=GetTickCount64();
-        const DWORD timeout=!healthy()?3000:now>=nextScan?0:static_cast<DWORD>(nextScan-now);
+    void wait() { while(!due()) {} }
+    bool due() {
+        const auto now=GetTickCount64(),next=nextGlance<nextScan?nextGlance:nextScan;
+        const DWORD timeout=!healthy()?3000:now>=next?0:static_cast<DWORD>(next-now);
         std::vector<HANDLE> signals{wake};
         if(healthy()) installs.events(signals);
         const DWORD count=static_cast<DWORD>(signals.size());
@@ -131,6 +156,8 @@ public:
             const auto tick=GetTickCount64();
             if(nextInstall>tick) WaitForSingleObject(wake,static_cast<DWORD>(nextInstall-tick));
         } else if(reason==WAIT_FAILED) WaitForSingleObject(wake,3000);
+        else if(reason==WAIT_TIMEOUT && healthy() && GetTickCount64()<nextScan) return glance(); // nothing else is due
+        return true;
     }
     // One idempotent pass. Rules that are already right stay, so open connections survive.
     void pass() {
@@ -161,24 +188,25 @@ public:
                 nextScan=GetTickCount64()+Interval*1000;
                 for(const auto &s:spans)
                     if(s.checkRemovalAt>now && s.checkRemovalAt<nextScan) nextScan=s.checkRemovalAt;
-                if(rescanned) {
-                    for(int &n:report.spans) n=0;
-                    report.ranges.clear();
-                    for(const auto &s:spans) {
-                        ++report.spans[s.app];
-                        char text[17];
-                        snprintf(text,sizeof text,"%016llx",static_cast<unsigned long long>(catalog::stamp(s.low)));
-                        report.ranges+=text;
-                    }
-                }
             }
-            const UINT64 luid=tunnel::find();
-            const bool keep=automatic();
-            const auto change=engine->apply(spans,luid,keep);
+            // Ask a core that just started at once, and again after a moment: its pipe may come later.
+            const UINT64 there=tunnel::find();
+            if(there!=adapter || now>=nextGlance) {
+                glance();
+                if(there!=adapter) nextGlance=now+1000;
+                adapter=there;
+            }
+            rescanned|=grown;
+            grown=false;
+            if(rescanned) tally();
+            const UINT64 luid=core.way.direct?0:there;
+            const bool keep=automatic(),same=core.way==report.way;
+            const auto change=engine->apply(spans,luid,core.way.ports,keep);
             // Anything we had to restore after a settled pass was changed by someone else.
-            if(settled && !rescanned && luid==current && report.persistent==keep &&
+            if(settled && !rescanned && same && luid==current && report.persistent==keep &&
                report.familyError==change.familyError && change.added) ++report.repairs;
             report.persistent=keep;
+            report.way=core.way;
             current=luid;
             settled=true;
             report.filters=change.total;

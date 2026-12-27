@@ -18,6 +18,7 @@ class State {
     public int[] Apps=new int[4];
     public DateTime Changed;
     public bool Running,Limited,Modern;
+    public bool Direct; // Clash sends everything out directly, so the service keeps the applications offline
     public bool Former; // installed under the name used before, AI-TUN-Guard
     public int Unassigned;
     public uint FamilyError;
@@ -40,7 +41,7 @@ class State {
            FamilyError!=other.FamilyError || (Families==null)!=(other.Families==null) ||
            Families!=null && !Families.SetEquals(other.Families) ||
            ranges!=other.ranges || Filters!=other.Filters || Repairs!=other.Repairs ||
-           Changed!=other.Changed || Apps.Length!=other.Apps.Length) return false;
+           Direct!=other.Direct || Changed!=other.Changed || Apps.Length!=other.Apps.Length) return false;
         for(int i=0;i<Apps.Length;i++) if(Apps[i]!=other.Apps[i]) return false;
         return true;
     }
@@ -140,7 +141,10 @@ class State {
             s.Kind=state=="protected"?Kind.Protected:state=="waiting"?Kind.Waiting:Kind.Fault;
             if(s.Active) {
                 if(s.Apps.Length!=4 || !String.IsNullOrEmpty(s.Problem)) throw new InvalidDataException();
-                object extra,limited;
+                object extra,limited,direct,ports;
+                if(d.TryGetValue("direct",out direct)) s.Direct=(bool)direct;
+                int closed=d.TryGetValue("ports",out ports)?(int)ports:0; // local ports of Clash, closed meanwhile
+                if(closed<0 || closed>3 || !s.Direct && closed>0 || s.Direct && s.Kind==Kind.Protected) throw new InvalidDataException();
                 if(d.TryGetValue("unassigned",out extra)) s.Unassigned=(int)extra;
                 if(d.TryGetValue("limited",out limited)) s.Limited=(bool)limited;
                 if(s.Unassigned<0) throw new InvalidDataException();
@@ -158,7 +162,7 @@ class State {
                     if((s.Families.Count==0)!=(s.FamilyError!=0)) throw new InvalidDataException();
                 } else if(d.ContainsKey("familyError")) throw new InvalidDataException();
                 long targets=ranges+(s.Families==null?0:s.Families.Count);
-                if(ranges==0 || s.Filters!=targets*(state=="protected"?6:4)) throw new InvalidDataException();
+                if(ranges==0 || s.Filters!=targets*(state=="protected"?6:4+2*closed)) throw new InvalidDataException();
                 object every,stamps;
                 if(d.TryGetValue("interval",out every)) {
                     s.interval=(int)every;

@@ -98,7 +98,7 @@ sealed partial class MainWindow : Form, IZoom {
         timer.Tick+=(s,e)=> {
             Reload(false);
             if(page==1 && Expired!=expired) Draw();
-            if(++ticks%20==0 || page==0 && ticks%5==0) Scan(ticks%20==0);
+            if(++ticks%20==0 || page==0 && ticks%5==0) Scan(ticks%60==0); // Windows announces adapters
         };
         NetworkChange.NetworkAddressChanged+=NetworkChanged;
         FormClosing+=(s,e)=> { if(busy && e.CloseReason==CloseReason.UserClosing) e.Cancel=true; };
@@ -131,16 +131,19 @@ sealed partial class MainWindow : Form, IZoom {
     protected override void OnShown(EventArgs e) {
         base.OnShown(e);
         if(!scanning && !scanComplete) Scan(true); // Activated normally started it already
-        var worker=new Thread(()=> { AppIcons.Load(); Later(Draw); }) { IsBackground=true };
-        worker.SetApartmentState(ApartmentState.STA);
-        worker.Start();
     }
+    protected override void OnLoad(EventArgs e) {
+        base.OnLoad(e);
+        AppIcons.Found+=Found;
+        AppIcons.Wait(150); // better a moment later than icons that change before the eyes
+    }
+    void Found() { Later(Draw); }
     protected override void OnActivated(EventArgs e) {
         base.OnActivated(e);
         if(page==1) { ReadLocal(); Draw(); } // back from Windows Settings
     }
     protected override void Dispose(bool disposing) {
-        if(disposing && !IsDisposed) { NetworkChange.NetworkAddressChanged-=NetworkChanged; timer.Dispose(); if(watcher!=null) watcher.Dispose(); if(fetching!=null) fetching.Cancel(); ClearChecks(); beat.Dispose(); }
+        if(disposing && !IsDisposed) { NetworkChange.NetworkAddressChanged-=NetworkChanged; timer.Dispose(); AppIcons.Found-=Found; if(watcher!=null) watcher.Dispose(); if(fetching!=null) fetching.Cancel(); ClearChecks(); beat.Dispose(); }
         base.Dispose(disposing);
         if(disposing && badge!=null) { badge.Dispose(); badge=null; }
     }
@@ -232,6 +235,7 @@ sealed partial class MainWindow : Form, IZoom {
         if(!adapterCount.HasValue) return T("暂时无法读取网卡状态","Adapter status unavailable");
         if(adapterCount>1) return T("检测到多块 Clash 虚拟网卡，请只保留一块开启","Multiple Clash adapters. Keep only one active");
         if(adapterCount==0) return T("请打开 Clash 的 Tun Mode（虚拟网卡模式）","Turn on Tun Mode in Clash");
+        if(state.Direct) return T("Clash 正在直连，请切回 Rule（规则）模式","Clash is direct. Switch it back to Rule mode");
         return T("正在等待服务确认网卡状态","Waiting for the service to confirm the adapter");
     }
     // Which applications run, and whether Clash is there. Nothing is kept.
@@ -442,6 +446,7 @@ sealed partial class MainWindow : Form, IZoom {
         if(watch) { Background.Run(); return 0; }
         if(String.Equals(Assembly.GetExecutingAssembly().Location,Setup.Window,StringComparison.OrdinalIgnoreCase)) Background.Default();
         if(ShowOther(check)) return 0;
+        AppIcons.Start();
         var window=new MainWindow();
         if(check>=0) window.Shown+=(s,e)=>window.OpenCheck(check);
         Application.Run(window);

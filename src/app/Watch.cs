@@ -219,6 +219,7 @@ static class Tray {
         if(mood==Mood.Wait) return zh?"正在检查":"Checking";
         if(state.Active && problem==Alert.Outside) return zh?"需要处理，有应用不在保护范围":"Needs attention, app not covered";
         if(state.Active && problem==Alert.Direct) return zh?"需要处理，Clash 正在直连":"Needs attention, Clash is direct";
+        if(state.Kind==Kind.Waiting && state.Direct) return zh?"AI 已断网，Clash 正在直连":"AI apps offline, Clash is direct";
         if(state.Kind==Kind.Waiting) return zh?"AI 已断网，Clash 未就绪":"AI apps offline, Clash not ready";
         if(state.Active) return zh?"需要处理，请打开查看":"Needs attention, open to see why";
         return state.Kind==Kind.Fault || state.Kind==Kind.Stopped?zh?"需要处理":"Needs attention":zh?"保护未开启":"Protection is off";
@@ -351,8 +352,8 @@ sealed class Reminder : Form, IZoom {
                 "Protection could not be confirmed. Pause use of this app and check AI Latch.";
         } else if(problem==Alert.Blocked) {
             title=zh?name+" 已断网":name+" is offline";
-            about=zh?"未找到唯一可用的 Clash 虚拟网卡，请检查虚拟网卡模式。":
-                "AI Latch needs one active Clash adapter. Check Tun Mode.";
+            about=zh?"Clash 的虚拟网卡没有就绪，或 Clash 正在直连。请检查虚拟网卡模式和代理模式。":
+                "The Clash adapter is not ready, or Clash is direct. Check Tun Mode and the proxy mode.";
         } else {
             title=zh?name+" 的保护未开启":name+" has no protection";
             about=zh?"应用可能直接联网。请先退出它，开启保护后再使用。":"It may connect directly. Close the app until protection is on.";

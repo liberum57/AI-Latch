@@ -148,6 +148,10 @@ sealed partial class MainWindow {
         Put(reveal,here,X+Wide-48,164,44,28);
         probe.Invalidate(); reveal.Invalidate();
     }
+    // Where it is, and by its colour whether that is where the service sees this computer.
+    Mark Place(string country) {
+        return location==null?Mark.None:country==""?Mark.Off:country==location.Country?Mark.Good:country=="CN"?Mark.Bad:Mark.Warn;
+    }
     void PaintChecks(Sketch s) {
         var t=Look.Now;
         string zh=chinese?"zh":"en";
@@ -155,49 +159,63 @@ sealed partial class MainWindow {
         var rows=Rows();
         var now=Target.All[target];
         string region=have?Friendly.Region(location.Country,zh):"",time=taken[target].ToLocalTime().ToString("HH:mm");
+        // UDP past the proxy: it leaves from the address that sites in China see.
+        var udpMark=have && location.UdpDirect?Mark.Bad:Place(have?location.UdpCountry:"");
+        var dnsMark=Place(have?location.DnsCountry:"");
 
         string title,about;
         Color tone=Look.Blue;
         var mark=Mark.Warn;
         if(checking) {
-            title=T("正在检测…","Checking…"); about=T("经 Clash 虚拟网卡访问，不会更改电脑设置。","Through the Clash adapter. No settings will change."); mark=Mark.Off;
+            title=T("正在检测…","Checking…"); about=T("经 Clash 访问，不改任何设置。","Through Clash. No settings change."); mark=Mark.Off;
         } else if(have) {
             var odd=new List<string>();
-            bool gaps=!location.Refused.HasValue || location.Status=="" || location.UdpCountry=="" ||
-                location.DnsCountry=="" || location.Home=="" || location.General=="" || location.GeneralCountry=="";
+            bool gaps=!location.Refused.HasValue || location.Status=="" || udpMark==Mark.Off || dnsMark==Mark.Off ||
+                location.Home=="" || location.General=="";
+            if(dnsMark==Mark.Warn) odd.Add("DNS");
+            if(udpMark==Mark.Warn) odd.Add("UDP");
+            var said=location.Known;
+            if(said.Vpn==true) odd.Add("VPN");
+            if(said.Proxy==true) odd.Add(T("代理","Proxy"));
+            if(said.Tor==true) odd.Add("Tor");
+            if(said.Crawler==true) odd.Add(T("机器人","Crawler"));
+            if(said.Abuse==true) odd.Add(T("滥用记录","Abuse record"));
+            gaps|=!said.Vpn.HasValue;
             foreach(var r in rows) { if(r.Fits==false) odd.Add(r.Name); gaps|=!r.Fits.HasValue; }
-            bool trouble=location.Status!="" && location.Status!="none",udpOff=location.UdpOff,dnsOff=location.DnsOff;
-            int count=(location.SameExit?1:0)+(udpOff?1:0)+(dnsOff?1:0)+odd.Count+(trouble?1:0);
-            about=T(now.Name+" 看到的出口在"+region+"，",now.Name+" sees an exit in "+region+". ");
+            if(location.Status!="" && location.Status!="none") odd.Add(T("官方服务状态","Official status"));
+            about=T("出口在"+region+"，"+time+" 检测。","Exit in "+region+", checked at "+time+". ");
             if(expired) {
                 tone=Look.Gray; mark=Mark.Off;
                 title=T("结果可能已过期","This result may be out of date");
-                about=T("检测于 "+time+"。切换节点或网络后，请重新检测。","Checked at "+time+". Check again after changing the node or network.");
+                about=T(time+" 检测。切换节点或网络后，请重新检测。","Checked at "+time+". Check again after changing the node or network.");
             } else if(location.Country=="CN") {
                 tone=Look.Red; mark=Mark.Bad;
                 title=T("出口在中国大陆","The exit is in mainland China");
-                about+=T("可能正在直连。\n请先停用，检查 Clash 的模式和分流规则。","This may be a direct connection.\nStop using it and check the mode and rules in Clash.");
+                about=T("可能正在直连。请先停用，检查 Clash 的模式和分流规则。","This may be a direct connection. Stop using it and check the mode and rules in Clash.");
             } else if(location.Refused==true) {
                 tone=Look.Red; mark=Mark.Bad;
-                title=T("官方接口拒绝了这个地区","The service refuses this region");
+                title=T("官方不支持这个地区","The service refuses this region");
                 about+=T("请换一个节点再检测。","Use another node and check again.");
-            } else if(count>0) {
+            } else if(dnsMark==Mark.Bad || udpMark==Mark.Bad) {
+                tone=Look.Red; mark=Mark.Bad;
+                string which=dnsMark!=Mark.Bad?"UDP":udpMark!=Mark.Bad?"DNS":T("DNS 和 UDP","DNS and UDP");
+                title=T(which+" 可能没有走代理",which+" may bypass the proxy");
+                about+=T("请检查 Clash 的 DNS 设置和分流规则。","Check the DNS settings and rules in Clash.");
+            } else if(location.SameExit) {
                 tone=Look.Amber;
-                title=T("有 "+count+" 项需要留意",count==1?"1 item to review":count+" items to review");
-                about+=location.SameExit?T("与访问国内网站的出口相同。\n可能是 Clash 全局模式，也可能是直连，请确认。","Sites in China see the same one.\nEither Clash uses one node for all sites, or this is direct."):
-                    udpOff || dnsOff?T((udpOff && dnsOff?"UDP 和 DNS":udpOff?"UDP":"DNS")+"走了其他地区。",(udpOff && dnsOff?"UDP and DNS use":udpOff?"UDP uses":"DNS uses")+" another region."):
-                    odd.Count>0?T(String.Join("、",odd)+"与出口地区不同。",String.Join(", ",odd)+(odd.Count==1?" differs.":" differ.")):
-                    T("官方服务目前有异常。","The service reports problems right now.");
+                title=T("国内网站也走这个出口","Sites in China use the same exit");
+                about+=T("可能开了全局模式，也可能是直连，请确认。","Clash is in Global mode, or this is direct. Please check.");
+            } else if(odd.Count>0) {
+                tone=Look.Amber;
+                title=T("有 "+odd.Count+" 项需要留意",odd.Count==1?"1 item to review":odd.Count+" items to review");
+                about+=T("请看："+String.Join("、",odd)+"。","See: "+String.Join(", ",odd)+".");
             } else if(gaps) {
                 tone=Look.Gray; mark=Mark.Off;
                 title=T("部分项目未能验证","Some items could not be verified");
-                about+=T("已查到的项目没有发现差异。","No differences in the others.");
+                about+=T("其余都相符。","The others match.");
             } else {
                 tone=Look.Green; mark=Mark.Good;
                 title=T("未发现明显异常","No obvious issues");
-                about+=location.General!=location.Address || location.Udp!=location.Address || location.DnsCountry!=location.Country?
-                    T("部分请求的出口不同，请对照下方结果。","Some requests used different exits. See the details below."):
-                    T("仅代表本次检测。","This applies to this check only.");
             }
         } else if(adapterCount!=1) {
             tone=Look.Amber;
@@ -206,11 +224,10 @@ sealed partial class MainWindow {
         } else if(failed) {
             tone=Look.Gray; mark=Mark.Off;
             title=T("没能完成检测","Check not completed");
-            about=T("没能从 "+now.Site+" 得到结果。请确认 Clash 节点可用，而且没有切到 Direct（直连）模式。",now.Site+" gave no result. Make sure the Clash node works and Clash is not in Direct mode.");
+            about=T("没能连上 "+now.Site+"。请确认 Clash 节点可用，而且没有切到 Direct（直连）模式。",now.Site+" gave no result. Make sure the Clash node works and Clash is not in Direct mode.");
         } else {
-            title=T("检测 "+now.Name+" 的使用环境","Check the environment for "+now.Name); mark=Mark.None;
-            about=T((target==0?"包括 Codex。":"")+"点击后才联网，结果不保存。\n"+now.Owner+"、Cloudflare、Akamai、IPinfo 会看到出口 IP，ipip.net 通常会看到本地 IP。",
-                (target==0?"Covers Codex as well. ":"")+"Goes online only after a click, nothing is saved.\n"+now.Owner+", Cloudflare, Akamai and IPinfo see an exit IP, ipip.net usually your local one.");
+            title=T("检测 "+now.Name+" 的网络环境","Check the network for "+now.Name); mark=Mark.None;
+            about=T("点击后才联网，结果不保存。","Goes online only after a click. Nothing is saved.");
         }
         s.Card(X,48,Wide,100);
         if(mark==Mark.None) {
@@ -220,95 +237,97 @@ sealed partial class MainWindow {
             using(var disc=new SolidBrush(tone)) s.G.FillEllipse(disc,X+26,70,56,56);
             for(int i=-1;i<2;i++) using(var dot=new SolidBrush(Color.FromArgb(!Motion.On || i+1==phase?255:120,Color.White))) s.G.FillEllipse(dot,X+51+i*11,95,6,6);
         } else s.Badge(X+54,98,tone,mark,56);
-        s.Text(title,X+104,79,22,t.Ink,true,0,Wide-264);
-        s.Wrap(about,X+105,98,Wide-265,42,13.5f,t.Muted);
+        s.Text(title,X+104,83,22,t.Ink,true,0,Wide-264);
+        s.Wrap(about,X+105,103,Wide-265,42,13.5f,t.Muted);
         canvas.AccessibleName=title+". "+about;
         s.Text(T("显示 IP","Show IP"),X+Wide-56,178,13,t.Muted,false,2,120);
 
         string none=have && !checking?T("未能验证","Not verified"):"—";
         bool show=reveal.Checked;
+        Func<string,string> ip=value=>have && value!=""?ExitLocation.Display(value,show):none;
+        Func<string,string> text=value=>have && value!=""?value:none;
+        Func<string,string> land=code=>have && code!=""?Friendly.Region(code,zh):none;
 
         // The three exits, large: sites in China, other sites, and the service itself.
-        bool home=have && location.Home!="",other=have && location.General!="";
-        Exit(s,0,T("中国出口 IP","Exit for China"),!home?none:ExitLocation.Display(location.Home,show),
-            !home?"":chinese?location.HomePlace:location.HomePlace.StartsWith("中国")?"China":"");
-        Exit(s,1,T("Cloudflare 出口 IP","Cloudflare exit IP"),!other?none:ExitLocation.Display(location.General,show),
-            !other?"":Friendly.Region(location.GeneralCountry,zh)+(location.General==location.Address?T(" · 与 "+now.Name+" 相同"," · same as "+now.Name):T(" · 与 "+now.Name+" 不同"," · differs from "+now.Name)));
-        Exit(s,2,T(now.Name+" 出口 IP",now.Name+" exit IP"),!have?none:ExitLocation.Display(location.Address,show),region);
+        Exit(s,0,T("中国出口 IP","Exit for China"),have?ip(location.Home):none,!have || location.Home==""?"":
+            chinese?location.HomePlace:location.HomePlace.StartsWith("中国")?"China":"",have && location.SameExit?Mark.Warn:Mark.None);
+        Exit(s,1,T("Cloudflare 出口 IP","Cloudflare exit IP"),have?ip(location.General):none,have && location.General!=""?Friendly.Region(location.GeneralCountry,zh):"",Mark.None);
+        Exit(s,2,T(now.Name+" 出口 IP",now.Name+" exit IP"),have?ip(location.Address):none,region,Mark.None);
 
-        Panel(s,0,Upper,T(now.Name+" 出口信息",now.Name+" exit details"));
-        Fact(s,0,Upper,0,T("地区","Region"),have?region:none,!have?Mark.None:location.Country=="CN"?Mark.Bad:Mark.None);
-        Fact(s,0,Upper,1,T("城市（约）","City, roughly"),have && location.City!=""?location.City:none,Mark.None);
-        Fact(s,0,Upper,2,"ASN",have && location.Asn!=""?location.Asn:none,Mark.None);
-        Fact(s,0,Upper,3,T("运营商","Operator"),have && location.Network!=""?location.Network:none,Mark.None);
+        var known=have?location.Known:new Repute();
+        string kind=known.Type;
+        Panel(s,0,Upper,5,T(now.Name+" 出口 IP 属性",now.Name+" exit IP"));
+        Fact(s,0,Upper,0,T("地区","Region"),have?region:none,!have?Mark.None:location.Country=="CN" || location.Refused==true?Mark.Bad:Mark.None);
+        Fact(s,0,Upper,1,T("城市（约）","City, roughly"),have?text(location.City):none,Mark.None);
+        Fact(s,0,Upper,2,T("IP 属性","IP type"),kind=="Hosting"?T("机房 IP","Data center"):kind=="Residential"?T("住宅 IP","Residential"):kind=="Wireless"?T("移动网络","Mobile"):
+            kind=="Business"?T("企业网络","Business"):have?text(kind):none,!have?Mark.None:kind==""?Mark.Off:kind=="Hosting"?Mark.Warn:kind=="Residential" || kind=="Wireless"?Mark.Good:Mark.None);
+        Fact(s,0,Upper,3,"ASN",have?text(location.Asn):none,Mark.None);
+        Fact(s,0,Upper,4,T("运营商","Operator"),have?text(location.Network):none,Mark.None);
+
+        // The answer of one database. A clean entry is no proof, a node is often found late.
+        Panel(s,1,Upper,5,T(now.Name+" 出口 IP 安全检测",now.Name+" exit IP records"));
+        Action<int,string,bool?,string,string,Mark> record=(row,name,hit,yes,no,bad)=>
+            Fact(s,1,Upper,row,name,hit.HasValue?hit.Value?yes:no:none,!have?Mark.None:!hit.HasValue?Mark.Off:hit.Value?bad:Mark.Good);
+        string found=T("检测到","Detected"),clean=T("未检测到","Not detected");
+        record(0,"VPN",known.Vpn,found,clean,Mark.Warn);
+        record(1,T("代理（Proxy）","Proxy"),known.Proxy,found,clean,Mark.Warn);
+        record(2,"Tor",known.Tor,found,clean,Mark.Bad);
+        record(3,T("机器人（Crawler）","Crawler"),known.Crawler,T("是","Yes"),T("否","No"),Mark.Warn);
+        record(4,T("滥用记录","Abuse record"),known.Abuse,T("有记录","On record"),T("无记录","None"),Mark.Bad);
+
+        Panel(s,2,Upper,5,T("地区与本机设置","Region and this computer"));
+        Fact(s,2,Upper,0,T(now.Name+" 支持地区",now.Name+" region"),!have?none:location.Refused==true?T("不支持","Refused"):location.Refused==false?T("正常","Supported"):none,
+            !have?Mark.None:location.Refused==true?Mark.Bad:location.Refused==false?Mark.Good:Mark.Off);
+        for(int i=0;i<4;i++) {
+            var r=rows[i];
+            Fact(s,2,Upper,i+1,r.Name,r.Value,!have?Mark.None:!r.Fits.HasValue?Mark.Off:r.Fits.Value?Mark.Good:Mark.Warn);
+        }
 
         // An answer without an account. It cannot tell whether an account works.
-        Panel(s,1,Upper,T(now.Name+" 连接",now.Name+" connection"));
-        Fact(s,1,Upper,0,now.Site,have?location.Delay+T(" 毫秒"," ms"):none,have?Mark.Good:Mark.None);
-        Fact(s,1,Upper,1,now.Api,have && location.ApiDelay>0?location.ApiDelay+T(" 毫秒"," ms"):none,!have?Mark.None:location.ApiDelay>0?Mark.Good:Mark.Off);
-        Fact(s,1,Upper,2,T("接口对地区","Region at the API"),!have || !location.Refused.HasValue?none:location.Refused.Value?T("拒绝","Refused"):T("没有拒绝","Not refused"),
-            !have || location.Refused==false?Mark.None:!location.Refused.HasValue?Mark.Off:Mark.Bad);
-        Fact(s,1,Upper,3,T("官方服务状态","Official status"),!have || location.Status==""?none:location.Status=="none"?T("正常","Operational"):
+        Panel(s,0,Lower,3,T(now.Name+" 连接",now.Name+" connection"));
+        Fact(s,0,Lower,0,now.Site,have?location.Delay+T(" 毫秒"," ms"):none,have?Mark.Good:Mark.None);
+        Fact(s,0,Lower,1,now.Api,have && location.ApiDelay>0?location.ApiDelay+T(" 毫秒"," ms"):none,!have?Mark.None:location.ApiDelay>0?Mark.Good:Mark.Off);
+        Fact(s,0,Lower,2,T("官方服务状态","Official status"),!have || location.Status==""?none:location.Status=="none"?T("正常","Operational"):
             location.Status=="maintenance"?T("维护中","Maintenance"):T("有异常","Reports problems"),
             !have?Mark.None:location.Status==""?Mark.Off:location.Status=="none"?Mark.Good:Mark.Warn);
 
-        Panel(s,2,Upper,T("本机设置与出口地区","This computer and the exit"));
-        for(int i=0;i<4;i++) {
-            var r=rows[i];
-            Fact(s,2,Upper,i,r.Name,r.Value,!have?Mark.None:!r.Fits.HasValue?Mark.Off:r.Fits.Value?Mark.Good:Mark.Warn);
-        }
-
-        // One lookup and one UDP question. The same region is no proof against a leak, so only
-        // the very same address earns a green mark.
-        bool udp=have && location.UdpCountry!="",dns=have && location.DnsCountry!="";
-        Panel(s,0,Lower,T("DNS 出口（一次查询）","DNS exit, one lookup"));
-        Fact(s,0,Lower,0,T("与出口地区","Exit region"),!dns?none:location.DnsCountry==location.Country?T("相同，仅供参考","Same, a hint only"):
-            location.DnsOff?T("不同","Different"):T("公共 DNS，地区不同","Public DNS elsewhere"),!have || dns && !location.DnsOff?Mark.None:!dns?Mark.Off:Mark.Warn);
-        Fact(s,0,Lower,1,T("DNS 服务器","DNS server"),have && location.Dns!=""?ExitLocation.Display(location.Dns,show):none,Mark.None);
-        Fact(s,0,Lower,2,T("归属地","Location"),dns?Friendly.Region(location.DnsCountry,zh):none,Mark.None);
-        Fact(s,0,Lower,3,T("服务商","Provider"),have && location.DnsNetwork!=""?location.DnsNetwork:none,Mark.None);
-        Panel(s,1,Lower,T("UDP 出口（WebRTC 同类请求）","UDP exit, as WebRTC asks"));
-        bool match=have && location.Udp!="" && location.Udp==location.Address;
-        Fact(s,1,Lower,0,T("与出口 IP","Exit IP"),!have || location.Udp==""?none:match?T("相同","Same"):T("不同","Different"),
-            !have?Mark.None:match?Mark.Good:location.UdpOff?Mark.Warn:location.Udp==""?Mark.Off:Mark.None);
-        Fact(s,1,Lower,1,T("UDP 出口","UDP exit"),!have?none:location.Udp==""?T("没有回应","No answer"):ExitLocation.Display(location.Udp,show),Mark.None);
-        Fact(s,1,Lower,2,T("归属地","Location"),udp?Friendly.Region(location.UdpCountry,zh):none,Mark.None);
-        Fact(s,1,Lower,3,T("与出口地区","Exit region"),!udp?none:location.UdpOff?T("不同","Different"):T("相同","Same"),Mark.None);
-
-        Panel(s,2,Lower,T("这次检测","This check"));
-        bool done=have && !checking;
-        Fact(s,2,Lower,0,T("检测时间","Checked at"),done?time:"—",Mark.None);
-        Fact(s,2,Lower,1,T("结果","Result"),!done?"—":expired?T("可能已过期","May be out of date"):T("10 分钟内参考","For 10 minutes"),done && expired?Mark.Off:Mark.None);
-        Fact(s,2,Lower,2,T("与国内出口","Exit for China"),!home?none:location.SameExit?T("相同，请确认","Same, please check"):T("不同","Different"),
-            !have?Mark.None:!home?Mark.Off:location.SameExit?Mark.Warn:Mark.None);
-        Fact(s,2,Lower,3,T("检测范围","Covers"),T("仅本次请求","This request only"),Mark.None);
-        s.Text(T("由 AI Latch 代为访问，桌面软件的实际线路可能不同。切换节点后请重新检测。结果不代表账号安全，也不能证明没有泄露。",
-            "Requested by AI Latch, apps may take another route. Check again after changing the node. No proof of account safety or against leaks."),
-            X+6,Lower+66+4*Step,12,t.Faint,false,0,Wide-10);
+        // One lookup and one UDP question.
+        Panel(s,1,Lower,3,"DNS");
+        Fact(s,1,Lower,0,T("DNS 出口","DNS exit"),have?ip(location.Dns):none,Mark.None);
+        Fact(s,1,Lower,1,T("归属地","Location"),have?land(location.DnsCountry):none,dnsMark);
+        Fact(s,1,Lower,2,T("服务商","Provider"),have?text(location.DnsNetwork):none,Mark.None);
+        Panel(s,2,Lower,3,T("UDP（WebRTC）","UDP (WebRTC)"));
+        Fact(s,2,Lower,0,T("UDP 出口","UDP exit"),have && location.Udp=="" && !checking?T("没有回应","No answer"):have?ip(location.Udp):none,Mark.None);
+        Fact(s,2,Lower,1,T("归属地","Location"),have?land(location.UdpCountry):none,udpMark);
+        Fact(s,2,Lower,2,T("服务商","Provider"),have?text(location.UdpNetwork):none,Mark.None);
+        s.Text(T("只代表本次检测，不代表账号安全。桌面应用的线路可能不同。","This check only, no proof of account safety. Apps may take another route."),
+            X+6,Lower+61+3*Step,12,t.Faint,false,0,Wide-10);
     }
     const float Gap=14,Upper=314,Pad=18;
-    float Step { get { return 33.75f+Spare/8; } } // two panels of four rows
-    float Lower { get { return Upper+46+4*Step+Gap; } }
-    float Third { get { return (Wide-2*Gap)/3; } }
+    float Step { get { return 34+Spare/8; } } // panels of five rows above panels of three
+    float Lower { get { return Upper+44+5*Step+Gap; } }
+    float Part { get { return (Wide-2*Gap)/3; } } // three panels side by side
     float Head(Sketch s,int column,float y,float height,string title) {
-        float left=X+column*(Third+Gap);
-        s.Card(left,y,Third,height);
-        s.Text(title,left+Pad,y+22,12.5f,Look.Now.Muted,true,0,Third-2*Pad);
+        float left=X+column*(Part+Gap);
+        s.Card(left,y,Part,height);
+        s.Text(title,left+Pad,y+22,12.5f,Look.Now.Muted,true,0,Part-2*Pad);
         return left+Pad;
     }
-    void Exit(Sketch s,int column,string title,string value,string about) {
+    void Exit(Sketch s,int column,string title,string value,string about,Mark mark) {
         float left=Head(s,column,208,92,title);
         if(Running && value=="—") value="…";
-        s.Text(value,left,257,20,value=="—"?Look.Now.Faint:Look.Now.Ink,true,0,Third-2*Pad);
-        s.Text(about,left,281,12.5f,Look.Now.Muted,false,0,Third-2*Pad);
+        if(expired && mark!=Mark.None) mark=Mark.Off;
+        s.Text(value,left,257,20,value=="—"?Look.Now.Faint:Look.Now.Ink,true,0,Part-2*Pad);
+        s.Text(about,left,281,12.5f,mark==Mark.Warn?Look.Now.Orange:Look.Now.Muted,false,0,Part-2*Pad);
+        if(mark!=Mark.None) s.Badge(left+Part-2*Pad-9,257,mark);
     }
-    void Panel(Sketch s,int column,float y,string title) { Head(s,column,y,46+4*Step,title); }
+    void Panel(Sketch s,int column,float y,int count,string title) { Head(s,column,y,44+count*Step,title); }
     void Fact(Sketch s,int column,float top,int row,string name,string value,Mark mark) {
         var t=Look.Now;
         if(Running && (value=="—" || value==T("未能验证","Not verified") || value==T("没有回应","No answer"))) { mark=Mark.None; value="…"; } // may still come
         if(expired && mark!=Mark.None) mark=Mark.Off; // true at that time, unknown now
-        float left=X+column*(Third+Gap)+Pad,right=left+Third-2*Pad,y=top+39+Step/2+row*Step,used=s.Width(name,14)+10;
-        s.Text(name,left,y,14,t.Ink,false,0,Third-2*Pad);
+        float left=X+column*(Part+Gap)+Pad,right=left+Part-2*Pad,y=top+37+Step/2+row*Step,used=s.Width(name,14)+10;
+        s.Text(name,left,y,14,t.Ink,false,0,Part-2*Pad);
         if(mark!=Mark.None) { s.Badge(right-9,y,mark); right-=25; }
         float size=13.5f; // long names get a little smaller before they are cut
         while(size>11 && s.Width(value,size)>right-left-used) size-=.5f;

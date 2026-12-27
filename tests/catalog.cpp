@@ -1,5 +1,6 @@
 // Pure path decisions plus temporary directories and a volatile registry key. No WFP handle is opened.
 #include "Catalog.h"
+#include "Clash.h"
 #include <cstdio>
 static int failures=0;
 static void expect(bool ok,const char *what) { if(!ok) { ++failures; printf("FAIL %s\n",what); } }
@@ -27,6 +28,28 @@ int wmain() {
     expect(find(small,v+L"a\\claud\\x.exe")<0 && find(small,v+L"b\\gemini\\x.exe")<0,"other programs");
     expect(owner(L"Claude")==Claude && owner(L"ChatGPT 1.2")==ChatGPT && owner(L"Google Gemini")==Gemini &&
            owner(L"Antigravity (User)")==Antigravity && owner(L"Claudette")<0 && owner(L"Visual Studio Code")<0,"names");
+
+    expect(named(L"Codex.exe")==ChatGPT && named(L"CLAUDE.EXE")==Claude && named(L"Antigravity IDE.exe")==Antigravity &&
+           named(L"claude.dll")<0 && named(L"claude-helper.exe")<0 && named(L"antigravity")<0,"program names");
+
+    // What the core says, without a core.
+    const std::string rule=R"({"port":0,"socks-port":7891,"mixed-port":7890,"tun":{"enable":true,"device":"x"},"mode":"rule","find-process-mode":"strict"})";
+    std::string mode=rule,first=R"({"all":["DIRECT"],"name":"GLOBAL","now":"Group A","type":"Selector"})",second=R"({"name":"Group A","type":"Direct"})";
+    const auto answer=[&](const std::string &what)->std::string { return what=="/configs"?mode:what=="/proxies/GLOBAL"?first:what=="/proxies/Group%20A"?second:""; };
+    const auto now=[&](const char *is) { mode=rule; mode.replace(mode.find("\"rule\""),6,std::string("\"")+is+"\""); };
+    clash::Way way;
+    bool adapter=false;
+    expect(clash::read(answer,way,adapter) && adapter && !way.direct && way.ports.empty(),"rule mode");
+    now("direct");
+    expect(clash::read(answer,way,adapter) && way.direct && way.ports==std::vector<UINT16>{7890,7891},"direct mode and its ports");
+    now("global");
+    expect(clash::read(answer,way,adapter) && way.direct,"global mode that ends in a direct exit");
+    second=R"({"name":"Group A","type":"Trojan"})";
+    expect(clash::read(answer,way,adapter) && !way.direct,"global mode with a node");
+    way.direct=true; second="";
+    expect(!clash::read(answer,way,adapter) && way.direct,"no answer changes nothing");
+    mode="";
+    expect(!clash::read(answer,way,adapter),"no core");
 
     wchar_t temp[MAX_PATH]={};
     GetTempPathW(MAX_PATH,temp);
