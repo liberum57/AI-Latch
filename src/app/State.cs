@@ -18,10 +18,12 @@ class State {
     public int[] Apps=new int[4];
     public DateTime Changed;
     public bool Running,Limited,Modern;
-    public bool Direct; // Clash sends everything out without a node. Reported, not blocked
+    public bool Direct,RuleBlock;
+    public bool Held { get { return Kind==Kind.Waiting && Direct; } }
+    public bool? Inspected; // available with service 1.3 and later
     public bool? Observed; // null for a previous service
     public bool Incomplete,NotificationsMissing;
-    public bool Degraded { get { return Incomplete || NotificationsMissing || Kind==Kind.Protected && Observed==false; } }
+    public bool Degraded { get { return Incomplete || NotificationsMissing || Kind==Kind.Protected && (Observed==false || Inspected==false); } }
     public bool Former; // installed under the name used before, AI-TUN-Guard
     public int Unassigned;
     public uint FamilyError;
@@ -45,7 +47,7 @@ class State {
            Families!=null && !Families.SetEquals(other.Families) ||
            ranges!=other.ranges || Filters!=other.Filters || Repairs!=other.Repairs ||
            Observed!=other.Observed || Incomplete!=other.Incomplete || NotificationsMissing!=other.NotificationsMissing ||
-            Direct!=other.Direct || Changed!=other.Changed || Apps.Length!=other.Apps.Length) return false;
+            Direct!=other.Direct || RuleBlock!=other.RuleBlock || Inspected!=other.Inspected || Changed!=other.Changed || Apps.Length!=other.Apps.Length) return false;
         for(int i=0;i<Apps.Length;i++) if(Apps[i]!=other.Apps[i]) return false;
         return true;
     }
@@ -153,7 +155,12 @@ class State {
                     s.NotificationsMissing=!(bool)d["watching"];
                 }
                 if(d.TryGetValue("direct",out direct)) s.Direct=(bool)direct;
-                int closed=d.TryGetValue("ports",out ports)?(int)ports:0; // only version 1.2.1 closed local ports of Clash
+                if(d.ContainsKey("ruleBlock") || d.ContainsKey("inspected")) {
+                    s.RuleBlock=(bool)d["ruleBlock"];
+                    s.Inspected=(bool)d["inspected"];
+                    if(s.RuleBlock && !s.Direct || s.Direct && s.Kind!=Kind.Waiting) throw new InvalidDataException();
+                }
+                int closed=d.TryGetValue("ports",out ports)?(int)ports:0;
                 if(closed<0 || closed>3 || !s.Direct && closed>0) throw new InvalidDataException();
                 if(d.TryGetValue("unassigned",out extra)) s.Unassigned=(int)extra;
                 if(d.TryGetValue("limited",out limited)) s.Limited=(bool)limited;

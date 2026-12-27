@@ -14,7 +14,7 @@ using Timer=System.Windows.Forms.Timer;
 
 // Which AI applications run. Blocking is the job of the service and does not depend on this.
 enum Cover { Closed, Inside, PackageOnly, Outside, Unknown }
-enum Alert { None, Blocked, Unconfirmed, Off, Direct, Outside } // later ones come first
+enum Alert { None, Blocked, Unconfirmed, Off, Direct, Halted, Outside } // later ones come first
 struct RunningFile {
     public readonly string Path,Family;
     public RunningFile(string path,string family="") { Path=path; Family=family; }
@@ -42,6 +42,7 @@ static class Programs {
         if(cover==Cover.Closed || state.Kind==Kind.Starting) return Alert.None;
         if(!state.Active) return state.Kind==Kind.Fault || state.Kind==Kind.Stopped?Alert.Unconfirmed:Alert.Off;
         if(cover==Cover.Outside) return Alert.Outside;
+        if(state.Held && cover==Cover.Inside) return Alert.Halted;
         if(cover==Cover.Unknown || cover==Cover.PackageOnly || state.Limited) return Alert.Unconfirmed;
         return state.Kind==Kind.Waiting?Alert.Blocked:direct?Alert.Direct:state.Degraded?Alert.Unconfirmed:Alert.None;
     }
@@ -142,7 +143,7 @@ static class Programs {
 sealed class Incident {
     public enum Step { Keep, Close, Show }
     static readonly TimeSpan Quiet=TimeSpan.FromMinutes(10);
-    readonly DateTime[] until=new DateTime[6]; // by Alert
+    readonly DateTime[] until=new DateTime[(int)Alert.Outside+1]; // by Alert
     int shown=-1,seen=-1;
     Alert last,next;
     bool whole; // the reminder shown was about all connections
@@ -153,7 +154,7 @@ sealed class Incident {
             return open?Step.Close:Step.Keep;
         }
         if(problem==last && (all?whole:index==shown)) { seen=-1; next=Alert.None; return Step.Keep; }
-        if(problem!=Alert.Direct && (index!=seen || problem!=next)) { seen=index; next=problem; return Step.Keep; }
+        if(problem!=Alert.Direct && problem!=Alert.Halted && (index!=seen || problem!=next)) { seen=index; next=problem; return Step.Keep; }
         if(problem==Alert.Blocked || problem==Alert.Unconfirmed || problem==Alert.Direct && !all) {
             var left=until[(int)problem]-now;
             // Not marked as shown: if it lasts longer than the quiet time, it is reported then.
@@ -220,6 +221,7 @@ static class Tray {
         if(mood==Mood.Good) return zh?"保护中":"Protected";
         if(mood==Mood.Wait) return zh?"正在检查":"Checking";
         if(state.Active && problem==Alert.Outside) return zh?"需要处理，有应用不在保护范围":"Needs attention, app not covered";
+        if(state.Held) return state.RuleBlock?(zh?"已断网，请修正分流规则":"Offline, check routing rules"):(zh?"已断网，Clash 直连":"Offline, Clash direct");
         if(state.Active && problem==Alert.Direct) return zh?"需要处理，Clash 正在直连":"Needs attention, Clash is direct";
         if(state.Kind==Kind.Protected && state.Observed==false) return zh?"规则已就绪，出口未核实":"Rules ready, routing unverified";
         if(state.Kind==Kind.Waiting) return zh?"AI 已断网，Clash 未就绪":"AI apps offline, Clash not ready";
@@ -270,7 +272,7 @@ sealed class Watcher : IDisposable {
         // The report of the service is read every second, the applications every five. Once Clash
         // turns direct they are looked at right away, and more often while it lasts.
         var report=state();
-        bool all=report.Kind==Kind.Protected && report.Direct;
+        bool all=report.Active && report.Direct;
         if(all==direct && ++turn<(all?2:5)) return;
         turn=0; direct=all;
         scanning=true;
@@ -280,7 +282,7 @@ sealed class Watcher : IDisposable {
             var files=await Task.Run(()=> {
                 if(Invite.Due) windows=new bool[Programs.Count];
                 var now=Programs.Files(windows);
-                if(!all && report.Kind==Kind.Protected && now!=null && Array.Exists(now,x=>x.Count>0)) route=Route.Read();
+                if(!all && !report.Inspected.HasValue && report.Kind==Kind.Protected && now!=null && Array.Exists(now,x=>x.Count>0)) route=Route.Read();
                 return now;
             });
             if(disposed) return;
@@ -295,13 +297,13 @@ sealed class Watcher : IDisposable {
             for(int i=0;i<files.Length;i++) {
                 if(files[i].Count==0) continue;
                 var next=Programs.Problem(report,Programs.Coverage(report,files[i]),all || route!=null && route.Direct(i));
-                if(next==Alert.None && report.Kind==Kind.Protected && report.Observed.HasValue && route==null)
+                if(next==Alert.None && report.Kind==Kind.Protected && report.Observed.HasValue && !report.Inspected.HasValue && route==null)
                     next=Alert.Unconfirmed;
                 if((int)next>(int)problem) { index=i; problem=next; }
             }
             // Direct mode is worth a red icon even before an application is opened.
             if(Seen!=null) Seen(report,problem==Alert.None && all?Alert.Direct:problem);
-            var step=incident.Next(index,problem,DateTime.UtcNow,problem==Alert.Direct && all);
+            var step=incident.Next(index,problem,DateTime.UtcNow,problem==Alert.Halted || problem==Alert.Direct && all);
             int first=windows==null?-1:opening.Next(windows,i=>step==Incident.Step.Keep && problem==Alert.None &&
                 reminder==null && Invite.Fits(report,files[i]));
             if(step==Incident.Step.Keep) {
@@ -311,11 +313,11 @@ sealed class Watcher : IDisposable {
                 return;
             }
             if(reminder!=null) reminder.Close();
-            if(step==Incident.Step.Show) Show(index,problem,open);
+            if(step==Incident.Step.Show) Show(index,problem,open,report.RuleBlock);
         } finally { scanning=false; }
     }
-    void Show(int index,Alert problem,Action accepted) {
-        reminder=new Reminder(index,problem,MainWindow.Chinese());
+    void Show(int index,Alert problem,Action accepted,bool rule=false) {
+        reminder=new Reminder(index,problem,MainWindow.Chinese(),rule);
         reminder.Accepted+=accepted;
         reminder.FormClosed+=(s,e)=>reminder=null;
         reminder.Show();
@@ -347,7 +349,7 @@ sealed class Reminder : Form, IZoom {
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window,int attribute,ref int value,int size);
 
-    public Reminder(int target,Alert problem,bool zh) {
+    public Reminder(int target,Alert problem,bool zh,bool rule=false) {
         index=target; calm=problem==Alert.None;
         string name=MainWindow.Called(target);
         if(problem==Alert.None) {
@@ -358,10 +360,15 @@ sealed class Reminder : Form, IZoom {
             title=zh?name+" 需要处理":name+" needs attention";
             about=zh?"程序从保护范围外启动，可能直接联网。请先退出该应用，再检查安装位置。":
                 "This copy may connect directly. Close it and check its installation folder.";
+        } else if(problem==Alert.Halted) {
+            title=zh?"已阻断 AI 直连":"AI traffic blocked";
+            about=rule?(zh?"请修正 Clash 分流规则，切回 Rule 模式，然后在保护页复核并重试。":
+                "Fix the routing rule, switch to Rule mode and choose Recheck rules in Protection."):
+                (zh?"Clash 正在直连。切回代理节点后自动恢复。":"Clash is direct. Select a proxy node to reconnect automatically.");
         } else if(problem==Alert.Direct) {
             title=zh?name+" 正在直连":name+" connects directly";
-            about=zh?"Clash 没有经过节点，AI Latch 不会拦截。请先暂停使用，切回 Rule（规则）模式或检查分流规则。":
-                "Clash uses no node and AI Latch does not block this. Pause use, switch back to Rule mode or check its rules.";
+            about=zh?"发现直连，尚未确认阻断。请先暂停使用，切回 Rule（规则）模式或检查分流规则。":
+                "Direct route detected. Block not yet confirmed. Pause use, switch back to Rule mode or check its rules.";
         } else if(problem==Alert.Unconfirmed) {
             title=zh?name+" 需要处理":name+" needs attention";
             about=zh?"暂时无法核实保护，请先暂停使用该应用，在 AI Latch 中查看状态。":
@@ -515,7 +522,7 @@ sealed class Background : ApplicationContext {
         string text=MainWindow.Product+": "+Tray.Word(state,problem,MainWindow.Chinese());
         bool now=Tray.Bright;
         if(text==shown && now==bright) { next=""; return; }
-        if(shown!="" && text!=shown && text!=next && problem!=Alert.Direct) { next=text; return; }
+        if(shown!="" && text!=shown && text!=next && problem!=Alert.Direct && problem!=Alert.Halted) { next=text; return; }
         shown=text; next=""; bright=now;
         var old=tray.Icon;
         tray.Icon=Tray.Draw(mood,SystemInformation.SmallIconSize.Width,bright);

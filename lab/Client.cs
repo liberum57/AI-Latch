@@ -56,6 +56,17 @@ class Client {
     }
     static int Main(string[] args) {
         if(args[0]=="hold") { Console.ReadLine(); return 0; }
+        if(args[0]=="rule") {
+            // The lab core maps this synthetic name to a loopback listener.
+            using(var c=new TcpClient(AddressFamily.InterNetwork)) {
+                c.Connect(IPAddress.Loopback,38650);
+                const string host="latch-test.gemini.google.com:38664";
+                var query=System.Text.Encoding.ASCII.GetBytes("CONNECT "+host+" HTTP/1.1\r\nHost: "+host+"\r\n\r\n");
+                c.GetStream().Write(query,0,query.Length);
+                Console.ReadLine();
+            }
+            return 0;
+        }
         if(args[0]=="plain") {
             // udpto never calls connect. *-bound and *-tunnel pick the source address first.
             bool udp=args[1].StartsWith("udp"), to=args[1]=="udpto";

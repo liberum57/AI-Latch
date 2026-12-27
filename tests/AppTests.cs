@@ -54,6 +54,16 @@ static class AppTests {
         string halted=identity.Replace("protected","waiting").Replace("\"filters\":30","\"filters\":40").Replace("\"familyError\"","\"direct\":true,\"ports\":2,\"familyError\"");
         var direct=State.Parse(live,2,halted);
         Check(direct.Kind==Kind.Waiting && direct.Direct,"report of version 1.2.1");
+        string locked=halted.Replace("\"ports\":2","\"ports\":2,\"ruleBlock\":true,\"inspected\":true");
+        var trip=State.Parse(live,2,locked);
+        Check(trip.Held && trip.RuleBlock && Programs.Problem(trip,Cover.Inside)==Alert.Halted,"direct rule is blocked");
+        Check(!trip.SameAs(direct) && Tray.Word(trip,Alert.Halted,false).Contains("rules"),"the tray explains recovery");
+        var notice=new Incident();
+        Check(notice.Next(1,Alert.Halted,DateTime.UtcNow,true)==Incident.Step.Show &&
+              notice.Next(2,Alert.Halted,DateTime.UtcNow,true)==Incident.Step.Keep,"one immediate notification for all apps");
+        Check(!State.Parse(live,2,locked.Replace("\"direct\":true","\"direct\":false")).Active,"invalid block rejected");
+        Check(State.Parse(live,2,identity.Replace("\"familyError\"","\"ruleBlock\":false,\"inspected\":false,\"familyError\"")).Degraded,
+              "no green when connection evidence is unavailable");
         var open=State.Parse(live,2,identity.Replace("\"familyError\"","\"direct\":true,\"familyError\""));
         Check(open.Kind==Kind.Protected && open.Direct && !open.SameAs(both),"direct is reported while the rules stay");
         Check(Tray.Word(open,Alert.Direct,false).Contains("direct") && Tray.Of(open,Alert.Direct)==Mood.Bad,"the icon says why");
@@ -383,6 +393,10 @@ static class AppTests {
             taken[0]=DateTime.UtcNow;
             Draw(window,folder,prefix+"risk");
             Check(!(bool)expired.GetValue(window,null) && probe.Style==Style.Plain,"fresh result");
+            state.Direct=true;
+            Draw(window,null,"direct invalidates exit");
+            Check(!probe.Enabled,"no exit check during direct mode");
+            state.Direct=false;
             typeof(MainWindow).GetMethod("Outdate",Private).Invoke(window,null);
             Draw(window,folder,prefix+"expired");
             Check((bool)expired.GetValue(window,null) && probe.Style==Style.Main,"the network changed");

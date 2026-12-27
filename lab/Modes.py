@@ -9,6 +9,7 @@ from pathlib import Path
 import random
 import secrets
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -34,6 +35,9 @@ secret: "{token}"
 mode: {mode}
 ipv6: false
 log-level: warning
+find-process-mode: always
+hosts:
+  latch-test.gemini.google.com: 127.0.0.1
 dns: {{enable: false}}
 tun:
   enable: true
@@ -50,6 +54,7 @@ proxy-groups:
   - {{name: "{GROUP}", type: select, proxies: [LabNode, DIRECT]}}
   - {{name: "{AWAY}", type: select, proxies: [DIRECT, LabNode]}}
 rules:
+  - "DOMAIN,latch-test.gemini.google.com,DIRECT"
   - "MATCH,{GROUP}"
 """, encoding="utf8")
     return subprocess.Popen([str(ROOT / "mihomo.exe"), "-d", str(ROOT)])
@@ -114,6 +119,47 @@ def copies(count):
         for proc in running:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def rule_trip(wire):
+    """A live, named connection through the real core, terminated on the same VM."""
+    image = CLIENT.with_name("gemini.exe")
+    shutil.copyfile(CLIENT, image)
+    guard("record-on")
+    with socket.create_server(("127.0.0.1", 38664)) as listener:
+        listener.settimeout(8)
+        for process in (CONTROL, image):
+            before = time.monotonic()
+            child = subprocess.Popen([str(process), "rule"], stdin=subprocess.PIPE)
+            try:
+                with listener.accept()[0]:
+                    if process == CONTROL:
+                        time.sleep(1.5)
+                        state("protected", "unrelated process ignored", 3, inspected=True, direct=False)
+                    else:
+                        state("waiting", "rule direct to offline", 10, ruleBlock=True, direct=True)
+                        print(f"RULE confirmation {time.monotonic()-before:.3f}s", flush=True)
+            finally:
+                child.kill()
+                child.wait(timeout=5)
+    time.sleep(1)
+    expect(status()["ruleBlock"], True)
+    closed(CLIENT, 38650)
+    reachable(CONTROL, 38650)
+    denied(wire, CLIENT)
+    old = pid()
+    subprocess.run(["taskkill", "/F", "/PID", str(old)], check=True, timeout=10, capture_output=True)
+    until(lambda: pid() not in (0, old) and status().get("ruleBlock") is True, "rule block survived restart", 45)
+    closed(CLIENT, 38650)
+    guard("recheck")
+    state("protected", "explicit retry", direct=False, ruleBlock=False)
+    retry(CLIENT)
+    guard("record-off")
+    logs = list(INSTALLED.glob("events-*.log"))
+    expect(0 < len(logs) <= 7 and all(p.stat().st_size <= 65536 for p in logs), True)
+    data = "".join(p.read_text("ascii") for p in logs)
+    expect("rule-block" in data and "protected" in data, True)
+    expect(any(text in data for text in ("gemini", "127.0.0.1", "google.com", "38650", "\\", "://")), False)
 
 
 def main():
@@ -218,6 +264,7 @@ def main():
         case("every rule is in place", until, lambda: rules() == status().get("filters"), "all rules")
         case("notifications still active", lambda: expect((status().get("watching"), status().get("watchError")), (True, 0)))
         case("ordinary program still works", retry, CONTROL)
+        case("real rule block, persistence, explicit recovery and local history", rule_trip, wire)
         print("STATUS", json.dumps({k: v for k, v in status().items() if k != "ranges"}), flush=True)
     finally:
         for item in (core, aside):

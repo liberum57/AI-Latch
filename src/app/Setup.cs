@@ -72,7 +72,7 @@ static class Setup {
         if(Preview) return 3;
         if(!Elevated()) { // Windows Settings starts the removal without rights
             int code=Elevate(command);
-            if(code==0 && command=="--install") Background.Default(); // for the user, not the administrator
+            if(code==0 && (command=="--install" || command=="--install-observe")) Background.Default(); // for the user, not the administrator
             return code;
         }
         // The service serializes its own changes. Also cover the earlier extraction and
@@ -86,8 +86,10 @@ static class Setup {
     static int Manage(string command) {
         try {
             if(command=="--install") Install();
+            else if(command=="--install-observe") { Install(); Call(Present,"record-on"); }
             else if(command=="--repair") Repair();
-            else if(command=="--pause" || command=="--resume" || command=="--auto-on" || command=="--auto-off")
+            else if(command=="--recheck" || command=="--record-on" || command=="--record-off" ||
+                    command=="--pause" || command=="--resume" || command=="--auto-on" || command=="--auto-off")
                 Call(Present,command.Substring(2));
             else if(command=="--uninstall") {
                 Call(Present,"uninstall");

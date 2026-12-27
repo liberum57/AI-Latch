@@ -7,7 +7,12 @@ using Microsoft.Win32;
 
 // Settings: choices, an offline check of this computer, repair and removal.
 sealed partial class MainWindow {
-    Toggle startup,remind;
+    Toggle startup,remind,record;
+    Pill logs;
+    static bool Recording() {
+        try { return Object.Equals(Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\AILatch","LocalHistory",0),1); }
+        catch(Exception) { return false; }
+    }
     Watcher watcher; // preview only, otherwise it is a process of its own
     Pill repair,remove,update;
     Release latest;            // on the release page, once asked
@@ -37,6 +42,13 @@ sealed partial class MainWindow {
         startup.Click+=(s,e)=>ToggleStartup();
         remind=Add(new Toggle { AutoCheck=false });
         remind.Click+=(s,e)=>ToggleReminder();
+        record=Add(new Toggle { AutoCheck=false });
+        record.Click+=(s,e)=>Do(record.Checked?"--record-off":"--record-on");
+        logs=Add(new Pill { Style=Style.Plain });
+        logs.Click+=(s,e)=> {
+            try { using(Process.Start(new ProcessStartInfo(Setup.Folder) { UseShellExecute=true })) { } }
+            catch(Exception) { outcome=T("无法打开记录目录。","Cannot open the history folder."); Draw(); }
+        };
         for(int i=0;i<2;i++) {
             int index=i;
             languages[i]=Add(new Segment(i,2) { Text=i==0?"中文":"English" });
@@ -91,6 +103,13 @@ sealed partial class MainWindow {
             looks[i].Checked=look==i;
             Put(looks[i],here,right-264+i*88,General+Tall*7/2-17,88,34);
         }
+        record.Checked=!Preview && Installed && Recording();
+        record.Enabled=!Preview && !busy && Installed && !Newer && state.Inspected.HasValue;
+        record.AccessibleName=T("本地诊断记录","Local history");
+        Put(record,here,right-41,General+Tall*9/2-14,44,28);
+        Set(logs,T("打开目录","Open folder"));
+        logs.Enabled=!Preview && Installed;
+        Put(logs,here,right-179,General+Tall*9/2-16,119,32);
         Set(repair,T("修复","Repair"));
         repair.Enabled=remove.Enabled=!busy && Installed;
         Put(repair,care,right-112,Care+Deep*3/2-18,112,36);
@@ -110,19 +129,20 @@ sealed partial class MainWindow {
         var t=Look.Now;
         canvas.AccessibleName=T("设置","Settings");
         if(part==1) { PaintCare(s); return; }
-        s.Card(X,General,Wide,Tall*4);
+        s.Card(X,General,Wide,Tall*5);
         Item(s,General,Tall,0,T("开机自动保护","Protect when Windows starts"),
             T("只影响下次开机，不改变当前状态","Applies from the next start. The current state stays."));
         Item(s,General,Tall,1,remind.AccessibleName,
             T("绿色正常，红色需要查看。每次开机后首次打开 ChatGPT 或 Claude 时询问是否检测","Green is fine, red needs a look. Offers a check when you first open ChatGPT or Claude"));
         Item(s,General,Tall,2,T("语言","Language"),"");
         Item(s,General,Tall,3,T("外观","Appearance"),"");
-        s.Text(T("联网说明","Network use"),X+6,General+Tall*4+42,15,t.Ink,true);
-        s.Wrap(T("后台服务从不联网。网络检测和检查更新只在点击后联网，并且只经过 Clash。\n检测会访问 OpenAI 或 Anthropic、Cloudflare、Akamai、IPinfo 和 ipip.net。检查更新会访问 GitHub。",
-            "The service never goes online. The network check and the update check do so only after a click, and only through Clash.\nThe check contacts OpenAI or Anthropic, Cloudflare, Akamai, IPinfo and ipip.net. The update check contacts GitHub."),
-            X+6,General+Tall*4+62,Wide-12,70,12.5f,t.Muted);
+        Item(s,General,Tall,4,record.AccessibleName,T("仅本机保存状态变化，最多 7 天，文件名 events-*.log","Status changes only, up to 7 days on this PC (events-*.log)"));
+        s.Text(T("联网说明","Network use"),X+6,General+Tall*5+42,15,t.Ink,true);
+        s.Wrap(T("后台服务从不联网。网络检测和检查更新只在点击后联网，并且只经过 Clash。\n检测会访问 OpenAI 或 Anthropic、Cloudflare、Akamai、IPinfo、proxycheck.io 和 ipip.net。检查更新会访问 GitHub。",
+            "The service never goes online. The network check and the update check do so only after a click, and only through Clash.\nThe check contacts OpenAI or Anthropic, Cloudflare, Akamai, IPinfo, proxycheck.io and ipip.net. The update check contacts GitHub."),
+            X+6,General+Tall*5+62,Wide-12,70,12.5f,t.Muted);
     }
-    const float General=108,Tall=78,Local=140,Line=50,Care=402,Deep=76;
+    const float General=108,Tall=70,Local=140,Line=50,Care=402,Deep=76;
     void Item(Sketch s,float top,float height,int row,string name,string about) {
         var t=Look.Now;
         float y=top+row*height+height/2;
@@ -140,8 +160,8 @@ sealed partial class MainWindow {
             T("需要 64 位 Windows 10 22H2 或更新版本","Requires 64-bit Windows 10 22H2 or later"),Supported?Mark.Good:Mark.Bad);
         Check(s,1,T("后台服务","Background service"),!Installed?T("未安装","Not installed"):state.Running?T("正在运行","Running"):
             T("未运行","Not running"),state.Running?Mark.Good:idle?Mark.Off:Mark.Bad);
-        Check(s,2,T("Clash 虚拟网卡","Clash adapter"),Straight>=0?T("已连接，但 Clash 正在直连","Connected, but Clash is direct"):adapterCount==1?T("已连接","Connected"):AdapterHint(),
-            Straight>=0?Mark.Bad:adapterCount==1?Mark.Good:adapterCount.HasValue?Mark.Bad:Mark.Off);
+        Check(s,2,T("Clash 虚拟网卡","Clash adapter"),state.Held?T("直连已阻断","Direct traffic blocked"):Straight>=0?T("已连接，但 Clash 正在直连","Connected, but Clash is direct"):adapterCount==1?T("已连接","Connected"):AdapterHint(),
+            state.Held || Straight>=0?Mark.Bad:adapterCount==1?Mark.Good:adapterCount.HasValue?Mark.Bad:Mark.Off);
         Check(s,3,T("阻断规则","Block rules"),state.Active?state.Limited?T("保留原有规则，待复核","Previous rules kept, review pending"):
             state.Gap?T("部分应用缺少目录规则","Folder rules missing for some apps"):
             state.FamilyError!=0 && !state.FamilyProblem?T("共 "+state.Filters+" 条，此 Windows 版本仅支持目录规则",state.Filters+" folder rules. This Windows has no package rules"):

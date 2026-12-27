@@ -206,13 +206,15 @@ sealed partial class MainWindow : Form, IZoom {
         if(!force && state.SameAs(last)) return; // no painting while idle
         if(!force) outcome="";
         if(state.Kind!=last.Kind || state.Changed!=last.Changed) ClearChecks();
+        else if(state.Direct!=last.Direct || state.RuleBlock!=last.RuleBlock ||
+            state.Observed!=last.Observed || state.Inspected!=last.Inspected) Outdate();
         legacy=previous();
         Draw();
     }
     int Exposed { get { return state.Active?Array.IndexOf(coverage,Cover.Outside):-1; } }
     int PackageOnly { get { return Array.IndexOf(coverage,Cover.PackageOnly); } }
     bool NoRoute { get { return state.Kind==Kind.Protected && state.Observed.HasValue &&
-        (state.Observed==false || !Idle && route==null); } }
+        (state.Observed==false || state.Inspected==false || !Idle && route==null && !state.Inspected.HasValue); } }
     bool Uncertain { get { return state.Active && (state.Degraded || NoRoute || state.Limited || state.FamilyProblem || PackageOnly>=0 ||
         state.Gap || Array.IndexOf(coverage,Cover.Unknown)>=0 ||
         state.Kind==Kind.Protected && adapterCount!=1 && adapterCount!=0); } }
@@ -267,6 +269,7 @@ sealed partial class MainWindow : Form, IZoom {
             scanComplete=true;
             running=now;
             adapterCount=count;
+            if(!Route.Same(way,route) && ((way!=null && !way.CanCache) || (route!=null && !route.CanCache))) Outdate();
             route=way;
             if(!same) Draw();
         } finally {

@@ -73,7 +73,7 @@ sealed partial class MainWindow {
         Measure();
     }
     async void Measure() {
-        if(request!=null || busy) return;
+        if(request!=null || busy || state.Direct || Straight>=0) return;
         adapterCount=ExitCheck.AdapterCount();
         if(adapterCount!=1) { ClearChecks(); Draw(); return; }
         int index=target;
@@ -141,7 +141,7 @@ sealed partial class MainWindow {
         }
         Set(probe,request!=null?T("检测中…","Checking…"):location!=null || failed?T("重新检测","Check again"):T("开始检测","Run check"));
         probe.Style=location!=null && !Running && !expired?Style.Plain:Style.Main;
-        probe.Enabled=!busy && request==null;
+        probe.Enabled=!busy && request==null && !state.Direct && Straight<0;
         Put(probe,here,X+Wide-142,80,118,36);
         reveal.AccessibleName=T("显示 IP","Show IP");
         reveal.Enabled=location!=null;
@@ -166,7 +166,11 @@ sealed partial class MainWindow {
         string title,about;
         Color tone=Look.Blue;
         var mark=Mark.Warn;
-        if(checking) {
+        if(state.Direct || Straight>=0) {
+            tone=Look.Red; mark=Mark.Bad;
+            title=state.Held?T("已阻断直连","Direct traffic blocked"):T("检测到直连","Direct route detected");
+            about=T("检测已停用。请先在保护页确认状态，恢复代理后再检测。","Check Protection first. Run another check after restoring the proxy.");
+        } else if(checking) {
             title=T("正在检测…","Checking…"); about=T("经 Clash 访问，不改任何设置。","Through Clash. No settings change."); mark=Mark.Off;
         } else if(have) {
             var odd=new List<string>();
