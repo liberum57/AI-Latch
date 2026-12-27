@@ -26,7 +26,7 @@
 ## 快速开始
 
 1. 从 [Releases（发布）](https://github.com/liberum57/AI-Latch/releases/latest) 下载并打开 `AI-Latch.exe`，选择 Install（安装），在 User Account Control（用户账户控制）中选择 Yes（是）。程序没有代码签名，会显示 Unknown publisher（未知发布者）。
-2. 显示 Protected（保护中）即完成，可以关闭窗口。没有找到 Clash 虚拟网卡时，安装前会先询问。显示 AI apps are offline（AI 已断网）时，打开 Clash Verge 并启用 Tun Mode（虚拟网卡模式）。
+2. 显示 Protected（保护中）即完成，可以关闭窗口。没有找到 Clash 虚拟网卡时，安装前会先询问。显示 AI apps are offline（AI 已断网）时，按首页说明检查虚拟网卡和直连状态。
 3. 日后从 Start（开始菜单）搜索 AI Latch，即可查看状态或更改设置。关闭窗口不改变保护状态。
 
 | 状态 | 含义 |
