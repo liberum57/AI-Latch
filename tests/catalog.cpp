@@ -1,9 +1,85 @@
 // Pure path decisions plus temporary directories and a volatile registry key. No WFP handle is opened.
 #include "Catalog.h"
 #include "Clash.h"
+#include <atomic>
 #include <cstdio>
+#include <thread>
 static int failures=0;
 static void expect(bool ok,const char *what) { if(!ok) { ++failures; printf("FAIL %s\n",what); } }
+
+// A stand-in for the pipe of a proxy core. It answers with the given settings, or never.
+class Pipe {
+    std::wstring path;
+    std::string settings;
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> threads;
+    void serve() {
+        while(!stop) {
+            const HANDLE h=CreateNamedPipeW(path.c_str(),PIPE_ACCESS_DUPLEX,PIPE_TYPE_BYTE|PIPE_WAIT,
+                                            PIPE_UNLIMITED_INSTANCES,4096,4096,0,nullptr);
+            if(h==INVALID_HANDLE_VALUE) return;
+            if(ConnectNamedPipe(h,nullptr) || GetLastError()==ERROR_PIPE_CONNECTED) {
+                char ask[1024];
+                DWORD size=0;
+                if(settings.empty()) while(!stop) Sleep(20);
+                else if(ReadFile(h,ask,sizeof ask,&size,nullptr) && size) {
+                    const std::string answer="HTTP/1.0 200 OK\r\n\r\n"+settings;
+                    WriteFile(h,answer.data(),static_cast<DWORD>(answer.size()),&size,nullptr);
+                    FlushFileBuffers(h);
+                }
+                DisconnectNamedPipe(h);
+            }
+            CloseHandle(h);
+        }
+    }
+public:
+    Pipe(const std::wstring &name,const std::string &answer,int count=2):path(L"\\\\.\\pipe\\"+name),settings(answer) {
+        for(int i=0;i<count;++i) threads.emplace_back([this] { serve(); });
+        Sleep(100);
+    }
+    ~Pipe() {
+        stop=true;
+        for(size_t i=0;i<threads.size();++i) { // wake whoever still waits for a client
+            const HANDLE h=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr);
+            if(h!=INVALID_HANDLE_VALUE) CloseHandle(h);
+            Sleep(30);
+        }
+        for(auto &thread:threads) thread.join();
+    }
+};
+
+// The search for the core among real pipes. Only where no real core is running.
+static void search() {
+    const std::string rule=R"({"mode":"rule","mixed-port":7890,"tun":{"enable":true}})";
+    const std::string direct=R"({"mode":"direct","mixed-port":7890,"tun":{"enable":true}})";
+    const std::string aside=R"({"mode":"direct","mixed-port":7999,"tun":{"enable":false}})";
+    clash::Core core;
+    const Pipe stuck(L"a-mihomo-stuck",""),garbage(L"b-mihomo-garbage","{not json"),other(L"c-mihomo-other",aside);
+    core.refresh();
+    expect(!core.way.observed && core.way.direct && core.way.ports==std::vector<UINT16>{7999},"a direct core without an adapter");
+    {
+        const Pipe pipe(L"d-mihomo-lab",rule);
+        const auto begin=GetTickCount64();
+        core.refresh();
+        expect(core.way.observed && !core.way.direct && core.way.ports.empty(),"found beside pipes that hang or lie");
+        expect(GetTickCount64()-begin<1000,"the search has a limit");
+        core.refresh();
+        expect(core.way.observed,"asked again by name");
+    }
+}
+static void silence() {
+    const std::string rule=R"({"mode":"rule","tun":{"enable":true}})",direct=R"({"mode":"direct","mixed-port":7890,"tun":{"enable":true}})";
+    clash::Core core;
+    { const Pipe pipe(L"mihomo-lab",rule); core.refresh(); }
+    expect(core.way.observed,"observed");
+    expect(!core.refresh() && core.way.observed,"one silent moment alarms nobody");
+    expect(core.refresh() && !core.way.observed && !core.way.direct,"a second one is reported");
+    { const Pipe pipe(L"mihomo-lab",direct); expect(core.refresh() && core.way.observed && core.way.direct,"back in direct mode"); }
+    for(int i=0;i<4;++i) core.refresh();
+    expect(!core.way.observed && core.way.direct && core.way.ports.size()==1,"silence never lifts a direct decision");
+    { const Pipe pipe(L"mihomo-lab",rule); expect(core.refresh() && core.way.observed && !core.way.direct,"only an answer lifts it"); }
+    expect(core.refresh(true) && !core.way.observed,"no patience after the adapter changed");
+}
 int wmain() {
     using namespace catalog;
     const std::wstring v=L"\\device\\harddiskvolume3\\";
@@ -70,6 +146,9 @@ int wmain() {
     expect(!clash::read(answer,way,adapter) && way.direct,"group loop cannot clear Direct");
     second=R"({"type":"Selector"})";
     expect(!clash::read(answer,way,adapter) && way.direct,"incomplete group cannot clear Direct");
+
+    if(clash::Core::pipes().empty()) { search(); silence(); }
+    else puts("A real core is running, pipe checks skipped");
 
     wchar_t temp[MAX_PATH]={};
     GetTempPathW(MAX_PATH,temp);

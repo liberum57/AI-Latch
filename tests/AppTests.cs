@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.IO.Pipes;
 using System.Reflection;
 using System.ServiceProcess;
 using System.Text;
@@ -106,12 +107,37 @@ static class AppTests {
             eventLog.Next(1,Alert.Direct,time.AddSeconds(5),directSample)==Incident.Step.Keep &&
             eventLog.Next(1,Alert.Direct,time.AddSeconds(10),way("claude.exe","api.anthropic.com","DIRECT"))==Incident.Step.Show,"independent evidence");
         Check(Route.Parse(rule,"{}")==null && Route.Parse(rule.Replace("rule","unknown"),null)==null,"missing route details");
+        Pipes();
         Check(Route.Same(null,null) && !Route.Same(null,Route.Parse(rule,null)) && Route.Same(Route.Parse(rule,null),Route.Parse(rule,null)),"same route");
         Check(State.Parse(live,2,Data,9999).Kind==Kind.Protected,"version 1.1 does not confirm");
         Check(State.Parse(live,2,start+Stamp(Folder)+"\"}").Kind==Kind.Fault,"ranges do not add up");
         Check(!state.SameAs(State.Parse(live,2,data.Replace(Stamp(Folder),Stamp("x")))),"other folders are a change");
         // Not a real command, so that a mistake here could never reach the installed protection.
         Check(Setup.Preview && Setup.Run("--nothing")==3 && Setup.Elevate("--nothing")==3,"a preview refuses commands");
+    }
+    // Real pipes with names of their own. A core that runs on this computer is never asked.
+    static void Pipes() {
+        string name="latch-test-"+Guid.NewGuid().ToString("N");
+        using(var stuck=new NamedPipeServerStream(name,PipeDirection.InOut)) {
+            var clock=System.Diagnostics.Stopwatch.StartNew();
+            Check(Route.Probe(name,400)==null && clock.ElapsedMilliseconds<1500,"a pipe that hangs is left in time");
+        }
+        Check(Route.Probe(name,200)==null,"no pipe");
+        foreach(string answer in new[] { "{\"mode\":\"direct\",\"tun\":{\"enable\":true}}","{broken","" }) {
+            using(var server=new NamedPipeServerStream(name,PipeDirection.InOut)) {
+                var turn=System.Threading.Tasks.Task.Run(()=> {
+                    server.WaitForConnection();
+                    server.Read(new byte[1024],0,1024);
+                    var data=Encoding.UTF8.GetBytes("HTTP/1.0 200 OK\r\n\r\n"+answer);
+                    server.Write(data,0,data.Length);
+                    server.WaitForPipeDrain();
+                    server.Disconnect();
+                });
+                var found=Route.Probe(name,3000);
+                Check(answer.StartsWith("{\"")?found!=null && found.All:found==null,"answer over a pipe");
+                turn.Wait(3000);
+            }
+        }
     }
     static void Alerts() {
         var incident=new Incident();

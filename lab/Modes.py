@@ -1,0 +1,242 @@
+"""A core that is alive but not well: other modes, group names of real profiles, a frozen process,
+foreign pipes, a changed port, faults on top of each other. Hosted disposable machines only.
+"""
+import _winapi
+import ctypes
+import json
+import os
+from pathlib import Path
+import random
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+
+import Common
+from Common import ADAPTER, Wire, case, denied, drain, expect, rules, upstreams, watched
+from Core import ROOT, prepare, switch
+from Network import configure
+import Plain
+from Product import APP, CLIENT, CONTROL, INSTALLED, closed, guard, pid, reachable, retry, status, until
+
+GROUP, AWAY = "🚀 节点选择", "直连 / Direct"
+ntdll = ctypes.WinDLL("ntdll")
+
+
+def start(token, mode="rule"):
+    """Named like the profiles people really have."""
+    Path("config.yaml").write_text(f"""mixed-port: 38650
+allow-lan: false
+external-controller: 127.0.0.1:38653
+external-controller-pipe: \\\\.\\pipe\\verge-mihomo-lab
+secret: "{token}"
+mode: {mode}
+ipv6: false
+log-level: warning
+dns: {{enable: false}}
+tun:
+  enable: true
+  device: {ADAPTER}
+  stack: mixed
+  auto-route: true
+  strict-route: false
+  auto-detect-interface: true
+  route-address: [192.0.2.0/24]
+  inet4-address: [198.18.0.1/30]
+proxies:
+  - {{name: LabNode, type: socks5, server: 127.0.0.1, port: 38657, udp: true}}
+proxy-groups:
+  - {{name: "{GROUP}", type: select, proxies: [LabNode, DIRECT]}}
+  - {{name: "{AWAY}", type: select, proxies: [DIRECT, LabNode]}}
+rules:
+  - "MATCH,{GROUP}"
+""", encoding="utf8")
+    return subprocess.Popen([str(ROOT / "mihomo.exe"), "-d", str(ROOT)])
+
+
+def beside():
+    """Another core without an adapter, in direct mode. It has no say."""
+    folder = ROOT / "beside"
+    folder.mkdir()
+    (folder / "config.yaml").write_text("mixed-port: 38651\nexternal-controller-pipe: \\\\.\\pipe\\a-mihomo-beside\n"
+                                        "mode: direct\nlog-level: warning\ndns: {enable: false}\n", encoding="ascii")
+    return subprocess.Popen([str(ROOT / "mihomo.exe"), "-d", str(folder)])
+
+
+def stuck(name, count=4):
+    """An ordinary program takes a fitting name, lets everyone connect and never answers."""
+    kernel = ctypes.WinDLL("kernel32")
+
+    def serve():
+        while True:
+            pipe = _winapi.CreateNamedPipe(rf"\\.\pipe\{name}", _winapi.PIPE_ACCESS_DUPLEX, 0, 255, 4096, 4096, 0, 0)
+            kernel.ConnectNamedPipe(ctypes.c_void_p(pipe), None)
+            time.sleep(3)
+            _winapi.CloseHandle(pipe)
+    for _ in range(count):
+        threading.Thread(target=serve, daemon=True).start()
+
+
+def frozen(process, stop):
+    handle = ctypes.c_void_p(int(process._handle))
+    if (ntdll.NtSuspendProcess if stop else ntdll.NtResumeProcess)(handle):
+        raise RuntimeError("Cannot freeze the core")
+
+
+def state(value, what, limit=20, **more):
+    until(lambda: {"state": value, **more}.items() <= status().items(), what, limit)
+
+
+def choose(token, name):
+    configure(token, "PUT", "/proxies/GLOBAL", {"name": name})
+
+
+def quiet(name, wire, action):
+    def body():
+        with watched(name, wire, lambda n: [str(CLIENT), "plain", ("tcp", "udp", "tcp-bound")[n % 3], "4"]):
+            action()
+        drain()
+    case(f"{name}: nothing escapes", body)
+
+
+def copies(count):
+    """Many programs from places that no list knows, all at once."""
+    before, running = status()["apps"][1], []
+    try:
+        for turn in range(count):
+            exe = ROOT / "Copies" / f"n{turn}" / "claude.exe"
+            exe.parent.mkdir(parents=True)
+            shutil.copyfile(CONTROL, exe)
+            running.append(subprocess.Popen([str(exe), "hold"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL))
+        until(lambda: status()["apps"][1] == before + count, f"{count} unknown places covered", 15)
+    finally:
+        for proc in running:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def main():
+    seed = secrets.randbelow(10**6)
+    print("SEED", seed, flush=True)
+    chance, wire, token = random.Random(seed), Wire(), secrets.token_hex(24)
+    CLIENT.parent.mkdir(parents=True)
+    shutil.copyfile("GuardTestClient.exe", CLIENT)
+    guard("install")
+    stuck("a-mihomo-stuck")
+    aside, core = beside(), None
+    try:
+        time.sleep(8)
+        case("no adapter: an unrelated direct core changes nothing", denied, wire, CLIENT)
+        core = start(token)
+        case("core found beside foreign pipes", state, "protected", "core start to observed", 40, observed=True, direct=False)
+        case("rule mode: proxy", retry, CLIENT)
+
+        switch(token, "global")
+        choose(token, GROUP)
+        case("Global, group with a node", state, "protected", "global with a node", observed=True, direct=False)
+        case("Global, group with a node: proxy", retry, CLIENT)
+        choose(token, AWAY)
+        case("Global, group that ends direct", state, "waiting", "global group to offline", observed=True, direct=True)
+        case("Global, group that ends direct: offline", denied, wire, CLIENT)
+        configure(token, "PUT", "/proxies/" + "%E7%9B%B4%E8%BF%9E%20%2F%20Direct", {"name": "LabNode"})
+        case("the same group with a node", state, "protected", "group back to a node", observed=True, direct=False)
+        case("the same group with a node: proxy", retry, CLIENT)
+
+        switch(token, "direct")
+        case("Direct", state, "waiting", "direct to offline", direct=True)
+        configure(token, "PATCH", "/configs", {"mixed-port": 39650})
+        case("the proxy port moves while Direct", until, lambda: subprocess.run(
+            [str(CLIENT), "reach", "39650"], timeout=10).returncode == 1, "moved port closed", 15)
+        case("the moved port is open for others", reachable, CONTROL, 39650)
+        configure(token, "PATCH", "/configs", {"mixed-port": 38650})
+        case("the port moves back", until, lambda: subprocess.run(
+            [str(CLIENT), "reach", "38650"], timeout=10).returncode == 1, "port closed again", 15)
+
+        def service_dies():
+            for _ in range(3):
+                old = pid()
+                subprocess.run(["taskkill", "/F", "/PID", str(old)], timeout=10, capture_output=True)
+                until(lambda: pid() not in (0, old) and status().get("direct") is True, "service back in Direct", 40)
+        quiet("Direct, service killed 3 times", wire, service_dies)
+        case("Direct, service back: local port closed", closed, CLIENT, 38650)
+        guard("pause")
+        case("Direct, paused: no rules", lambda: expect(rules(), 0))
+        guard("resume")
+        case("Direct, resumed", state, "waiting", "resume in Direct", direct=True)
+        case("Direct, resumed: offline", denied, wire, CLIENT)
+
+        def freeze():
+            frozen(core, True)
+            try:
+                state("waiting", "frozen core unverified", 20, direct=True, observed=False)
+                time.sleep(8)
+                expect(status().get("direct"), True)
+            finally:
+                frozen(core, False)
+        quiet("Direct, core frozen", wire, freeze)
+        case("Direct, core answers again", state, "waiting", "thaw in Direct", direct=True, observed=True)
+
+        configure(token, "PATCH", "/configs", {"tun": {"enable": False}})
+        time.sleep(6)
+        case("Direct, Tun Mode off: local port closed", closed, CLIENT, 38650)
+        configure(token, "PATCH", "/configs", {"tun": {"enable": True}})
+
+        def dies():
+            nonlocal core
+            core.kill()
+            core.wait(timeout=10)
+            time.sleep(6)
+            expect(status().get("direct"), True)
+            core = start(token)
+            state("protected", "core back in rule mode", 40, observed=True, direct=False)
+        quiet("Direct, core killed and back in rule mode", wire, dies)
+        case("back in rule mode: proxy", retry, CLIENT)
+        case("back in rule mode: local port open", reachable, CLIENT, 38650)
+
+        def freeze_rule():
+            frozen(core, True)
+            try:
+                state("protected", "frozen core unverified in rule mode", 25, observed=False)
+            finally:
+                frozen(core, False)
+        quiet("rule mode, core frozen", wire, freeze_rule)
+        case("rule mode, core answers again", state, "protected", "thaw", observed=True)
+        case("rule mode, after the freeze: proxy", retry, CLIENT)
+
+        def flips():
+            """Only this service is judged: in Direct the core itself may send for a moment."""
+            for turn in range(15):
+                switch(token, ("direct", "rule", "global")[turn % 3])
+                time.sleep(chance.uniform(0, 2.5))
+            switch(token, "rule")
+        flips()
+        case("15 quick changes of mode, then rule", state, "protected", "flips to protected", observed=True, direct=False)
+        case("after the changes: proxy", retry, CLIENT)
+        case("after the changes: physical address refused", denied, wire, CLIENT, "tcp-bound")
+        case("20 programs from unknown places", copies, 20)
+        case("every rule is in place", until, lambda: rules() == status().get("filters"), "all rules")
+        case("notifications still active", lambda: expect((status().get("watching"), status().get("watchError")), (True, 0)))
+        case("ordinary program still works", retry, CONTROL)
+        print("STATUS", json.dumps({k: v for k, v in status().items() if k != "ranges"}), flush=True)
+    finally:
+        for item in (core, aside):
+            if item:
+                item.kill()
+                item.wait(timeout=10)
+    case("no core: offline", denied, wire, CLIENT)
+    guard("uninstall")
+    case("removed: connects directly", wire.expect, CLIENT, True)
+
+
+if __name__ == "__main__":
+    if os.environ.get("GUARD_LAB") != "Modes" or INSTALLED.exists() or APP.exists():
+        raise SystemExit("Only for a fresh disposable CI machine")
+    prepare()
+    shutil.copyfile("GuardLabCore.exe", "mihomo.exe")
+    with upstreams():
+        try:
+            main()
+        finally:
+            guard("uninstall", ok=False)
+    Common.finish()

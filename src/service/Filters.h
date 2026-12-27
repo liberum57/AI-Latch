@@ -139,11 +139,14 @@ class Engine {
         void commit() { require(FwpmTransactionCommit0(engine),"commit"); done=true; }
         ~Transaction() { if(!done) FwpmTransactionAbort0(engine); }
     };
+public:
+    static constexpr int Layers=4;
     static const GUID *layers() {
         static const GUID all[]={FWPM_LAYER_ALE_AUTH_CONNECT_V4,FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                                  FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6};
         return all;
     }
+private:
     // Calls use(filter) for every filter of ours in one layer.
     template<class Use> void each(const GUID &layer,Use use) {
         FWPM_FILTER_ENUM_TEMPLATE0 mine={};

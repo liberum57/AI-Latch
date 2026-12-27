@@ -129,9 +129,11 @@ inline std::string request(const std::wstring &name,const std::string &what,ULON
 
 class Core {
     std::wstring known; // the pipe that answered last
+    bool missed=false;   // one silent moment, not reported yet
     static bool ask(const std::wstring &name,Way &way,bool &adapter,ULONGLONG end) {
         return read([&](const std::string &what) { return request(name,what,end); },way,adapter);
     }
+public:
     static std::vector<std::wstring> pipes() {
         std::vector<std::wstring> out;
         WIN32_FIND_DATAW item;
@@ -141,21 +143,22 @@ class Core {
             std::wstring name=item.cFileName,folded=name;
             CharLowerBuffW(&folded[0],static_cast<DWORD>(folded.size()));
             if(folded.find(L"mihomo")!=std::wstring::npos) out.push_back(name);
-        } while(out.size()<4 && FindNextFileW(list,&item));
+        } while(out.size()<8 && FindNextFileW(list,&item));
         FindClose(list);
         return out;
     }
-public:
     Way way;
     // Losing a pipe is not evidence that the core stopped using Direct.
     // Only a fresh answer from the TUN owner can lift a previous Direct decision.
-    bool refresh() {
-        const ULONGLONG end=GetTickCount64()+800;
+    // Every pipe has its own share of the time, so one that hangs cannot hide the others.
+    bool refresh(bool adapterChanged=false) {
+        const ULONGLONG begin=GetTickCount64(),end=begin+800;
         Way now=way,other;
         now.observed=false;
         bool adapter=false;
         const std::wstring previous=known;
-        const bool answered=!known.empty() && ask(known,other,adapter,end);
+        const bool answered=!known.empty() && ask(known,other,adapter,begin+500);
+        bool heard=answered;
         if(answered && adapter) now=other;
         else {
             known.clear();
@@ -164,7 +167,8 @@ public:
             if(answered && other.direct) { now=other; now.observed=false; }
             for(const auto &name:pipes()) {
                 if(name==previous || GetTickCount64()>=end) continue;
-                if(!ask(name,other,adapter,end)) continue;
+                if(!ask(name,other,adapter,std::min(end,GetTickCount64()+250))) continue;
+                heard=true;
                 if(!adapter) {
                     if(other.direct && !now.direct) { now=other; now.observed=false; }
                     continue;
@@ -174,6 +178,10 @@ public:
                 break;
             }
         }
+        // A core that is busy for a moment is asked again before anyone is alarmed. This
+        // concerns the report only: the decision itself stays as it was in either case.
+        if(heard || adapterChanged) missed=false;
+        else if(way.observed && !missed) { missed=true; now.observed=true; }
         const bool changed=!(now==way);
         way=now;
         return changed;

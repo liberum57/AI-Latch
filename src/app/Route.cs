@@ -71,7 +71,9 @@ sealed class Route {
     static string preferred;
     static readonly System.Diagnostics.Stopwatch clock=System.Diagnostics.Stopwatch.StartNew();
     static long until;
-    // Both calls share a monotonic deadline, including the search for a replacement pipe.
+    // Both calls share a monotonic deadline. Every pipe has its own share of the time, so one
+    // that hangs cannot hide the others.
+    public static Route Probe(string name,int share) { return Probe(name,clock.ElapsedMilliseconds+share); }
     static Route Probe(string name,long end) {
         try {
             string settings=Get(name,"/configs",end);
@@ -85,13 +87,13 @@ sealed class Route {
             long now=clock.ElapsedMilliseconds;
             if(last!=null && now<until) return last;
             long end=now+Wait;
-            Route found=preferred==null?null:Probe(preferred,end);
+            Route found=preferred==null?null:Probe(preferred,now+900);
             if(found==null && clock.ElapsedMilliseconds<end) try {
                 foreach(string path in Directory.EnumerateFiles(@"\\.\pipe\")) {
                     if(clock.ElapsedMilliseconds>=end) break;
                     string name=path.Substring(9);
                     if(name==preferred || name.IndexOf("mihomo",StringComparison.OrdinalIgnoreCase)<0) continue;
-                    found=Probe(name,end);
+                    found=Probe(name,Math.Min(end,clock.ElapsedMilliseconds+500));
                     if(found!=null) { preferred=name; break; }
                 }
             } catch(Exception) { } // pipe enumeration is optional

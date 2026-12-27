@@ -74,7 +74,7 @@ struct Report {
     std::string state="starting",problem;
     int filters=0,repairs=0,spans[catalog::AppCount+1]={}; // last slot: legacy ranges
     bool limited=false,incomplete=false,watching=false;
-    DWORD familyError=0;
+    DWORD familyError=0,watchError=0;
     clash::Way way; // of the core itself
     long long changed=0;
     bool persistent=true;
@@ -115,13 +115,13 @@ bool publish(const Report &r,const std::wstring &dir=folder(self())) {
         "{\"version\":\"%s\",\"state\":\"%s\",\"filters\":%d,\"repairs\":%d,"
         "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"problem\":\"%s\",\"persistent\":%s,"
         "\"interval\":%d,\"unassigned\":%d,\"limited\":%s,\"families\":%s,\"familyError\":%lu,\"direct\":%s,\"ports\":%d,"
-        "\"observed\":%s,\"incomplete\":%s,\"watching\":%s,\"ranges\":\"",
+        "\"observed\":%s,\"incomplete\":%s,\"watching\":%s,\"watchError\":%lu,\"ranges\":\"",
         Version,r.state.c_str(),r.filters,r.repairs,r.spans[0],r.spans[1],r.spans[2],r.spans[3],
         r.changed,r.problem.c_str(),r.persistent?"true":"false",Interval,
         r.spans[catalog::Unassigned],r.limited?"true":"false",
         active && !r.familyError?families.c_str():"[]",r.familyError,
         active && r.way.direct?"true":"false",active?static_cast<int>(r.way.ports.size()):0,
-        r.way.observed?"true":"false",r.incomplete?"true":"false",r.watching?"true":"false");
+        r.way.observed?"true":"false",r.incomplete?"true":"false",r.watching?"true":"false",r.watchError);
     if(n<=0 || n>=static_cast<int>(sizeof head)) return false;
     const std::string body=std::string(head,static_cast<size_t>(n))+r.ranges+"\"}\n";
     const std::wstring file=dir+L"status.json",fresh=file+L".new";
@@ -148,15 +148,20 @@ class Worker {
     UINT64 current=0,adapter=0; // the adapter that may be used, and the one that is there
     ULONGLONG nextScan=0,nextInstall=0,nextGlance=0,nextProcess=0,nextSubscribe=0;
     bool settled=false,told=false,grown=false;
-    HANDLE changes=nullptr,network=nullptr;
+    HANDLE changes[filters::Engine::Layers]={},network=nullptr;
     Report report;
 
     static void CALLBACK removed(void*,const FWPM_FILTER_CHANGE0*) { SetEvent(wake); }
     void subscribe(ULONGLONG now) {
         if(now<nextSubscribe) return;
         nextSubscribe=now+15000;
-        if(!network && NotifyIpInterfaceChange(AF_UNSPEC,networkChanged,nullptr,FALSE,&network)) network=nullptr;
-        // Wake immediately when someone deletes one of our filters.
+        report.watchError=0;
+        if(!network) {
+            const DWORD error=NotifyIpInterfaceChange(AF_UNSPEC,networkChanged,nullptr,FALSE,&network);
+            if(error) { network=nullptr; report.watchError=error; }
+        }
+        // Wake immediately when someone deletes one of our filters. A template always names one
+        // layer: Windows refuses one without, so every layer has its own subscription.
         FWPM_FILTER_SUBSCRIPTION0 want={};
         FWPM_FILTER_ENUM_TEMPLATE0 mine={};
         mine.providerKey=const_cast<GUID*>(&filters::Provider);
@@ -164,15 +169,20 @@ class Worker {
         mine.actionMask=0xffffffff;
         want.enumTemplate=&mine;
         want.flags=FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_DELETE;
-        if(!changes && FwpmFilterSubscribeChanges0(engine->raw(),&want,removed,nullptr,&changes)) changes=nullptr;
-        report.watching=network && changes;
+        for(int i=0;i<filters::Engine::Layers;++i) {
+            if(changes[i]) continue;
+            mine.layerKey=filters::Engine::layers()[i];
+            const DWORD error=FwpmFilterSubscribeChanges0(engine->raw(),&want,removed,nullptr,&changes[i]);
+            if(error) { changes[i]=nullptr; report.watchError=error; }
+        }
+        report.watching=!report.watchError;
     }
     // Neither timer depends on how many network events fired during the last interval.
     bool glance(bool adapterChanged=false) {
         const auto now=GetTickCount64();
         bool changed=false;
         if(adapterChanged || now>=nextGlance) {
-            changed=core.refresh();
+            changed=core.refresh(adapterChanged);
             nextGlance=now+(adapterChanged?500:core.way.observed?ModeCheck:ProcessCheck);
         }
         if(!spans.empty() && now>=nextProcess) {
@@ -275,7 +285,8 @@ public:
             // Persistent filters stay as they are. Start over with a new connection.
             settled=false;
             engine.reset();
-            changes=nullptr;
+            for(HANDLE &change:changes) change=nullptr; // they ended with the connection
+            report.watching=false;
             report.state="error";
             report.problem=std::string(e.what())+" "+std::to_string(e.code);
         }
