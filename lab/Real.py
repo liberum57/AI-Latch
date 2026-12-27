@@ -176,7 +176,7 @@ def judge(label, out, needed, forbidden=("direct",)):
 
 def identity():
     """The package rules on their own. Without the folder rules, only Store applications may stay offline."""
-    subprocess.run(["sc.exe", "stop", "AITunGuard"], check=True, timeout=20, capture_output=True)
+    subprocess.run(["sc.exe", "stop", "AILatch"], check=True, timeout=20, capture_output=True)
     until(lambda: pid() == 0, "service stop, so that it does not repair")
     try:
         expect(rules("folders") > 0, True)

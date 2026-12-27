@@ -12,15 +12,16 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer=System.Windows.Forms.Timer;
 
-[assembly: AssemblyTitle("AI-TUN-Guard")]
-[assembly: AssemblyProduct("AI-TUN-Guard")]
+[assembly: AssemblyTitle(MainWindow.Product)]
+[assembly: AssemblyProduct(MainWindow.Product)]
 [assembly: AssemblyVersion("1.2.0.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 // The frame shared by all pages: navigation, state, theme and administrator actions.
 // Pages are in HomeView.cs, CheckView.cs and SettingsView.cs.
 sealed partial class MainWindow : Form, IZoom {
-    const string Choice=@"HKEY_CURRENT_USER\Software\AITunGuard";
+    internal const string Product="AI Latch";
+    internal const string Choice=@"HKEY_CURRENT_USER\Software\AILatch";
     // Units of the drawing. The window can have any size: the drawing is zoomed to fit and
     // the pages use extra width. Page coordinates include the title bar.
     const float X=220,Across=1120,Down=690,Caption=36;
@@ -30,7 +31,7 @@ sealed partial class MainWindow : Form, IZoom {
     static readonly Version Package=Assembly.GetExecutingAssembly().GetName().Version;
     static readonly bool Preview=Setup.Preview; // actions are only acted out
     static readonly bool Supported=Environment.Is64BitOperatingSystem && Convert.ToInt32(Registry.GetValue(
-        @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion","CurrentBuildNumber","0"))>=26100;
+        @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion","CurrentBuildNumber","0"))>=19045; // Windows 10 22H2, as in the service
 
     readonly Canvas canvas=new Canvas();
     readonly NavItem[] nav=new NavItem[3];
@@ -45,6 +46,7 @@ sealed partial class MainWindow : Form, IZoom {
     HashSet<RunningFile>[] running;
     readonly Cover[] coverage=new Cover[Programs.Count];
     int? adapterCount;
+    Route route;
     bool scanComplete,refreshAdapters;
     Kind? acted;       // preview only
     int actedStart;
@@ -69,14 +71,14 @@ sealed partial class MainWindow : Form, IZoom {
     bool Off { get { return state.Kind==Kind.Paused || state.Kind==Kind.Manual || state.Kind==Kind.Missing; } }
     bool Newer { get {
         Version installed;
-        return Installed && Version.TryParse(state.Version,out installed) &&
+        return state.Former || Installed && Version.TryParse(state.Version,out installed) &&
             new Version(Package.Major,Package.Minor,Package.Build)>installed;
     } }
 
     public MainWindow():this(State.Read,()=>Setup.LegacyPresent) {}
     internal MainWindow(Func<State> readState,Func<bool> hasPrevious) {
         read=readState; previous=hasPrevious;
-        Text="AI-TUN-Guard "+Package.ToString(3);
+        Text=Product+" "+Package.ToString(3);
         AutoScaleMode=AutoScaleMode.None;
         StartPosition=FormStartPosition.CenterScreen;
         Icon=Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
@@ -138,7 +140,7 @@ sealed partial class MainWindow : Form, IZoom {
         if(page==1) { ReadLocal(); Draw(); } // back from Windows Settings
     }
     protected override void Dispose(bool disposing) {
-        if(disposing && !IsDisposed) { NetworkChange.NetworkAddressChanged-=NetworkChanged; timer.Dispose(); if(watcher!=null) watcher.Dispose(); ClearChecks(); beat.Dispose(); }
+        if(disposing && !IsDisposed) { NetworkChange.NetworkAddressChanged-=NetworkChanged; timer.Dispose(); if(watcher!=null) watcher.Dispose(); if(fetching!=null) fetching.Cancel(); ClearChecks(); beat.Dispose(); }
         base.Dispose(disposing);
     }
     void Later(Action action) {
@@ -162,7 +164,7 @@ sealed partial class MainWindow : Form, IZoom {
     void ApplyTheme() {
         var t=Look.Now=Pick(look);
         BackColor=canvas.BackColor=t.Back;
-        foreach(Control c in canvas.Controls) c.BackColor=c is NavItem || c is Notice || c==reveal || c==retire || Array.IndexOf(picks,c)>=0?t.Back:t.Card;
+        foreach(Control c in canvas.Controls) c.BackColor=c is NavItem || c is Notice || c==reveal || c==retire || Array.IndexOf(picks,c)>=0 || Array.IndexOf(parts,c)>=0?t.Back:t.Card;
         if(IsHandleCreated) Frame();
     }
     // The standard title bar in the colour of the page, without a second caption.
@@ -175,8 +177,15 @@ sealed partial class MainWindow : Form, IZoom {
         SetWindowThemeAttribute(Handle,1,ref hide,8);
     }
     protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Frame(); }
+    // The helper beside the clock asks an open window to run the check the user just accepted.
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int RegisterWindowMessageW(string name);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll",ExactSpelling=true)] static extern bool PostMessageW(IntPtr window,int message,IntPtr a,IntPtr b);
+    static readonly int Asked=RegisterWindowMessageW("AILatch.Check");
     protected override void WndProc(ref Message m) {
         base.WndProc(ref m);
+        if(m.Msg==Asked && Asked!=0) { long index=m.WParam.ToInt64(); if(index>=0 && index<Target.All.Length) OpenCheck((int)index); }
         if(m.Msg==0x1A && look==0 && !IsDisposed && Look.Now.Dark!=SystemDark()) { ApplyTheme(); Draw(); }
     }
 
@@ -198,9 +207,19 @@ sealed partial class MainWindow : Form, IZoom {
     int Exposed { get { return state.Active?Array.IndexOf(coverage,Cover.Outside):-1; } }
     bool MissingGroup { get { return state.Active && Array.IndexOf(state.Apps,0)>=0; } }
     int PackageOnly { get { return Array.IndexOf(coverage,Cover.PackageOnly); } }
-    bool Uncertain { get { return state.Active && (state.Limited || state.FamilyError!=0 || PackageOnly>=0 ||
+    bool Uncertain { get { return state.Active && (state.Limited || state.FamilyProblem || PackageOnly>=0 ||
         MissingGroup || Array.IndexOf(coverage,Cover.Unknown)>=0 ||
-        state.Kind==Kind.Protected && adapterCount!=1); } }
+        state.Kind==Kind.Protected && adapterCount!=1 && adapterCount!=0); } }
+    // Three words for the user: protected, offline, needs attention. Off and checking are neither.
+    bool Checking { get { return state.Kind==Kind.Starting || state.Active && !scanComplete; } }
+    // Without the adapter nothing gets through, also in the moment before the service reports it.
+    bool Cut { get { return state.Kind==Kind.Waiting || state.Kind==Kind.Protected && adapterCount==0; } }
+    int Straight { get { // the first application that Clash sends out directly, or -1
+        if(state.Kind!=Kind.Protected || Cut || route==null) return -1;
+        for(int i=0;i<coverage.Length;i++) if(route.Direct(i) && (route.All || coverage[i]!=Cover.Closed)) return i;
+        return -1;
+    } }
+    bool Fine { get { return !busy && state.Kind==Kind.Protected && !Checking && !Cut && !Uncertain && Exposed<0 && Straight<0; } }
     bool Idle { get { return running!=null && Array.TrueForAll(coverage,x=>x==Cover.Closed); } }
     string AdapterHint() {
         if(!scanComplete) return T("正在检查网卡…","Checking adapters…");
@@ -219,17 +238,21 @@ sealed partial class MainWindow : Form, IZoom {
         scanning=true;
         try {
             int? count=adapterCount;
+            Route way=null;
             var now=await Task.Run(()=> {
                 if(adapters) count=ExitCheck.AdapterCount();
-                return Programs.Files();
+                var files=Programs.Files();
+                way=Route.Read(files!=null && Array.Exists(files,x=>x.Count>0));
+                return files;
             });
             if(IsDisposed || Disposing) return;
-            bool same=scanComplete && count==adapterCount && (running==null)==(now==null);
+            bool same=scanComplete && Route.Same(way,route) && count==adapterCount && (running==null)==(now==null);
             if(same && now!=null)
                 for(int i=0;i<now.Length;i++) same&=running[i].SetEquals(now[i]);
             scanComplete=true;
             running=now;
             adapterCount=count;
+            route=way;
             if(!same) Draw();
         } finally {
             scanning=false;
@@ -253,7 +276,7 @@ sealed partial class MainWindow : Form, IZoom {
         bool live=Visible && canvas.IsHandleCreated;
         if(live) SendMessageW(canvas.Handle,11,IntPtr.Zero,IntPtr.Zero); // no painting until everything is in place
         canvas.SuspendLayout();
-        string[] names={T("保护","Protection"),T("AI 风险检测","AI Risk Check"),T("设置","Settings")};
+        string[] names={T("保护","Protection"),T("网络检测","Network Check"),T("设置","Settings")};
         for(int i=0;i<3;i++) {
             Set(nav[i],names[i]);
             nav[i].Selected=page==i;
@@ -282,25 +305,22 @@ sealed partial class MainWindow : Form, IZoom {
         var s=new Sketch(g);
         g.TranslateTransform(0,-Caption);
         s.Shield(24,54,34,Look.Brand,Look.DeepBrand,true);
-        s.Text("AI-TUN-Guard",68,63,15,t.Ink,true,0,140);
+        s.Text(Product,68,63,16,t.Ink,true,0,140);
         s.Text(T("版本 ","Version ")+Package.ToString(3),68,82,12,t.Faint,false,0,140);
         // The same on every page: is it protected right now?
         string word;
         Color light=Look.Gray,deep=Look.DeepGray,ink=t.Muted;
-        bool exposed=Exposed>=0;
         if(busy) word=T("正在处理…","Working…");
-        else if(exposed) { word=T("有应用未覆盖","App not covered"); light=Look.Red; deep=Look.DeepRed; ink=t.Red; }
-        else if(Uncertain) { word=T("保护待确认","Unconfirmed"); light=Look.Amber; deep=Look.DeepAmber; ink=t.Orange; }
-        else if(state.Kind==Kind.Protected) { word=Idle?T("保护已就绪","Ready"):T("保护中","Protected"); light=Look.Green; deep=Look.DeepGreen; ink=t.Green; }
-        else if(state.Kind==Kind.Waiting) { word=T("直连已阻断","Direct blocked"); light=Look.Amber; deep=Look.DeepAmber; ink=t.Orange; }
-        else if(state.Kind==Kind.Starting) word=T("请稍候","One moment");
+        else if(Checking) word=T("正在检查…","Checking…");
+        else if(Fine) { word=T("保护中","Protected"); light=Look.Green; deep=Look.DeepGreen; ink=t.Green; }
+        else if(Cut && Exposed<0 && !Uncertain) { word=T("AI 已断网","AI offline"); light=Look.Amber; deep=Look.DeepAmber; ink=t.Orange; }
         else {
             word=!Installed?T("尚未安装","Not installed"):Off?T("保护未开启","Protection is off"):T("需要处理","Needs attention");
             light=Look.Red; deep=Look.DeepRed; ink=t.Red;
         }
         float end=canvas.Height/Zoom+Caption;
         s.Fill(16,end-60,184,40,11,t.Card);
-        s.Shield(28,end-51,22,light,deep,!busy && state.Kind==Kind.Protected && !exposed && !Uncertain);
+        s.Shield(28,end-51,22,light,deep,Fine);
         s.Text(word,60,end-40,14,ink,true,0,134);
         if(Preview) s.Text(T("预览版，不改动真实保护","Preview, protection untouched"),18,end-78,12,t.Orange,true,0,188);
         if(page==0) PaintHome(s); else if(page==1) PaintChecks(s); else PaintSettings(s);
@@ -308,11 +328,12 @@ sealed partial class MainWindow : Form, IZoom {
 
     // ---- Actions -----------------------------------------------------------
     bool Ask(string question) {
-        return MessageBox.Show(this,question,"AI-TUN-Guard",MessageBoxButtons.OKCancel,MessageBoxIcon.Warning,
+        return MessageBox.Show(this,question,Product,MessageBoxButtons.OKCancel,MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2)==DialogResult.OK;
     }
     async void Do(string command,bool home=false) {
         if(busy) return;
+        if(fetching!=null) { stopped=true; fetching.Cancel(); } // one change at a time
         busy=true;
         outcome="";
         ClearChecks();
@@ -324,14 +345,18 @@ sealed partial class MainWindow : Form, IZoom {
             else code=await Task.Run(()=>Setup.Elevate(command));
         } catch(Exception e) { problem=e.Message; }
         busy=false;
+        Conclude(code,problem);
+        if(IsDisposed) return;
+        if(command=="--install" && code==0) Background.Default();
+        if(command=="--uninstall" && code==0 && !Preview) try { Background.Set(false); } catch(Exception) { }
+        if(home && code==0) page=0;
+        Reload();
+    }
+    void Conclude(int code,string problem) {
         if(problem=="" && code==1) problem=Setup.LastResult();
         outcome=code==0?"":code==-1?T("已取消，没有任何改动。","Cancelled. No changes."):
             code==4?T("另一个窗口正在处理，请稍后重试。","Another operation is in progress. Try again shortly."):
             T("未完成，请核对当前状态。","Not completed. Check current status. ")+problem;
-        if(IsDisposed) return;
-        if(command=="--uninstall" && code==0 && !Preview) try { Background.Set(false); } catch(Exception) { }
-        if(home && code==0) page=0;
-        Reload();
     }
     // Shows what the window would look like. The installed protection is not touched.
     void Act(string command) {
@@ -342,9 +367,15 @@ sealed partial class MainWindow : Form, IZoom {
             if(!acted.HasValue) acted=state.Kind;
         } else acted=Kind.Protected;
     }
-    void Enable() {
-        if(Installed) Do("--resume",true);
-        else Do("--install",true);
+    async void Enable() {
+        if(Installed) { Do("--resume",true); return; }
+        // Without the adapter the AI applications would go offline at once. Say so before, not after.
+        int? count=await Task.Run(()=>ExitCheck.AdapterCount());
+        if(IsDisposed || busy) return;
+        if(count!=1 && !Ask((count>1?T("检测到多块 Clash 虚拟网卡，只能保留一块开启。","There are several Clash adapters. Only one may be active."):
+            T("没有找到 Clash 的虚拟网卡。请先打开 Clash，并启用 Tun Mode（虚拟网卡模式）。","No Clash adapter found. Open Clash and turn on Tun Mode first."))+"\n\n"+
+            T("现在安装，AI 应用会马上断网，直到虚拟网卡就绪。仍要安装？","If you install now, AI apps go offline until the adapter is ready. Install anyway?"))) return;
+        Do("--install",true);
     }
     void Upgrade() { Do("--install",true); }
     void Pause() {
@@ -362,26 +393,34 @@ sealed partial class MainWindow : Form, IZoom {
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window,int how);
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
-    static bool ShowOther() {
+    internal static bool ShowOther(int check=-1) {
         using(var me=Process.GetCurrentProcess())
             foreach(var other in Process.GetProcessesByName(me.ProcessName)) using(other) try {
                 if(other.Id==me.Id || other.SessionId!=me.SessionId || other.MainWindowHandle==IntPtr.Zero ||
-                   other.MainWindowTitle!="AI-TUN-Guard "+Package.ToString(3) || // not one left open by an update
+                   other.MainWindowTitle!=Product+" "+Package.ToString(3) || // not one left open by an update
                    !String.Equals(other.MainModule.FileName,me.MainModule.FileName,StringComparison.OrdinalIgnoreCase)) continue;
                 if(IsIconic(other.MainWindowHandle)) ShowWindow(other.MainWindowHandle,9);
-                return SetForegroundWindow(other.MainWindowHandle);
+                if(check>=0) PostMessageW(other.MainWindowHandle,Asked,new IntPtr(check),IntPtr.Zero);
+                SetForegroundWindow(other.MainWindowHandle);
+                return true;
             } catch(Exception) { } // it just closed, or belongs to an administrator
         return false;
     }
     [STAThread]
     static int Main(string[] args) {
         bool watch=args.Length>0 && args[0]=="--watch";
-        if(!watch && args.Length>0 && args[0].StartsWith("--")) return Setup.Run(args[0]);
+        int check=-1; // from the reminder: open this check and run it
+        if(args.Length==2 && args[0]=="--check" && (!int.TryParse(args[1],out check) || check<0 || check>=Target.All.Length)) return 2;
+        if(!watch && check<0 && args.Length>0 && args[0].StartsWith("--")) return Setup.Run(args[0]);
+        Moved.Settings();
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         if(watch) { Background.Run(); return 0; }
-        if(ShowOther()) return 0;
-        Application.Run(new MainWindow());
+        if(String.Equals(Assembly.GetExecutingAssembly().Location,Setup.Window,StringComparison.OrdinalIgnoreCase)) Background.Default();
+        if(ShowOther(check)) return 0;
+        var window=new MainWindow();
+        if(check>=0) window.Shown+=(s,e)=>window.OpenCheck(check);
+        Application.Run(window);
         return 0;
     }
 }

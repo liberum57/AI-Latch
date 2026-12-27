@@ -7,6 +7,7 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <fwpmu.h>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -105,6 +106,14 @@ struct FamilyMatch {
     }
 };
 
+// Windows before 11 24H2 does not know this condition. The folder rules work the same without it.
+inline int build() {
+    wchar_t text[16]={};
+    DWORD size=sizeof text;
+    return RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",L"CurrentBuildNumber",
+                        RRF_RT_REG_SZ,nullptr,text,&size)?0:_wtoi(text);
+}
+
 struct Change { int added=0,removed=0,total=0; DWORD familyError=0; };
 
 class Engine {
@@ -178,7 +187,7 @@ class Engine {
             c[n].conditionValue.type=FWP_UINT64;
             c[n++].conditionValue.uint64=&luid;
         }
-        wchar_t name[]=L"AI-TUN-Guard";
+        wchar_t name[]=L"AI Latch";
         FWPM_FILTER0 f={};
         f.filterKey=key;
         f.displayData.name=name;
@@ -201,7 +210,7 @@ class Engine {
         require(FwpmFilterAdd0(handle,&f,nullptr,nullptr),"add filter");
     }
     void owner() {
-        wchar_t name[]=L"AI-TUN-Guard";
+        wchar_t name[]=L"AI Latch";
         // No service name here. Windows ignores the persistent objects of a provider
         // whose service is disabled, which would turn a broken service into a leak.
         FWPM_PROVIDER0 provider={};
@@ -302,9 +311,10 @@ public:
     // Abort the whole transaction before retrying. Never withdraw working package
     // rules on a later failure. The next service pass retries the full set.
     Change apply(const std::vector<catalog::Span> &spans,UINT64 luid,bool persistent) {
-        DWORD familyError=0;
+        static const DWORD unsupported=static_cast<DWORD>(build()<26100?ERROR_NOT_SUPPORTED:ERROR_SUCCESS);
+        DWORD familyError=unsupported;
         try { return sync(spans,luid,persistent,familyError); }
-        catch(const Failure &) { if(!familyError) throw; }
+        catch(const Failure &) { if(familyError==unsupported) throw; }
         return sync(spans,luid,persistent,familyError);
     }
     // Explicit pause or uninstall only. Everything carries our provider key.

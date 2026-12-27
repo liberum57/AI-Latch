@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32;
@@ -13,9 +14,16 @@ static class Setup {
     // A development build has no service inside. It must never change the installed protection,
     // neither from its window nor from the command line.
     public static readonly bool Preview=Assembly.GetExecutingAssembly().GetManifestResourceInfo("service")==null;
-    public static readonly string Folder=Path.Combine(ProgramFiles(),"AITunGuard");
-    public static readonly string Service=Path.Combine(Folder,"AITunGuard.exe");
-    public static readonly string Window=Path.Combine(Folder,"AI-TUN-Guard.exe");
+    public static readonly string Folder=Path.Combine(ProgramFiles(),"AILatch");
+    public static readonly string Service=Path.Combine(Folder,"AILatch.exe");
+    public static readonly string Window=Path.Combine(Folder,"AI-Latch.exe");
+    // The same product under the name used before. Its service program can still manage itself.
+    public static readonly string FormerFolder=Path.Combine(ProgramFiles(),"AITunGuard");
+    public static readonly string FormerWindow=Path.Combine(FormerFolder,"AI-TUN-Guard.exe");
+    static string Present { get {
+        string former=Path.Combine(FormerFolder,"AITunGuard.exe");
+        return File.Exists(Service) || !File.Exists(former)?Service:former;
+    } }
     static readonly string Result=Path.Combine(Folder,"setup.txt");
     // The earlier PowerShell edition. Kept until the user retires it.
     static readonly string Legacy=Path.Combine(ProgramFiles(),"AI-TUN-Guard");
@@ -33,23 +41,44 @@ static class Setup {
             return new WindowsPrincipal(me).IsInRole(WindowsBuiltInRole.Administrator);
     }
     // Returns the exit code, or -1 when the user declined the Windows prompt.
-    public static int Elevate(string command) {
+    public static int Elevate(string command,string program=null) {
         if(Preview) return 3;
         try {
-            using(var p=Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,command) {
+            using(var p=Process.Start(new ProcessStartInfo(program ?? Assembly.GetExecutingAssembly().Location,command) {
                 Verb="runas",UseShellExecute=true })) { p.WaitForExit(); return p.ExitCode; }
         } catch(System.ComponentModel.Win32Exception e) {
             if(e.NativeErrorCode==1223) return -1;
             throw;
         }
     }
+    // Installs a downloaded package over the present version. The file stays locked from the
+    // last comparison until its installer has finished, so nobody can exchange it in between.
+    public static int Update(byte[] program,Release release) {
+        if(Preview) return 3;
+        string folder=Path.Combine(Path.GetTempPath(),"AI-Latch-"+Guid.NewGuid().ToString("N"));
+        string file=Path.Combine(folder,"AI-Latch.exe");
+        Directory.CreateDirectory(folder);
+        try {
+            File.WriteAllBytes(file,program);
+            using(var held=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+                if(Updates.Hash(held)!=release.Hash ||
+                   new Version(FileVersionInfo.GetVersionInfo(file).FileVersion).ToString(3)!=release.Version.ToString(3))
+                    throw new IOException("The downloaded package does not match the release");
+                return Elevate("--install",file);
+            }
+        } finally { try { Directory.Delete(folder,true); } catch(Exception) { } }
+    }
     public static int Run(string command) {
         if(Preview) return 3;
-        if(!Elevated()) return Elevate(command); // Windows Settings starts the removal without rights
+        if(!Elevated()) { // Windows Settings starts the removal without rights
+            int code=Elevate(command);
+            if(code==0 && command=="--install") Background.Default(); // for the user, not the administrator
+            return code;
+        }
         // The service serializes its own changes. Also cover the earlier extraction and
         // window swap, including launches from two different package directories.
         bool first;
-        using(new System.Threading.Mutex(false,@"Global\AITunGuard-Setup",out first)) {
+        using(new System.Threading.Mutex(false,@"Global\AILatch-Setup",out first)) {
             if(!first) return 4;
             return Manage(command);
         }
@@ -59,8 +88,12 @@ static class Setup {
             if(command=="--install") Install();
             else if(command=="--repair") Repair();
             else if(command=="--pause" || command=="--resume" || command=="--auto-on" || command=="--auto-off")
-                Call(Service,command.Substring(2));
-            else if(command=="--uninstall") { Call(Service,"uninstall"); return 0; }
+                Call(Present,command.Substring(2));
+            else if(command=="--uninstall") {
+                Call(Present,"uninstall");
+                try { File.Delete(Shortcut(MainWindow.Product)); } catch(Exception) { } // a service from before the new name leaves it
+                return 0;
+            }
             else if(command=="--retire-previous") Retire();
             else return 2;
             Note("OK");
@@ -77,7 +110,7 @@ static class Setup {
         // Below Program Files, so only administrators can place or change files here.
         var folder=Directory.CreateDirectory(Folder);
         if((folder.Attributes&FileAttributes.ReparsePoint)!=0) throw new IOException("Program folder is redirected");
-        string source=Assembly.GetExecutingAssembly().Location,fresh=Path.Combine(Folder,"AITunGuard.setup.exe");
+        string source=Assembly.GetExecutingAssembly().Location,fresh=Path.Combine(Folder,"AILatch.setup.exe");
         using(var data=Assembly.GetExecutingAssembly().GetManifestResourceStream("service")) {
             if(data==null) throw new IOException("This build does not contain the service");
             using(var file=File.Create(fresh)) data.CopyTo(file);
@@ -86,6 +119,7 @@ static class Setup {
         // version when the new one fails, so the window has to do the same.
         bool swap=!String.Equals(source,Window,StringComparison.OrdinalIgnoreCase),moved=false;
         string old=null;
+        var before=Former();
         try {
             if(swap) {
                 old=Aside();
@@ -104,15 +138,21 @@ static class Setup {
             }
             throw;
         } finally { try { File.Delete(fresh); } catch(Exception) { } }
-        // Versions before 1.0 kept a copy of the PowerShell edition here.
-        string saved=Path.Combine(Folder,"previous-edition");
-        try { if(Directory.Exists(saved)) Directory.Delete(saved,true); } catch(Exception) { } // harmless if it stays
         Register();
+        // Its program is gone, and it would offer to install the earlier version again.
+        foreach(var window in before) using(window) try { window.CloseMainWindow(); } catch(Exception) { }
         // Only clean backups after both programs have been installed successfully.
         try {
-            foreach(string left in Directory.GetFiles(Folder,"AI-TUN-Guard.exe*.old"))
+            foreach(string left in Directory.GetFiles(Folder,"AI-Latch.exe*.old"))
                 try { File.Delete(left); } catch(IOException) { } // still open
         } catch(Exception) { }
+    }
+    static List<Process> Former() {
+        var found=new List<Process>();
+        foreach(var p in Process.GetProcessesByName("AI-TUN-Guard")) try {
+            if(String.Equals(p.MainModule.FileName,FormerWindow,StringComparison.OrdinalIgnoreCase)) found.Add(p); else p.Dispose();
+        } catch(Exception) { p.Dispose(); } // it just closed
+        return found;
     }
     // An open window keeps its file in use. Windows still allows renaming it.
     static string Aside() {
@@ -126,19 +166,26 @@ static class Setup {
         Call(Service,"repair");
         Register();
     }
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("shell32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern void SHChangeNotify(int what,uint how,string path,IntPtr none);
+    static string Shortcut(string name) {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),name+".lnk");
+    }
     // Start menu and Windows Settings. The service program removes both.
     static void Register() {
         var type=Type.GetTypeFromProgID("WScript.Shell");
         dynamic shell=Activator.CreateInstance(type);
-        dynamic link=shell.CreateShortcut(Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),"AI-TUN-Guard.lnk"));
+        dynamic link=shell.CreateShortcut(Shortcut(MainWindow.Product));
         link.TargetPath=Window;
+        link.IconLocation=Window+",0";
         link.Save();
-        using(var key=Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AITunGuard")) {
-            key.SetValue("DisplayName","AI-TUN-Guard");
+        // Windows may have looked while the file was being replaced, and would keep showing a blank page.
+        foreach(string path in new[] { Window,Shortcut(MainWindow.Product) }) SHChangeNotify(0x2000,0x1005,path,IntPtr.Zero); // item updated, path, wait
+        using(var key=Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AILatch")) {
+            key.SetValue("DisplayName",MainWindow.Product);
             key.SetValue("DisplayIcon",Window);
             key.SetValue("DisplayVersion",new Version(FileVersionInfo.GetVersionInfo(Window).FileVersion).ToString(3)); // not of this file, a repair may come from another one
-            key.SetValue("Publisher","AI-TUN-Guard");
+            key.SetValue("Publisher",MainWindow.Product);
             key.SetValue("UninstallString","\""+Window+"\" --uninstall");
             key.SetValue("NoModify",1);
             key.SetValue("EstimatedSize",(int)((new FileInfo(Window).Length+new FileInfo(Service).Length)/1024));
@@ -158,7 +205,7 @@ static class Setup {
     static void Retire() {
         if(!LegacyPresent) return;
         var current=State.Read();
-        if(current.Kind!=Kind.Protected || current.Limited || current.FamilyError!=0)
+        if(current.Kind!=Kind.Protected || current.Limited || current.FamilyProblem)
             throw new IOException("The new protection is not confirmed yet");
         // Every program it still blocks must already be covered here.
         var programs=new HashSet<string>(StringComparer.OrdinalIgnoreCase);

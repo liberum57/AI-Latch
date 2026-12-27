@@ -11,6 +11,7 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 
 import Common
@@ -18,7 +19,8 @@ import Plain
 from Common import ADAPTER, Wire, case, denied, drain, expect, finish, results, rules, shell, upstreams, watched
 from Core import ROOT, prepare, switch
 
-INSTALLED = Path(os.environ["ProgramFiles"]) / "AITunGuard"
+INSTALLED = Path(os.environ["ProgramFiles"]) / "AILatch"
+FORMER = INSTALLED.with_name("AITunGuard")  # service and folder up to the first builds of 1.2.0
 APP = Path(os.environ["LOCALAPPDATA"]) / "Google" / "Gemini"
 CLIENT = APP / "app-1.0" / "GuardTestClient.exe"
 SIBLING = APP.with_name("Gemini 2") / "GuardTestClient.exe"
@@ -27,15 +29,24 @@ LATER = APP / "app-2.0.0-beta" / "resources" / "renamed background helper.exe"
 
 
 def guard(*args, ok=True, program=None):
-    done = subprocess.run([str(program or ROOT / "AITunGuard.exe"), *args], capture_output=True, text=True, timeout=60)
+    done = subprocess.run([str(program or ROOT / "AILatch.exe"), *args], capture_output=True, text=True, timeout=60)
     print("GUARD", *args, done.returncode, (done.stdout + done.stderr).strip(), flush=True)
     if ok and done.returncode:
         raise RuntimeError("Command failed: " + " ".join(args))
 
 
+def exists(service):
+    return subprocess.run(["sc.exe", "query", service], capture_output=True, timeout=10).returncode != 1060
+
+
+def home():
+    """The folder of the installation in charge. It has the same name as its service."""
+    return FORMER if not exists(INSTALLED.name) and exists(FORMER.name) else INSTALLED
+
+
 def status():
     try:
-        return json.loads((INSTALLED / "status.json").read_text("utf8"))
+        return json.loads((home() / "status.json").read_text("utf8"))
     except (OSError, ValueError):
         return {}
 
@@ -51,7 +62,7 @@ def until(check, what, limit=25):
 
 
 def pid():
-    out = subprocess.check_output(["sc.exe", "queryex", "AITunGuard"], text=True, timeout=10)
+    out = subprocess.check_output(["sc.exe", "queryex", home().name], text=True, timeout=10)
     return next(int(line.split(":")[1]) for line in out.splitlines() if "PID" in line)
 
 
@@ -145,6 +156,9 @@ def flows(name, exe):
 
 def package_rules(per_family):
     report = status()
+    if sys.getwindowsversion().build < 26100:  # no such condition, known and not retried
+        expect((report["familyError"], report["families"], rules("packages")), (50, [], 0))
+        return
     expect(report["familyError"], 0)
     expect(set(report["families"]), {"OpenAI.Codex_2p2nqsd0c76g0", "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0", "Claude_pzs8sxrjxfjjc"})
     expect(rules("packages"), 3 * per_family)
@@ -152,7 +166,7 @@ def package_rules(per_family):
 
 def controls(wire):
     def verify(enabled, active):
-        start = shell("(Get-Service AITunGuard).StartType.ToString()")
+        start = shell("(Get-Service AILatch).StartType.ToString()")
         expect(start, "Automatic" if enabled else "Manual")
         expect(pid() != 0, active)
         total = rules()
@@ -169,7 +183,7 @@ def controls(wire):
     verify(False, True)
     expect(pid(), old)
     # Static rules must survive loss of the worker within this boot.
-    subprocess.run(["sc.exe", "stop", "AITunGuard"], check=True, timeout=20, capture_output=True)
+    subprocess.run(["sc.exe", "stop", "AILatch"], check=True, timeout=20, capture_output=True)
     until(lambda: pid() == 0, "manual service stop")
     denied(wire, CLIENT)
     guard("resume")
@@ -278,7 +292,7 @@ def main():
         core = Common.core(token)
         case("core restart noticed", until, lambda: status().get("state") == "protected", "core restart to protected", 40)
         case("core restart: proxy", retry, CLIENT)
-        subprocess.run(["sc.exe", "stop", "AITunGuard"], check=True, timeout=20, capture_output=True)
+        subprocess.run(["sc.exe", "stop", "AILatch"], check=True, timeout=20, capture_output=True)
         time.sleep(1)
         case("service stopped: proxy still works", retry, CLIENT)
         breaking("core killed while the service is stopped", wire, lambda: (core.kill(), core.wait(timeout=10)))
@@ -307,8 +321,8 @@ def broken():
     """Same program, but its service entry point fails. The working version must return."""
     guard("install", ok=False, program=ROOT / "Broken.exe")
     until(lambda: status().get("state") == "protected", "rollback to protected")
-    installed = (INSTALLED / "AITunGuard.exe").read_bytes()
-    if installed != (ROOT / "AITunGuard.exe").read_bytes():
+    installed = (INSTALLED / "AILatch.exe").read_bytes()
+    if installed != (ROOT / "AILatch.exe").read_bytes():
         raise RuntimeError("The broken version stayed installed")
 
 
@@ -332,9 +346,9 @@ def retry(client):
 
 
 def gone():
-    if subprocess.run(["sc.exe", "query", "AITunGuard"], capture_output=True, timeout=10).returncode != 1060:
+    if exists(INSTALLED.name) or exists(FORMER.name):
         raise RuntimeError("Service remains")
-    if (INSTALLED / "status.json").exists() or (INSTALLED / "AITunGuard.exe").exists():
+    if (INSTALLED / "status.json").exists() or (INSTALLED / "AILatch.exe").exists() or FORMER.exists():
         raise RuntimeError("Files remain")
 
 

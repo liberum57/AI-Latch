@@ -9,16 +9,16 @@ $compiler = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if ($LASTEXITCODE) { throw 'Icon build failed' }
 & "$out\IconArt.exe" "$out\Guard.ico"
 if ($LASTEXITCODE) { throw 'Icon render failed' }
-$options = @('/nologo', "/out:$out\AI-TUN-Guard.exe", '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror',
+$options = @('/nologo', "/out:$out\AI-Latch.exe", '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror',
     "/win32icon:$out\Guard.ico",
     '/utf8output', '/codepage:65001', "/win32manifest:$PSScriptRoot\App.manifest",
     '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.ServiceProcess.dll', '/r:System.Web.Extensions.dll',
     '/r:System.Core.dll', '/r:Microsoft.CSharp.dll')
 if ($Service) { $options += "/resource:$((Resolve-Path $Service).Path),service" }
-$sources = 'Main.cs','HomeView.cs','CheckView.cs','SettingsView.cs','Look.cs','AppIcons.cs','Watch.cs','State.cs','Setup.cs','Checks.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$sources = 'Main.cs','HomeView.cs','CheckView.cs','SettingsView.cs','Look.cs','AppIcons.cs','Watch.cs','Route.cs','State.cs','Setup.cs','Checks.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
 & $compiler $options $sources
 if ($LASTEXITCODE) { throw 'Build failed' }
-Get-Item "$out\AI-TUN-Guard.exe" | Select-Object Name,Length
+Get-Item "$out\AI-Latch.exe" | Select-Object Name,Length
 if ($TestWindow) {
     $tests = $options | Where-Object { $_ -notmatch '^/(out:|target:|resource:)' }
     & $compiler $tests "/out:$out\AppTests.exe" /main:AppTests $sources "$PSScriptRoot\..\..\tests\AppTests.cs"

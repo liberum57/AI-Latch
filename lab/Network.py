@@ -155,7 +155,7 @@ def exit_check(online):
     # IPs, location, untrusted remote content or credentials.
     program = r"""
     $ErrorActionPreference='Stop'
-    $asm=[Reflection.Assembly]::LoadFile((Resolve-Path 'AI-TUN-Guard.exe').Path)
+    $asm=[Reflection.Assembly]::LoadFile((Resolve-Path 'AI-Latch.exe').Path)
     $check=$asm.GetType('ExitCheck').GetMethod('Run')
     $timer=New-Object Threading.CancellationTokenSource
     $timer.CancelAfter(12000)

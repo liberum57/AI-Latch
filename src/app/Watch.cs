@@ -13,7 +13,7 @@ using Timer=System.Windows.Forms.Timer;
 
 // Which AI applications run. Blocking is the job of the service and does not depend on this.
 enum Cover { Closed, Inside, PackageOnly, Outside, Unknown }
-enum Alert { None, Blocked, Unconfirmed, Off, Outside }
+enum Alert { None, Blocked, Unconfirmed, Off, Direct, Outside } // later ones come first
 struct RunningFile {
     public readonly string Path,Family;
     public RunningFile(string path,string family="") { Path=path; Family=family; }
@@ -36,12 +36,13 @@ static class Programs {
         }
         return unknown?Cover.Unknown:packageOnly?Cover.PackageOnly:Cover.Inside;
     }
-    public static Alert Problem(State state,Cover cover) {
+    // direct: Clash itself sends this application out without a node
+    public static Alert Problem(State state,Cover cover,bool direct=false) {
         if(cover==Cover.Closed || state.Kind==Kind.Starting) return Alert.None;
         if(!state.Active) return state.Kind==Kind.Fault || state.Kind==Kind.Stopped?Alert.Unconfirmed:Alert.Off;
         if(cover==Cover.Outside) return Alert.Outside;
         if(cover==Cover.Unknown || cover==Cover.PackageOnly || state.Limited) return Alert.Unconfirmed;
-        return state.Kind==Kind.Waiting?Alert.Blocked:Alert.None;
+        return state.Kind==Kind.Waiting?Alert.Blocked:direct?Alert.Direct:Alert.None;
     }
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(int access,bool inherit,int id);
@@ -56,7 +57,7 @@ static class Programs {
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int CharLowerBuffW([In,Out] char[] text,int size);
 
-    static int Which(string name) { // same order as MainWindow.Names, or -1
+    internal static int Which(string name) { // same order as MainWindow.Names, or -1
         if(Is(name,"ChatGPT") || Is(name,"codex")) return 0;
         if(Is(name,"claude")) return 1;
         if(Is(name,"Gemini")) return 2;
@@ -64,19 +65,50 @@ static class Programs {
     }
     // The program files behind these names, written like the rules of the service. A name
     // proves nothing: the same program may run from a folder that is not protected.
-    public static HashSet<RunningFile>[] Files() {
+    // With open given, also which of them show a window. Several stay in the background when closed.
+    public static HashSet<RunningFile>[] Files(bool[] open=null) {
         var now=new HashSet<RunningFile>[Count];
         for(int i=0;i<Count;i++) now[i]=new HashSet<RunningFile>();
         try {
+            var owners=open==null?null:Owners();
             var processes=Process.GetProcesses();
             try {
                 foreach(var p in processes) {
                     int index=Which(p.ProcessName);
-                    if(index>=0) now[index].Add(FileOf(p.Id));
+                    if(index<0) continue;
+                    now[index].Add(FileOf(p.Id));
+                    if(owners!=null && owners.Contains(p.Id)) open[index]=true;
                 }
             } finally { foreach(var p in processes) p.Dispose(); }
             return now;
         } catch(Exception) { return null; } // retry next tick, never report a failed scan as "closed"
+    }
+    delegate bool Each(IntPtr window,IntPtr data);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern bool EnumWindows(Each each,IntPtr data);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window,int which);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int GetWindowTextLengthW(IntPtr window);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window,out int process);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window,int attribute,out int value,int size);
+    // The processes with an ordinary window, minimized or not. Titles are not read.
+    static HashSet<int> Owners() {
+        var found=new HashSet<int>();
+        EnumWindows((window,data)=> {
+            int hidden,process;
+            if(IsWindowVisible(window) && GetWindow(window,4)==IntPtr.Zero && GetWindowTextLengthW(window)>0 &&
+               (DwmGetWindowAttribute(window,14,out hidden,4)!=0 || hidden==0)) { // 14: hidden by Windows
+                GetWindowThreadProcessId(window,out process);
+                found.Add(process);
+            }
+            return true;
+        },IntPtr.Zero);
+        return found;
     }
     static RunningFile FileOf(int id) {
         IntPtr process=OpenProcess(0x1000,false,id); // limited information only
@@ -103,11 +135,12 @@ static class Programs {
 
 // Is a problem worth an interruption? It has to last for two looks, so waking up or a short
 // change stays quiet. While traffic is cut or merely unconfirmed, one reminder in ten minutes is
-// enough. A possible direct connection is always reported.
+// enough, also when a rule of Clash sends single connections out directly, which come and go.
+// A program that Guard does not cover is always reported.
 sealed class Incident {
     public enum Step { Keep, Close, Show }
     static readonly TimeSpan Quiet=TimeSpan.FromMinutes(10);
-    readonly DateTime[] until=new DateTime[5]; // by Alert
+    readonly DateTime[] until=new DateTime[6]; // by Alert
     int shown=-1,seen=-1;
     Alert last,next;
     public Step Next(int index,Alert problem,DateTime now) {
@@ -118,7 +151,7 @@ sealed class Incident {
         }
         if(index==shown && problem==last) { seen=-1; next=Alert.None; return Step.Keep; }
         if(index!=seen || problem!=next) { seen=index; next=problem; return Step.Keep; }
-        if(problem==Alert.Blocked || problem==Alert.Unconfirmed) {
+        if(problem==Alert.Blocked || problem==Alert.Unconfirmed || problem==Alert.Direct) {
             var left=until[(int)problem]-now;
             // Not marked as shown: if it lasts longer than the quiet time, it is reported then.
             if(left>TimeSpan.Zero && left<=Quiet) { shown=-1; last=Alert.None; return Step.Close; }
@@ -129,16 +162,96 @@ sealed class Incident {
     }
 }
 
+// Which application was just opened? What is open at the first look was not opened now, so an
+// installation or an update stays quiet. If protection is not confirmed at that moment, the
+// answer waits for a minute at most.
+sealed class Opening {
+    bool[] before;
+    int waiting=-1,left;
+    public int Next(bool[] now,Func<int,bool> ready) {
+        if(before!=null) for(int i=0;i<Target.All.Length;i++)
+            if(now[i] && !before[i]) { waiting=i; left=12; break; }
+        before=(bool[])now.Clone();
+        if(waiting>=0 && (!now[waiting] || left--<=0)) waiting=-1;
+        if(waiting<0 || !ready(waiting)) return -1;
+        int index=waiting;
+        waiting=-1;
+        return index;
+    }
+}
+// Offers the online check once per sign-in, when the user opens the first application it can check.
+// Windows drops the note by itself at sign-out. It holds no time, application or result.
+static class Invite {
+    const string Key=@"Software\AILatch";
+    static bool done;
+    public static bool Due { get {
+        if(done || Setup.Preview) return !done;
+        try { using(var note=Registry.CurrentUser.OpenSubKey(Key+@"\Session")) done=note!=null; }
+        catch(Exception) { done=true; }
+        return !done;
+    } }
+    public static void Done() {
+        done=true; // even if the note cannot be written, never ask again and again
+        if(Setup.Preview) return;
+        try {
+            using(Registry.CurrentUser.CreateSubKey(Key)) { } // the settings themselves have to last
+            using(Registry.CurrentUser.CreateSubKey(Key+@"\Session",RegistryKeyPermissionCheck.Default,RegistryOptions.Volatile)) { }
+        } catch(Exception) { }
+    }
+    public static void Again() { if(Setup.Preview) done=false; }
+    // Only behind confirmed protection. A problem is reported instead, and comes first.
+    public static bool Fits(State state,HashSet<RunningFile> files) {
+        return state.Kind==Kind.Protected && Programs.Coverage(state,files)==Cover.Inside && !state.Limited;
+    }
+}
+
+// The shield beside the clock. Green is fine, red is worth a look, and the text says why.
+enum Mood { Wait, Good, Bad }
+static class Tray {
+    public static Mood Of(State state,Alert problem) {
+        if(state.Kind==Kind.Starting) return Mood.Wait;
+        return state.Kind==Kind.Protected && problem==Alert.None && !state.Limited && !state.FamilyProblem?Mood.Good:Mood.Bad;
+    }
+    public static string Word(State state,Alert problem,bool zh) {
+        var mood=Of(state,problem);
+        if(mood==Mood.Good) return zh?"保护中":"Protected";
+        if(mood==Mood.Wait) return zh?"正在检查":"Checking";
+        if(state.Active && problem==Alert.Outside) return zh?"需要处理，有应用不在保护范围":"Needs attention, app not covered";
+        if(state.Active && problem==Alert.Direct) return zh?"需要处理，Clash 正在直连":"Needs attention, Clash is direct";
+        if(state.Kind==Kind.Waiting) return zh?"AI 已断网，Clash 未就绪":"AI apps offline, Clash not ready";
+        if(state.Active) return zh?"需要处理，请打开查看":"Needs attention, open to see why";
+        return state.Kind==Kind.Fault || state.Kind==Kind.Stopped?zh?"需要处理":"Needs attention":zh?"保护未开启":"Protection is off";
+    }
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
+    public static Icon Draw(Mood mood,int size) {
+        bool good=mood==Mood.Good;
+        using(var image=new Bitmap(size,size)) {
+            using(var g=Graphics.FromImage(image)) {
+                var s=new Sketch(g);
+                g.ResetTransform();
+                s.Shield(0,0,size,good?Look.Green:Look.Red,good?Look.DeepGreen:Look.DeepRed,good);
+            }
+            IntPtr handle=image.GetHicon();
+            try { using(var icon=Icon.FromHandle(handle)) return (Icon)icon.Clone(); }
+            finally { DestroyIcon(handle); }
+        }
+    }
+}
+
 sealed class Watcher : IDisposable {
     readonly Timer timer=new Timer { Interval=5000 };
     readonly Func<State> state;
     readonly Action open;
+    readonly Action<int> check;
+    public event Action<State,Alert> Seen;
     bool scanning,disposed;
     readonly Incident incident=new Incident();
+    readonly Opening opening=new Opening();
     Reminder reminder;
 
-    public Watcher(Func<State> readState,Action openWindow) {
-        state=readState; open=openWindow;
+    public Watcher(Func<State> readState,Action openWindow,Action<int> startCheck) {
+        state=readState; open=openWindow; check=startCheck;
         timer.Tick+=(s,e)=>Tick();
         timer.Start();
     }
@@ -146,26 +259,43 @@ sealed class Watcher : IDisposable {
         if(scanning || disposed) return;
         scanning=true;
         try {
-            var files=await Task.Run(()=>Programs.Files());
+            bool[] windows=null;
+            Route route=null;
+            var files=await Task.Run(()=> {
+                if(Invite.Due) windows=new bool[Programs.Count];
+                var now=Programs.Files(windows);
+                route=Route.Read(now!=null && Array.Exists(now,x=>x.Count>0));
+                return now;
+            });
             if(disposed || files==null) return;
             int index=-1;
             Alert problem=Alert.None;
-            State report=null;
+            var report=state();
             for(int i=0;i<files.Length;i++) {
                 if(files[i].Count==0) continue;
-                if(report==null) report=state();
-                var next=Programs.Problem(report,Programs.Coverage(report,files[i]));
+                var next=Programs.Problem(report,Programs.Coverage(report,files[i]),route!=null && route.Direct(i));
                 if((int)next>(int)problem) { index=i; problem=next; }
             }
+            // Direct mode is worth a red icon even before an application is opened.
+            if(Seen!=null) Seen(report,problem==Alert.None && report.Kind==Kind.Protected && route!=null && route.All?Alert.Direct:problem);
             var step=incident.Next(index,problem,DateTime.UtcNow);
-            if(step==Incident.Step.Keep) return;
+            int first=windows==null?-1:opening.Next(windows,i=>step==Incident.Step.Keep && problem==Alert.None &&
+                reminder==null && Invite.Fits(report,files[i]));
+            if(step==Incident.Step.Keep) {
+                if(first<0) return;
+                Invite.Done();
+                Show(first,Alert.None,()=>check(first));
+                return;
+            }
             if(reminder!=null) reminder.Close();
-            if(step==Incident.Step.Close) return;
-            reminder=new Reminder(index,problem,MainWindow.Chinese());
-            reminder.Accepted+=open;
-            reminder.FormClosed+=(s,e)=>reminder=null;
-            reminder.Show();
+            if(step==Incident.Step.Show) Show(index,problem,open);
         } finally { scanning=false; }
+    }
+    void Show(int index,Alert problem,Action accepted) {
+        reminder=new Reminder(index,problem,MainWindow.Chinese());
+        reminder.Accepted+=accepted;
+        reminder.FormClosed+=(s,e)=>reminder=null;
+        reminder.Show();
     }
     public void Dispose() {
         if(disposed) return;
@@ -196,25 +326,33 @@ sealed class Reminder : Form, IZoom {
     public Reminder(int target,Alert problem,bool zh) {
         index=target;
         string name=MainWindow.Called(target);
-        if(problem==Alert.Outside) {
-            title=zh?name+" 未受保护":name+" is not covered";
+        if(problem==Alert.None) {
+            title=zh?"要检测一下 "+name+" 吗？":"Check "+name+"?";
+            about=zh?"保护已开启。点击后才会联网，查看出口地区和 DNS 等。本次开机只问一次。":
+                "Protection is on. A check goes online only after your click. Asked once per sign-in.";
+        } else if(problem==Alert.Outside) {
+            title=zh?name+" 需要处理":name+" needs attention";
             about=zh?"程序从保护范围外启动，可能直接联网。请先退出该应用，再检查安装位置。":
                 "This copy may connect directly. Close it and check its installation folder.";
+        } else if(problem==Alert.Direct) {
+            title=zh?name+" 需要处理":name+" needs attention";
+            about=zh?"Clash 正在让它直接联网。请先暂停使用，在 Clash 切回 Rule（规则）模式或检查分流规则。":
+                "Clash sends it out directly. Pause use, switch Clash back to Rule mode or check its rules.";
         } else if(problem==Alert.Unconfirmed) {
-            title=zh?name+" 的保护待确认":"Check protection for "+name;
-            about=zh?"暂时无法核实保护，请先暂停使用该应用，在 Guard 中查看状态。":
-                "Protection could not be confirmed. Pause use of this app and check Guard.";
+            title=zh?name+" 需要处理":name+" needs attention";
+            about=zh?"暂时无法核实保护，请先暂停使用该应用，在 AI Latch 中查看状态。":
+                "Protection could not be confirmed. Pause use of this app and check AI Latch.";
         } else if(problem==Alert.Blocked) {
-            title=zh?name+" 已阻断直连":name+" is blocked";
+            title=zh?name+" 已断网":name+" is offline";
             about=zh?"未找到唯一可用的 Clash 虚拟网卡，请检查虚拟网卡模式。":
-                "Guard needs one active Clash adapter. Check Tun Mode.";
+                "AI Latch needs one active Clash adapter. Check Tun Mode.";
         } else {
             title=zh?name+" 的保护未开启":name+" has no protection";
             about=zh?"应用可能直接联网。请先退出它，开启保护后再使用。":"It may connect directly. Close the app until protection is on.";
         }
-        yes.Text=zh?"打开 Guard":"Open Guard";
-        no.Text=zh?"忽略":"Ignore";
-        Text="AI-TUN-Guard";
+        yes.Text=problem==Alert.None?zh?"开始检测":"Run check":zh?"查看状态":"See why";
+        no.Text=problem==Alert.None?zh?"暂不检测":"Not now":zh?"忽略":"Ignore";
+        Text=MainWindow.Product;
         AccessibleName=title+". "+about;
         AutoScaleMode=AutoScaleMode.None;
         FormBorderStyle=FormBorderStyle.None;
@@ -258,21 +396,49 @@ sealed class Reminder : Form, IZoom {
         s.Text(title,70,30,14.5f,t.Ink,true,0,W-84);
         s.Wrap(about,70,46,W-88,58,12.5f,t.Muted);
         s.Shield(18,H-42,20,Look.Brand,Look.DeepBrand,true);
-        s.Text("Guard",44,H-32,12,t.Faint,false,0,80);
+        s.Text(MainWindow.Product,44,H-32,12,t.Faint,false,0,80);
     }
     protected override void Dispose(bool disposing) { if(disposing) life.Dispose(); base.Dispose(disposing); }
 }
 
-// Off unless the user turned it on in Settings, then it starts at sign-in. The start entry
+// From the time when the application was called AI-TUN-Guard: the choices of this user move along.
+static class Moved {
+    const string Old=@"Software\AITunGuard",New=@"Software\AILatch",Run=@"Software\Microsoft\Windows\CurrentVersion\Run";
+    public static void Settings() {
+        if(Setup.Preview) return;
+        try {
+            using(var old=Registry.CurrentUser.OpenSubKey(Old)) {
+                if(old==null) return;
+                using(var now=Registry.CurrentUser.OpenSubKey(New)) if(now!=null) return;
+                using(var now=Registry.CurrentUser.CreateSubKey(New))
+                    foreach(string name in old.GetValueNames()) now.SetValue(name,old.GetValue(name),old.GetValueKind(name));
+            }
+        } catch(Exception) { } // the defaults apply
+    }
+    // Once the former program is gone, nothing of it stays in the settings of this user.
+    public static void Clean() {
+        if(File.Exists(Setup.FormerWindow) || !File.Exists(Setup.Window)) return;
+        try {
+            Settings();
+            using(var run=Registry.CurrentUser.OpenSubKey(Run,true)) {
+                var entry=run==null?null:run.GetValue("AI-TUN-Guard") as string;
+                if(entry!=null && entry.IndexOf(Setup.FormerWindow,StringComparison.OrdinalIgnoreCase)>=0) run.DeleteValue("AI-TUN-Guard",false);
+            }
+            Registry.CurrentUser.DeleteSubKeyTree(Old,false);
+        } catch(Exception) { }
+    }
+}
+
+// On after installation unless the user turned it off. It starts at sign-in. The start entry
 // is the switch: once it is gone, this process leaves by itself within seconds.
 sealed class Background : ApplicationContext {
-    const string Key=@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run",Name="AI-TUN-Guard";
+    const string Key=@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run",Name="AI Latch";
     readonly Watcher watcher;
     readonly NotifyIcon tray=new NotifyIcon();
     readonly Timer timer=new Timer { Interval=5000 };
-    MainWindow window;
-    int missing;
+    int missing,starting;
     bool leaving;
+    string shown="",next="";
     static bool replaced;
     readonly DateTime version=File.GetLastWriteTimeUtc(Setup.Window);
 
@@ -285,26 +451,50 @@ sealed class Background : ApplicationContext {
         } else using(var run=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run",true))
             if(run!=null) run.DeleteValue(Name,false);
     }
+    // What the user chose is kept. Without a choice the installed window turns it on.
+    public static void Choose(bool on) { Registry.SetValue(MainWindow.Choice,"Tray",on?1:0); Set(on); }
+    public static void Default() {
+        if(Setup.Preview) return;
+        Moved.Clean();
+        try {
+            if(!Enabled && File.Exists(Setup.Window) && Registry.GetValue(MainWindow.Choice,"Tray",null)==null) Set(true);
+        } catch(Exception) { } // only the icon is missing, protection does not depend on it
+    }
     public static void Run() {
         if(Setup.Preview) return;
         bool first;
-        using(new Mutex(true,@"Local\AITunGuard.Watch",out first)) if(first && Enabled)
+        using(new Mutex(true,@"Local\AILatch.Watch",out first)) if(first && Enabled)
             using(var context=new Background()) Application.Run(context);
         if(replaced) using(Process.Start(new ProcessStartInfo(Setup.Window,"--watch") { UseShellExecute=false })) { }
     }
     Background() {
-        watcher=new Watcher(State.Read,Open);
+        watcher=new Watcher(State.Read,()=>Open(-1),Open);
         bool zh=MainWindow.Chinese();
         var menu=new ContextMenu();
-        menu.MenuItems.Add(zh?"打开 Guard":"Open Guard",(s,e)=>Open());
-        menu.MenuItems.Add(zh?"关闭异常提醒":"Turn off reminders",(s,e)=> { Set(false); Tick(); });
-        tray.Icon=Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location);
-        tray.Text=zh?"AI-TUN-Guard 异常提醒":"AI-TUN-Guard reminders";
+        menu.MenuItems.Add(zh?"打开 AI Latch":"Open AI Latch",(s,e)=>Open(-1));
+        menu.MenuItems.Add(zh?"关闭图标和提醒":"Turn off icon and reminders",(s,e)=> { Choose(false); Tick(); });
+        watcher.Seen+=Paint;
+        Paint(State.Read(),Alert.None);
         tray.ContextMenu=menu;
-        tray.DoubleClick+=(s,e)=>Open();
-        tray.Visible=true;
+        tray.MouseClick+=(s,e)=> { if(e.Button==MouseButtons.Left) Open(-1); };
         timer.Tick+=(s,e)=>Tick();
         timer.Start();
+    }
+    // Like a reminder, a change has to last for two looks, so waking up does not flicker.
+    void Paint(State state,Alert problem) {
+        var mood=Tray.Of(state,problem);
+        // The service needs a moment after sign-in. Say nothing yet, but not for longer than a minute.
+        starting=mood==Mood.Wait?starting+1:0;
+        if(mood==Mood.Wait && starting<12) return;
+        string text=MainWindow.Product+": "+Tray.Word(state,problem,MainWindow.Chinese());
+        if(text==shown) { next=""; return; }
+        if(shown!="" && text!=next) { next=text; return; }
+        shown=text; next="";
+        var old=tray.Icon;
+        tray.Icon=Tray.Draw(mood,SystemInformation.SmallIconSize.Width);
+        tray.Text=text;
+        if(old!=null) old.Dispose();
+        else tray.Visible=true;
     }
     void Tick() {
         // An update moves the file for a moment. Only a lasting absence is a removal.
@@ -312,18 +502,20 @@ sealed class Background : ApplicationContext {
         missing=here?0:missing+1;
         if(missing>2) Set(false);
         if(!Enabled && !leaving) { leaving=true; tray.Visible=false; watcher.Dispose(); }
-        if(window!=null) return; // until the user closes it
         bool updated=here && File.GetLastWriteTimeUtc(Setup.Window)!=version;
         if(!leaving && !updated) return;
         replaced=Enabled; // updated, or switched on again meanwhile
         ExitThread();
     }
-    void Open() {
-        if(window==null) { window=new MainWindow(); window.FormClosed+=(s,e)=> { window=null; }; }
-        window.OpenHome();
+    // The window is a process of its own. Closing it gives everything back and leaves this small helper.
+    static void Open(int check) {
+        try {
+            if(!MainWindow.ShowOther(check))
+                using(Process.Start(new ProcessStartInfo(Setup.Window,check<0?"":"--check "+check) { UseShellExecute=false })) { }
+        } catch(Exception) { } // the file is being replaced by an update
     }
     protected override void Dispose(bool disposing) {
-        if(disposing) { timer.Dispose(); watcher.Dispose(); tray.Dispose(); }
+        if(disposing) { timer.Dispose(); watcher.Dispose(); if(tray.Icon!=null) tray.Icon.Dispose(); tray.Dispose(); }
         base.Dispose(disposing);
     }
 }

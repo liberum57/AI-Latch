@@ -1,6 +1,10 @@
-# AI-TUN-Guard
+# AI Latch
+
+原名 AI-TUN-Guard。直接打开新版安装即可替换旧名字的版本，保护不中断，设置保留。
 
 **让 Codex、ChatGPT、Claude、Gemini、Antigravity 只能经 Clash 的虚拟网卡联网。Clash 退出或崩溃时它们停网，不会改走直连，其他软件不受影响。**
+
+> **使用前提**：电脑上要有 Clash Verge Rev 或其他使用 Mihomo 内核的客户端，并打开 Tun Mode（虚拟网卡模式）。没有它们，安装后 AI 应用会一直停网。其他类型的代理客户端目前不支持。
 
 [English](README.en.md) · [架构](docs/ARCHITECTURE.md) · [验证记录](docs/VALIDATION.md) · [旧版 PowerShell Guard](docs/LEGACY.md)
 
@@ -12,30 +16,27 @@
 - 已覆盖目录内的新版本、改名程序和新增辅助程序继续受保护，无需等待扫描。
 - 开发版为商店版 Codex、ChatGPT 经典版和 Claude 增加独立的应用包身份规则。仅匹配身份时显示黄色，实际拦截仍待验证。其他版本继续按目录保护。
 - 直接使用 Clash 已有的虚拟网卡。不改 Clash 设置和脚本，不加网卡，不改系统路由。
-- 不装驱动，不运行第二个代理内核，不联网更新。后台服务和本机自检都不访问外网。
+- 不装驱动，不运行第二个代理内核，不自动联网更新。后台服务和本机自检都不访问外网。
 
 ## 需要什么
 
-- Windows 11 24H2 或更新版本，64 位。
-- Clash Verge Rev 或其他使用 Mihomo 内核的客户端，并开启 Tun Mode（虚拟网卡模式）。
+- 64 位 Windows 11 24H2 或更新版本。Windows 10 22H2 和更早的 Windows 11 也可安装，但尚未测试，只能按安装目录拦截，没有应用身份规则。
+- 上文的 Clash 客户端和 Tun Mode。除此之外不用配置，也不用安装运行库。
 
 ## 快速开始
 
-1. 从 [Releases（发布）](https://github.com/liberum57/AI-TUN-Guard/releases/latest) 下载并打开 `AI-TUN-Guard.exe`，选择 Install（安装），在 User Account Control（用户账户控制）中选择 Yes（是）。程序没有代码签名，会显示 Unknown publisher（未知发布者）。
-2. 显示 Protection ready（保护已就绪）或 Protected（保护中）即完成，可以关闭窗口。显示 Direct access blocked（直连已阻断）时，打开 Clash Verge 并启用 Tun Mode（虚拟网卡模式）。
-3. 日后从 Start（开始菜单）搜索 AI-TUN-Guard，即可查看状态或更改设置。关闭窗口不改变保护状态。
+1. 从 [Releases（发布）](https://github.com/liberum57/AI-Latch/releases/latest) 下载并打开 `AI-Latch.exe`，选择 Install（安装），在 User Account Control（用户账户控制）中选择 Yes（是）。程序没有代码签名，会显示 Unknown publisher（未知发布者）。
+2. 显示 Protected（保护中）即完成，可以关闭窗口。没有找到 Clash 虚拟网卡时，安装前会先询问。显示 AI apps are offline（AI 已断网）时，打开 Clash Verge 并启用 Tun Mode（虚拟网卡模式）。
+3. 日后从 Start（开始菜单）搜索 AI Latch，即可查看状态或更改设置。关闭窗口不改变保护状态。
 
 | 状态 | 含义 |
 | --- | --- |
-| Protection ready 保护已就绪 | 规则与虚拟网卡已就绪，未发现运行中的 AI 应用 |
-| Protected 保护中 | 已核对运行中的 AI 应用，程序文件位于保护范围内 |
-| Protection unconfirmed 保护待确认 | 暂时无法完整核实目录、应用或网卡。先看首页提示，确认后再使用 AI 应用 |
-| Direct access blocked 直连已阻断 | 没找到唯一可用的 Mihomo 虚拟网卡，受保护应用无法对外直连 |
-| An app is not covered 有应用未覆盖 | 正在运行的 AI 应用不在受保护的目录里，可能直连。先退出它 |
+| Protected 保护中 | 规则与虚拟网卡已就绪，运行中的 AI 应用都在保护范围内 |
+| AI apps are offline AI 已断网 | 没找到唯一可用的 Mihomo 虚拟网卡，受保护应用无法对外直连 |
+| Needs attention 需要处理 | 应用不在受保护的目录里、Clash 正在让它直连，或保护暂时无法核实。先暂停使用 AI 应用，按首页提示处理 |
 | Protection is off 保护未开启 | 已暂停，或手动启动模式下服务未运行。AI 应用可能直连，选择 Turn on protection（开启保护） |
-| Needs attention 需要处理 | 服务停止、报告过期或内容不符，无法确认保护，原有规则可能仍在。选择 Repair（修复） |
 
-ChatGPT 和 Codex 现在是同一个应用，合并显示。应用列表中的绿色 Protected（已保护）表示该应用正在运行，而且程序文件确实位于受保护的目录。未运行时只显示 Rules ready（规则已就绪），查不到程序位置时显示 Unconfirmed（无法确认）。
+ChatGPT 和 Codex 现在是同一个应用，合并显示。应用列表中的绿色 Protected（保护中）表示该应用正在运行，而且程序文件确实位于受保护的目录。需要处理时，应用名称下方会写明原因。服务停止或报告过期时也显示 Needs attention（需要处理），选择 Repair（修复）。
 
 ### 暂停与开机自启
 
@@ -44,12 +45,12 @@ ChatGPT 和 Codex 现在是同一个应用，合并显示。应用列表中的�
 - Pause protection（暂停保护）会结束服务并移除本软件的阻断规则。Turn on protection（开启保护）立即重新启用。两项均保留原来的开机自启选择。结束进程不会解除阻断。
 - Protect when Windows starts（开机自动保护）只决定下次开机时是否启动。关闭时，本次保护仍继续，直到手动暂停、Windows 筛选引擎停止或系统重启。
 - 希望保留安装但完全停用时，先关闭开机自启，再选择暂停保护。以后从开始菜单打开窗口即可恢复。恢复后如果希望下次开机也自动保护，请重新打开开机自启。
-- Alert me to protection issues（仅在保护异常时提醒）默认关闭。打开后，提醒程序会随登录启动，每 5 秒检查一次。只在 AI 应用运行、且连续两次发现同一保护问题时提醒。直连已阻断和保护待确认这两类提醒，各自 10 分钟内最多一次。可能直连时每次都会提醒。选择 Open Guard（打开 Guard）可查看保护页，不会触发联网检测。关闭提醒不影响保护。
+- Tray icon and reminders（右下角图标与提醒）默认打开，可在设置中关闭。右下角的盾牌绿色表示保护中，红色表示需要查看，鼠标停留可看原因，左键单击打开窗口。这个程序随登录启动，每 5 秒检查一次。安装和更新后不会弹出提示。每次登录 Windows 后，首次手动打开 ChatGPT、Codex 或 Claude 的窗口且保护正常时，会询问一次是否检测，选择 Run check（开始检测）后跳转到检测页并联网。命令行版没有窗口，不会触发。异常提醒只在 AI 应用运行、且连续两次发现同一保护问题时提醒。断网、无法核实和 Clash 直连这三类提醒，各自 10 分钟内最多一次。应用不在保护范围内时每次都会提醒。选择 See why（查看状态）可查看保护页，不会触发联网检测。关闭这个开关不影响保护。
 
 ### 检查与隐私
 
 - Local check（本机自检）只读查看系统、服务、虚拟网卡和服务报告的规则数量，不能证明某个应用正在使用哪个出口。
-- AI risk check（AI 风险检测）只在点击 Run check（开始检测）后联网，全部请求限定在 Mihomo 虚拟网卡上，失败时不改走其他网卡。窗口默认遮盖 IP，不保存结果，不上传 Windows 设置、账号或对话。每次会访问：
+- Network check（网络检测）只在点击 Run check（开始检测）后联网，全部请求限定在 Mihomo 虚拟网卡上，失败时不改走其他网卡。窗口默认遮盖 IP，不保存结果，不上传 Windows 设置、账号或对话。每次会访问：
 
   | 对方 | 用途 | 对方能看到 |
   | --- | --- | --- |
@@ -60,29 +61,29 @@ ChatGPT 和 Codex 现在是同一个应用，合并显示。应用列表中的�
   | IPinfo | 查询 AI 出口、DNS 服务器和不同的 UDP 出口的归属 | 被查询的 IP，以及这条线路的出口 IP |
 
 - 绿色代表有依据的一致，橙色代表存在差异，红色代表官方接口拒绝该地区或出口在中国大陆，灰色代表未知。没有评分。
-- 结果只说明 Guard 这一次请求。桌面应用可能走另一条线路。DNS 或 UDP 地区一致不能证明没有泄漏，接口没有拒绝也不代表账号可用。Clash 切换节点时本机没有变化可查，因此结果 10 分钟后或网络变化后标为可能过期，需要手动重新检测。
+- 结果只说明 AI Latch 这一次请求。桌面应用可能走另一条线路。DNS 或 UDP 地区一致不能证明没有泄漏，接口没有拒绝也不代表账号可用。Clash 切换节点时本机没有变化可查，因此结果 10 分钟后或网络变化后标为可能过期，需要手动重新检测。
 
 ### 更新与维护
 
-**AI 客户端自动更新**时，无需打开 Guard。安装程序向 Windows 登记新位置后，服务会在收到通知时复核。旧位置从扫描结果中消失后，至少保留原保护一分钟，之后还要确认目录确实消失才会清理。新程序若在规则生效前从全新位置启动，或从未登记的临时目录运行，仍可能直连。
+**AI 客户端自动更新**时，无需打开 AI Latch。安装程序向 Windows 登记新位置后，服务会在收到通知时复核。旧位置从扫描结果中消失后，至少保留原保护一分钟，之后还要确认目录确实消失才会清理。新程序若在规则生效前从全新位置启动，或从未登记的临时目录运行，仍可能直连。
 
-**升级**：打开新版文件，选择 Update（更新），不要先卸载。新服务启动失败时，安装程序会尝试恢复原服务和窗口。如果提示恢复失败，先退出 AI 应用，确认保护状态后再使用。
+**升级**：在设置中选择 Check now（检查更新），有新版本时选择 Update now（立即更新），再在管理员弹窗中确认。也可以手动打开新版文件，选择 Update（更新）。两种方式都直接覆盖，不要先卸载。一键更新会核对发布页给出的 SHA-256，但不能识别发布账号被盗用。新服务启动失败时，安装程序会尝试恢复原服务和窗口。如果提示恢复失败，先退出 AI 应用，确认保护状态后再使用。
 
 **离线修复与卸载**：窗口里的 Repair（修复）和 Uninstall（卸载）都不需要网络。窗口无法打开时，在管理员终端运行：
 
 ```powershell
-& "$env:ProgramFiles\AITunGuard\AITunGuard.exe" repair
+& "$env:ProgramFiles\AILatch\AILatch.exe" repair
 ```
 
 ```powershell
-& "$env:ProgramFiles\AITunGuard\AITunGuard.exe" uninstall
+& "$env:ProgramFiles\AILatch\AILatch.exe" uninstall
 ```
 
 **从旧版迁移**：新版与旧版可以同时运行。新版显示保护中之后，窗口会出现 Retire the previous edition（停用旧版）。停用前会确认旧版管理的每个程序都已被新版覆盖，然后删除旧版的规则、任务和程序。
 
 ## 不能保护什么
 
-- **Clash 自己发出的直连。** 切到 Direct（直连）模式，或分流规则把某个网站设为直连时，流量仍经过虚拟网卡，再由 Clash 直接发出。使用 AI 应用时不要切到 Direct。
+- **Clash 自己发出的直连。** 切到 Direct（直连）模式，或分流规则把某个网站设为直连时，流量仍经过虚拟网卡，再由 Clash 直接发出。AI Latch 只能提醒，不能拦截。提醒约每 10 秒通过 Clash 内核的本机管道只读查询一次，不联网、不保存，可能有十几秒延迟，短暂的直连可能漏掉。没有这个管道的客户端不会提醒。使用 AI 应用时不要切到 Direct。
 - 浏览器，以及由 AI 应用启动、但安装在别处的 Git、Python、Node 等共享程序。
 - 域名查询。它由 Windows 的 DNS 服务代发，代理断开时域名可能交给系统 DNS，网页和对话内容不会。
 - 受保护应用不能绕过虚拟网卡访问局域网设备，是否能连上取决于 Clash 的设置。本机回环和本机代理端口不受影响。

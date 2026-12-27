@@ -1,6 +1,10 @@
-# AI-TUN-Guard
+# AI Latch
+
+Formerly AI-TUN-Guard. Open the new version and install it over the old name. Protection continues and your settings are kept.
 
 **Codex, ChatGPT, Claude, Gemini and Antigravity can only connect through the Clash virtual adapter. When Clash stops, they go offline instead of connecting directly. Other software is unaffected.**
+
+> **Before you start**: you need Clash Verge Rev or another client with a Mihomo core, with Tun Mode on. Without it, AI apps stay offline after installation. Other kinds of proxy clients are not supported yet.
 
 [中文](README.md) · [Architecture (Chinese)](docs/ARCHITECTURE.md) · [Validation (Chinese)](docs/VALIDATION.md)
 
@@ -13,24 +17,24 @@
 - Uses the virtual adapter Clash already has. No change to Clash settings or scripts, no extra adapter, no routing change.
 - No driver, no second proxy core, no telemetry.
 
-**Requirements**: 64-bit Windows 11 24H2 or later, and Clash Verge Rev or another client with a Mihomo core, with Tun Mode on.
+**Requirements**: 64-bit Windows 11 24H2 or later (Windows 10 22H2 and earlier Windows 11 can install it, but are untested and get folder rules only, without package rules), and the Clash client described above. Nothing else to configure or install.
 
 This guide describes the development version. Its changes have yet to be built or tested. See the [validation record](docs/VALIDATION.md) for earlier releases.
 
-**Use**. Download `AI-TUN-Guard.exe` from [Releases](https://github.com/liberum57/AI-TUN-Guard/releases/latest), open it, choose Install. Once the window shows Protection ready or Protected, close it. If it shows Protection unconfirmed, check the reason before using AI apps. If it shows Direct access blocked, open Clash Verge and turn on Tun Mode. To upgrade, open the newer file and choose Update. Do not uninstall first. If the new service fails to start, the installer attempts to restore the previous service and window. Check protection before using AI apps again.
+**Use**. Download `AI-Latch.exe` from [Releases](https://github.com/liberum57/AI-Latch/releases/latest), open it, choose Install. If no Clash adapter is found, it asks before installing. Once the window shows Protected, close it. If it shows Needs attention, read the reason before using AI apps. If it shows AI apps are offline, open Clash Verge and turn on Tun Mode. To upgrade, choose Check now and then Update now in Settings, or open the newer file and choose Update. Do not uninstall first. If the new service fails to start, the installer attempts to restore the previous service and window. Check protection before using AI apps again.
 
-**Daily use**. Search for AI-TUN-Guard in Start to check its status. Pause protection stops the service and removes its blocks, so AI apps may connect directly. Turn on protection starts it again. Protect when Windows starts independently controls the next boot. To keep the software installed but inactive, turn off automatic startup and pause protection. Killing the process does not remove the rules. A green Protected beside an application means that it runs from a protected folder. ChatGPT and Codex are one application today and share one row. Alert me to protection issues is off by default. When enabled, a helper checks every five seconds and alerts only while an AI app is running and the same problem was seen twice in a row. Blocked and unconfirmed alerts each appear at most once in ten minutes. A possible direct connection is always reported. Open Guard shows the protection page without starting an online check.
+**Daily use**. Search for AI Latch in Start to check its status. Pause protection stops the service and removes its blocks, so AI apps may connect directly. Turn on protection starts it again. Protect when Windows starts independently controls the next boot. To keep the software installed but inactive, turn off automatic startup and pause protection. Killing the process does not remove the rules. A green Protected beside an application means that it runs from a protected folder. ChatGPT and Codex are one application today and share one row. Tray icon and reminders is on by default and can be turned off in Settings. A helper checks every five seconds and shows a shield: green for protected, red when it needs a look. Hover for the reason, click to open the window. It stays quiet after installing or updating. Once per Windows sign-in, when you first open a ChatGPT, Codex or Claude window while protected, it offers a network check, which goes online only if you choose Run check. Command-line versions have no window and do not trigger it. It alerts only while an AI app is running and the same problem was seen twice in a row. Alerts about being offline, unverified protection and direct connections by Clash each appear at most once in ten minutes. An app outside the protected folders is always reported. See why shows the protection page without starting an online check.
 
-**Privacy**. Local check and the service work offline. AI risk check goes online only after Run check, and only through the Mihomo adapter. It contacts OpenAI or Anthropic, Cloudflare, Akamai, IPinfo and ipip.net. They see the exit IP of the route that Clash uses for them. For ipip.net, a site in China, that is usually the address of your own network. IPinfo is asked about the exit and DNS addresses. Results stay in memory. Windows language, regional settings and time zone are compared locally. Green means supported by evidence, amber a difference, red a refused region or an exit in mainland China, grey unknown. The answer covers this one request, not the route of the desktop apps, and is marked as out of date after 10 minutes or a network change. It proves neither account safety nor the absence of DNS or WebRTC leaks.
+**Privacy**. Local check and the service work offline. Network check goes online only after Run check, and only through the Mihomo adapter. It contacts OpenAI or Anthropic, Cloudflare, Akamai, IPinfo and ipip.net. They see the exit IP of the route that Clash uses for them. For ipip.net, a site in China, that is usually the address of your own network. IPinfo is asked about the exit and DNS addresses. Results stay in memory. Windows language, regional settings and time zone are compared locally. Green means supported by evidence, amber a difference, red a refused region or an exit in mainland China, grey unknown. The answer covers this one request, not the route of the desktop apps, and is marked as out of date after 10 minutes or a network change. It proves neither account safety nor the absence of DNS or WebRTC leaks.
 
 **Repair or remove without the window** in an administrator terminal
 
 ```powershell
-& "$env:ProgramFiles\AITunGuard\AITunGuard.exe" repair
+& "$env:ProgramFiles\AILatch\AILatch.exe" repair
 ```
 
 ```powershell
-& "$env:ProgramFiles\AITunGuard\AITunGuard.exe" uninstall
+& "$env:ProgramFiles\AILatch\AILatch.exe" uninstall
 ```
 
-**Not covered**: direct connections made by Clash itself. In Direct mode, or when a rule sends a site to DIRECT, traffic still enters the virtual adapter and Clash then connects directly, so do not switch to Direct while using these applications. Also not covered: browsers, and shared programs such as Git, Python or Node installed elsewhere, even when an AI application starts them. Name lookups are sent by the Windows DNS service and may reach the system resolver while the proxy is down. Protected applications cannot bypass the adapter to reach local network devices. Loopback and local proxy ports are unaffected. Only Mihomo adapters are recognised: with the TUN of another core the applications stay offline.
+**Not covered**: direct connections made by Clash itself. In Direct mode, or when a rule sends a site to DIRECT, traffic still enters the virtual adapter and Clash then connects directly, so do not switch to Direct while using these applications. AI Latch can only warn about this, not block it. About every ten seconds it asks the Clash core over its local pipe, read only, offline and without keeping anything. The warning can take some seconds, short connections may be missed, and clients without this pipe give no warning. Also not covered: browsers, and shared programs such as Git, Python or Node installed elsewhere, even when an AI application starts them. Name lookups are sent by the Windows DNS service and may reach the system resolver while the proxy is down. Protected applications cannot bypass the adapter to reach local network devices. Loopback and local proxy ports are unaffected. Only Mihomo adapters are recognised: with the TUN of another core the applications stay offline.

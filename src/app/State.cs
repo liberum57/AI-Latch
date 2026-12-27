@@ -18,8 +18,11 @@ class State {
     public int[] Apps=new int[4];
     public DateTime Changed;
     public bool Running,Limited,Modern;
+    public bool Former; // installed under the name used before, AI-TUN-Guard
     public int Unassigned;
     public uint FamilyError;
+    // Windows before 11 24H2 has no package rules. That is known and not a fault: 50, ERROR_NOT_SUPPORTED.
+    public bool FamilyProblem { get { return FamilyError!=0 && FamilyError!=50; } }
     public HashSet<string> Families; // null for an older service, empty if Windows rejected the rules
     int interval;
     public int Startup;
@@ -31,7 +34,7 @@ class State {
     public bool Configurable { get { return Startup==2 || Startup==3; } }
     public bool Auto { get { return Startup==2; } }
     public bool SameAs(State other) {
-        if(Kind!=other.Kind || Version!=other.Version || Running!=other.Running || Startup!=other.Startup ||
+        if(Former!=other.Former || Kind!=other.Kind || Version!=other.Version || Running!=other.Running || Startup!=other.Startup ||
            Problem!=other.Problem || Limited!=other.Limited || Modern!=other.Modern || Unassigned!=other.Unassigned ||
            FamilyError!=other.FamilyError || (Families==null)!=(other.Families==null) ||
            Families!=null && !Families.SetEquals(other.Families) ||
@@ -53,8 +56,8 @@ class State {
         return false;
     }
 
-    public static int StartMode() {
-        try { return (int)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\AITunGuard","Start",0); }
+    static int StartMode(string service) {
+        try { return (int)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\"+service,"Start",0); }
         catch { return 0; }
     }
 
@@ -62,6 +65,7 @@ class State {
     // parsed data, never a cached service status or a permanent "healthy" verdict.
     static readonly object gate=new object();
     static State cached;
+    static string origin; // the service it belongs to
     static DateTime written;
     static long length;
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -77,27 +81,34 @@ class State {
     }
     bool Fresh(double age) { return interval==0 || age>=-5 && age<=3.0*interval; }
     public static State Read() {
+        var now=Read("AILatch",Setup.Folder);
+        if(now.Kind!=Kind.Missing) return now;
+        now=Read("AITunGuard",Setup.FormerFolder);
+        now.Former=now.Kind!=Kind.Missing;
+        return now;
+    }
+    static State Read(string service,string folder) {
         ServiceControllerStatus status;
-        try { using(var c=new ServiceController("AITunGuard")) status=c.Status; }
+        try { using(var c=new ServiceController(service)) status=c.Status; }
         catch(InvalidOperationException e) {
             var error=e.InnerException as System.ComponentModel.Win32Exception;
             if(error!=null && error.NativeErrorCode==1060) return new State();
             return new State { Kind=Kind.Fault,Problem="Service query" };
         }
-        int startup=StartMode();
+        int startup=StartMode(service);
         lock(gate) {
             try {
-                var file=new FileInfo(Path.Combine(Setup.Folder,"status.json"));
+                var file=new FileInfo(Path.Combine(folder,"status.json"));
                 var time=file.LastWriteTimeUtc;
                 long size=file.Length;
                 double age=Age((DateTime.UtcNow-time).TotalSeconds,SinceWake());
-                if(cached!=null && status==(cached.Running?ServiceControllerStatus.Running:ServiceControllerStatus.Stopped) && cached.Startup==startup &&
+                if(cached!=null && origin==service && status==(cached.Running?ServiceControllerStatus.Running:ServiceControllerStatus.Stopped) && cached.Startup==startup &&
                    written==time && length==size && cached.Fresh(age)) return (State)cached.MemberwiseClone();
                 string json;
                 using(var input=file.Open(FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
                 using(var reader=new StreamReader(input)) json=reader.ReadToEnd();
                 var result=Parse(status,startup,json,age);
-                written=time; length=size;
+                written=time; length=size; origin=service;
                 cached=result.Active || result.Kind==Kind.Paused || result.Kind==Kind.Manual?(State)result.MemberwiseClone():null;
                 return result;
             } catch(IOException) { } catch(UnauthorizedAccessException) { }

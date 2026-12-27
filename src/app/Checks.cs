@@ -214,19 +214,62 @@ sealed class Target {
     };
 }
 
-// The release page is only read after a click. Nothing is downloaded or installed from here.
+// The release page is only read after a click, and a package only fetched after another one.
+// Without a hash the package can only be fetched by hand.
+sealed class Release { public Version Version; public int Size; public string Hash=""; }
 static class Updates {
-    public const string Page="https://github.com/liberum57/AI-TUN-Guard/releases/latest";
-    public static Version Latest(CancellationToken token) {
+    const string Project="/liberum57/AI-Latch/releases/",File="AI-Latch.exe";
+    const int Most=16<<20;
+    public const string Page="https://github.com"+Project+"latest";
+    public static Release Latest(CancellationToken token) {
         int code;
-        string body=ExitCheck.Fetch("api.github.com","/repos/liberum57/AI-TUN-Guard/releases/latest",token,out code,65536);
+        string body=ExitCheck.Fetch("api.github.com","/repos/liberum57/AI-Latch/releases/latest",token,out code,65536);
         if(code!=200) throw new InvalidDataException();
         return Parse(body);
     }
-    public static Version Parse(string body) {
-        var tag=Regex.Match(body,"\"tag_name\"\\s*:\\s*\"v([0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,4})\"");
+    public static Release Parse(string body) {
+        Dictionary<string,object> data;
+        try { data=new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(body) as Dictionary<string,object>; }
+        catch(ArgumentException) { throw new InvalidDataException(); }
+        var tag=Regex.Match(Field(data,"tag_name") as string ?? "",@"\Av([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})\z");
         if(!tag.Success) throw new InvalidDataException();
-        return new Version(tag.Groups[1].Value);
+        var release=new Release { Version=new Version(tag.Groups[1].Value) };
+        foreach(object item in Field(data,"assets") as object[] ?? new object[0]) {
+            var asset=item as Dictionary<string,object>;
+            if(Field(asset,"name") as string!=File) continue;
+            object size=Field(asset,"size");
+            var hash=Regex.Match(Field(asset,"digest") as string ?? "",@"\Asha256:([0-9a-f]{64})\z");
+            if(!hash.Success || !(size is int) || (int)size<1 || (int)size>Most) continue;
+            release.Size=(int)size;
+            release.Hash=hash.Groups[1].Value;
+        }
+        return release;
+    }
+    static object Field(Dictionary<string,object> data,string name) {
+        object value;
+        return data!=null && data.TryGetValue(name,out value)?value:null;
+    }
+    // The hash comes from the same release page. It finds a damaged or mixed-up file, but
+    // cannot tell whether the page itself was taken over.
+    public static byte[] Download(Release release,CancellationToken token) {
+        string next;
+        var file=ExitCheck.FetchFile("github.com",Project+"download/v"+release.Version+"/"+File,release.Size,token,out next);
+        if(file==null) {
+            var place=Storage(next);
+            file=ExitCheck.FetchFile(place.Key,place.Value,release.Size,token,out next);
+        }
+        if(file==null || Hash(new MemoryStream(file))!=release.Hash) throw new InvalidDataException();
+        return file;
+    }
+    // GitHub keeps the files on its own storage host and nowhere else.
+    public static KeyValuePair<string,string> Storage(string address) {
+        var m=Regex.Match(address,@"\Ahttps://([a-z0-9-]+\.githubusercontent\.com)(/[!-~]*)\z");
+        if(!m.Success) throw new InvalidDataException();
+        return new KeyValuePair<string,string>(m.Groups[1].Value,m.Groups[2].Value);
+    }
+    public static string Hash(Stream data) {
+        using(var sha=System.Security.Cryptography.SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(data)).Replace("-","").ToLowerInvariant();
     }
 }
 
@@ -428,6 +471,13 @@ static class ExitCheck {
     public static string Fetch(string host,string path,CancellationToken token,out int code,int limit) {
         return Get(RequireTunnel(),host,path,token,out code,limit);
     }
+    // Null together with an address when the server points to another place.
+    public static byte[] FetchFile(string host,string path,int size,CancellationToken token,out string next) {
+        string place="";
+        var file=Ask(RequireTunnel(),host,path,token,s=>ReadFile(s,size,out place));
+        next=place;
+        return file;
+    }
     static void Try(Action step) { try { step(); } catch(Exception) { } } // stays "not verified"
     static Info Describe(NetworkInterface nic,string ip,CancellationToken token) {
         if(ip=="") return new Info();
@@ -489,6 +539,12 @@ static class ExitCheck {
         } catch { socket.Dispose(); throw; }
     }
     static string Get(NetworkInterface nic,string host,string path,CancellationToken token,out int code,int limit=16384) {
+        int answer=0;
+        string body=Ask(nic,host,path,token,s=>ReadResponse(s,out answer,limit));
+        code=answer;
+        return body;
+    }
+    static T Ask<T>(NetworkInterface nic,string host,string path,CancellationToken token,Func<Stream,T> read) {
         IPAddress target;
         using(var socket=Bound(nic,host,SocketType.Stream,ProtocolType.Tcp,token,out target))
         using(token.Register(()=>socket.Dispose())) {
@@ -499,7 +555,7 @@ static class ExitCheck {
                 var get=Encoding.ASCII.GetBytes("GET "+path+" HTTP/1.0\r\nHost: "+
                     host+"\r\nUser-Agent: connection-check/1.0\r\nConnection: close\r\n\r\n");
                 stream.Write(get,0,get.Length);
-                string result=ReadResponse(stream,out code,limit);
+                T result=read(stream);
                 token.ThrowIfCancellationRequested();
                 if(RequireTunnel().Id!=nic.Id) throw new InvalidOperationException();
                 return result;
@@ -511,6 +567,25 @@ static class ExitCheck {
         foreach(var a in nic.GetIPProperties().UnicastAddresses)
             if(a.Address.AddressFamily==AddressFamily.InterNetwork) list.Add(a.Address);
         return list.ToArray();
+    }
+    public static byte[] ReadFile(Stream stream,int size,out string next) {
+        next="";
+        var buffer=new byte[size+16384]; // the file and its headers
+        int have=0,read;
+        while(have<buffer.Length && (read=stream.Read(buffer,have,buffer.Length-have))>0) have+=read;
+        string head=Encoding.ASCII.GetString(buffer,0,Math.Min(have,16384));
+        int split=head.IndexOf("\r\n\r\n",StringComparison.Ordinal);
+        var first=Regex.Match(head,@"\AHTTP/1\.[01] ([1-5][0-9]{2})[ \r]");
+        if(split<0 || !first.Success) throw new InvalidDataException();
+        head=head.Substring(0,split);
+        if(first.Groups[1].Value=="302") {
+            next=Regex.Match(head,@"(?im)^Location:[ \t]*(\S+)\r?$").Groups[1].Value;
+            return null;
+        }
+        if(first.Groups[1].Value!="200" || have-split-4!=size) throw new InvalidDataException();
+        var file=new byte[size];
+        Array.Copy(buffer,split+4,file,0,size);
+        return file;
     }
     public static string ReadResponse(Stream stream,out int code,int limit=16384) {
         // HTTP/1.0, Connection: close. Reject partial, redirected or unbounded responses.

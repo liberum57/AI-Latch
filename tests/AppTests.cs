@@ -61,6 +61,7 @@ static class AppTests {
         Check(State.Parse(live,2,data,State.Age(30000,200)).Kind==Kind.Fault,"but it has to confirm after waking up");
         Check(State.Age(90,5000)==90 && State.Age(90,-1)==90 && State.Age(-90,20)==-90,"sleep before the confirmation does not matter");
         Alerts();
+        Icons();
         var legacy=State.Parse(live,2,data.Replace("[0,1,0,1]","[0,0,0,1],\"unassigned\":1,\"limited\":true"));
         Check(legacy.Active && legacy.Limited && legacy.Unassigned==1 && legacy.Covers(Folder+"tool.exe")==true,"unlabelled rules");
         Check(Programs.Problem(legacy,Cover.Inside)==Alert.Unconfirmed,"limited scan warns");
@@ -68,6 +69,17 @@ static class AppTests {
         Check(Programs.Problem(state,Cover.Outside)==Alert.Outside && Programs.Problem(state,Cover.Unknown)==Alert.Unconfirmed,"path alerts");
         Check(Programs.Problem(Sample("paused"),Cover.Unknown)==Alert.Off,"paused alert");
         Check(Programs.Problem(Sample("waiting"),Cover.Inside)==Alert.Blocked,"blocked alert");
+        Check(Programs.Problem(state,Cover.Inside,true)==Alert.Direct && Programs.Problem(state,Cover.Closed,true)==Alert.None &&
+            Programs.Problem(state,Cover.Outside,true)==Alert.Outside && Programs.Problem(Sample("waiting"),Cover.Inside,true)==Alert.Blocked,"direct alert");
+        const string rule="{\"mode\":\"rule\",\"tun\":{\"enable\":true}}";
+        Func<string,string,string,Route> way=(program,host,last)=>Route.Parse(rule,"{\"connections\":[{\"metadata\":{\"process\":\""+program+
+            "\",\"host\":\""+host+"\"},\"chains\":[\""+last+"\",\"Group\"]}]}");
+        Check(way("claude.exe","api.anthropic.com","DIRECT").Direct(1) && !way("claude.exe","api.anthropic.com","DIRECT").Direct(0),"a rule sends Claude out directly");
+        Check(!way("claude.exe","api.anthropic.com","Node").Direct(1) && !way("claude.exe","mirror.example.cn","DIRECT").Direct(1) &&
+            !way("claude.exe","notanthropic.com","DIRECT").Direct(1) && !way("chrome.exe","claude.ai","DIRECT").Direct(1),"normal connections");
+        Check(Route.Parse(rule.Replace("rule","direct"),null).Direct(3) && !Route.Parse(rule,"{\"connections\":null}").Direct(0) &&
+            Route.Parse(rule.Replace("true","false"),null)==null,"modes of Clash");
+        Check(Route.Same(null,null) && !Route.Same(null,Route.Parse(rule,null)) && Route.Same(Route.Parse(rule,null),Route.Parse(rule,null)),"same route");
         Check(State.Parse(live,2,Data,9999).Kind==Kind.Protected,"version 1.1 does not confirm");
         Check(State.Parse(live,2,start+Stamp(Folder)+"\"}").Kind==Kind.Fault,"ranges do not add up");
         Check(!state.SameAs(State.Parse(live,2,data.Replace(Stamp(Folder),Stamp("x")))),"other folders are a change");
@@ -85,7 +97,40 @@ static class AppTests {
         Check(look(1,Alert.Blocked,30)==keep && look(1,Alert.Blocked,35)==close && look(1,Alert.Blocked,40)==close,"Clash off and on again");
         Check(look(1,Alert.Outside,45)==keep && look(1,Alert.Outside,50)==show,"a possible direct connection is never held back");
         Check(look(-1,Alert.None,55)==close && look(1,Alert.Outside,60)==keep && look(1,Alert.Outside,65)==show,"not even repeatedly");
+        var files=new HashSet<RunningFile>();
+        var state=State.Parse(ServiceControllerStatus.Running,2,"{\"version\":\"1.2.0\",\"state\":\"protected\",\"filters\":12,\"repairs\":0,"+
+            "\"apps\":[0,1,0,1],\"changed\":1700000000,\"problem\":\"\",\"persistent\":true,\"interval\":60,\"ranges\":\""+
+            Stamp(Folder)+Stamp(@"\device\harddiskvolume3\apps\antigravity")+"\"}");
+        Check(state.Kind==Kind.Protected && !Invite.Fits(state,files),"nothing open, no offer");
+        files.Add(new RunningFile(Folder+"claude.exe"));
+        Check(Invite.Fits(state,files) && !Invite.Fits(Sample("waiting"),files) && !Invite.Fits(Sample("paused"),files),"offer behind confirmed protection only");
+        files.Add(new RunningFile(@"\device\harddiskvolume3\elsewhere\claude.exe"));
+        Check(!Invite.Fits(state,files),"no offer for an uncovered copy");
+        var opening=new Opening();
+        Func<bool,bool,bool,int> see=(chat,claude,ready)=>opening.Next(new[] { chat,claude,true,true },i=>ready);
+        Check(see(false,true,true)==-1 && see(false,true,true)==-1,"open before the first look");
+        Check(see(false,false,true)==-1 && see(false,true,true)==1 && see(false,true,true)==-1,"opened by the user");
+        Check(see(true,true,false)==-1 && see(true,true,true)==0,"waits for protection");
+        Check(see(false,true,true)==-1 && see(true,true,false)==-1 && see(false,true,true)==-1,"closed again meanwhile");
+        see(true,true,false);
+        for(int i=0;i<12;i++) see(true,true,false);
+        Check(see(true,true,true)==-1,"not much later");
+        Invite.Again();
+        Check(Invite.Due,"first time");
+        Invite.Done();
+        Check(!Invite.Due,"once");
         Check(look(1,Alert.Blocked,600)==keep && look(1,Alert.Blocked,610)==close && look(1,Alert.Blocked,616)==show,"a lasting problem is reported again");
+    }
+    static void Icons() {
+        var good=Sample("protected");
+        Check(Tray.Of(good,Alert.None)==Mood.Good && Tray.Of(good,Alert.Unconfirmed)==Mood.Bad && Tray.Of(good,Alert.Outside)==Mood.Bad && Tray.Of(good,Alert.Direct)==Mood.Bad,"icon follows the applications");
+        Check(Tray.Of(Sample("waiting"),Alert.None)==Mood.Bad && Tray.Of(Sample("paused"),Alert.None)==Mood.Bad &&
+            Tray.Of(new State { Kind=Kind.Starting },Alert.None)==Mood.Wait,"icon follows the service");
+        good.FamilyError=50;
+        Check(!good.FamilyProblem && Tray.Of(good,Alert.None)==Mood.Good,"no package rules before Windows 11 24H2");
+        good.FamilyError=5;
+        Check(good.FamilyProblem && Tray.Of(good,Alert.None)==Mood.Bad,"rejected package rules");
+        foreach(Mood mood in Enum.GetValues(typeof(Mood))) using(var icon=Tray.Draw(mood,16)) Check(icon.Width==16,"icon size");
     }
     static void Logic() {
         var live=ServiceControllerStatus.Running;
@@ -136,7 +181,27 @@ static class AppTests {
         var info=Registrar.Parse("{\"country\":\"SG\",\"city\":\"Singapore\",\"org\":\"AS64512 Example Network\"}");
         Check(info.Country=="SG" && info.Asn=="AS64512" && info.Network=="Example Network","IPinfo");
         Invalid(()=>Registrar.Parse("{\"bogon\":true}"));
-        Check(Updates.Parse("{\"tag_name\": \"v1.2.0\"}")==new Version(1,2,0),"release");
+        var bare=Updates.Parse("{\"tag_name\": \"v1.2.0\"}");
+        Check(bare.Version==new Version(1,2,0) && bare.Hash=="","release without a package");
+        string hash=new string('a',64),listed="{\"tag_name\":\"v1.3.0\",\"assets\":[{\"name\":\"other.exe\",\"size\":9,\"digest\":\"sha256:"+
+            new string('b',64)+"\"},{\"name\":\"AI-Latch.exe\",\"size\":5,\"digest\":\"sha256:"+hash+"\"}]}";
+        var full=Updates.Parse(listed);
+        Check(full.Version==new Version(1,3,0) && full.Size==5 && full.Hash==hash,"release with a package");
+        Check(Updates.Parse(listed.Replace("sha256:"+hash,"sha256:short")).Hash=="","invalid hash");
+        Check(Updates.Parse(listed.Replace("\"size\":5","\"size\":99999999")).Hash=="","oversized package");
+        Check(Updates.Parse(listed.Replace("AI-Latch.exe","Guard.exe")).Hash=="","another file");
+        Invalid(()=>Updates.Parse("not json"));
+        Check(Updates.Storage("https://release-assets.githubusercontent.com/a?b=c%2F").Value=="/a?b=c%2F","storage address");
+        foreach(string wrong in new[] { "","http://release-assets.githubusercontent.com/a","https://example.com/a",
+            "https://a.githubusercontent.com.example.com/a","https://a.githubusercontent.com"+"@example.com/a","https://a.githubusercontent.com/a b" })
+            Invalid(()=>Updates.Storage(wrong));
+        string next;
+        Func<string,Stream> served=text=>new MemoryStream(Encoding.ASCII.GetBytes(text));
+        Check(Encoding.ASCII.GetString(ExitCheck.ReadFile(served("HTTP/1.1 200 OK\r\nA: b\r\n\r\n12345"),5,out next))=="12345" && next=="","package body");
+        Check(ExitCheck.ReadFile(served("HTTP/1.1 302 Found\r\nLocation: https://x/y\r\n\r\n"),5,out next)==null && next=="https://x/y","package moved");
+        foreach(string wrong in new[] { "","HTTP/1.1 200 OK\r\n\r\n1234","HTTP/1.1 200 OK\r\n\r\n123456","HTTP/1.1 404 Not Found\r\n\r\n12345" })
+            Invalid(()=> { string place; ExitCheck.ReadFile(served(wrong),5,out place); });
+        Check(Updates.Hash(served("abc"))=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","hash");
         Invalid(()=>Updates.Parse("{\"tag_name\": \"latest\"}"));
         Invalid(()=>Response("HTTP/1.1 302 Found\r\n\r\n"+Place));
         Invalid(()=>Response("HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n"+Place));

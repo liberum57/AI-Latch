@@ -1,4 +1,4 @@
-// AI-TUN-Guard background service. One small process, driven by Windows events.
+// AI Latch (first named AI-TUN-Guard) background service. One small process, driven by Windows events.
 #include "Filters.h"
 #include "Tunnel.h"
 #include <cstdio>
@@ -8,8 +8,9 @@
 #pragma comment(lib,"Advapi32.lib")
 
 namespace {
-constexpr wchar_t Service[]=L"AITunGuard";
-constexpr wchar_t Title[]=L"AI-TUN-Guard";
+constexpr wchar_t Service[]=L"AILatch";
+constexpr wchar_t Former[]=L"AITunGuard"; // service and folder up to the first builds of 1.2.0
+constexpr wchar_t Title[]=L"AI Latch";
 constexpr char Version[]="1.2.0";
 SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
@@ -18,9 +19,9 @@ volatile LONG rescan=0; // 1: session or power change, 2: release profile handle
 constexpr DWORD RefreshStartup=128;
 
 // Only an explicit manual start setting opts out of persistent filters.
-bool automatic() {
+bool automatic(const wchar_t *name=Service) {
     DWORD mode=0,size=sizeof mode;
-    LONG err=RegGetValueW(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Services\\AITunGuard",
+    LONG err=RegGetValueW(HKEY_LOCAL_MACHINE,(std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\")+name).c_str(),
                           L"Start",RRF_RT_REG_DWORD,nullptr,&mode,&size);
     return err!=ERROR_SUCCESS || mode!=SERVICE_DEMAND_START;
 }
@@ -176,7 +177,7 @@ public:
             const auto change=engine->apply(spans,luid,keep);
             // Anything we had to restore after a settled pass was changed by someone else.
             if(settled && !rescanned && luid==current && report.persistent==keep &&
-               !report.familyError && change.added) ++report.repairs;
+               report.familyError==change.familyError && change.added) ++report.repairs;
             report.persistent=keep;
             current=luid;
             settled=true;
@@ -263,7 +264,7 @@ std::wstring setting(const std::wstring &key,const wchar_t *name) {
                                                      nullptr,value,&size)),"system folder");
     return value;
 }
-std::wstring target() { return setting(Windows,L"ProgramFilesDir")+L"\\AITunGuard\\"; }
+std::wstring target(const wchar_t *name=Service) { return setting(Windows,L"ProgramFilesDir")+L"\\"+name+L"\\"; }
 
 void halt(SC_HANDLE service) {
     SERVICE_STATUS s={};
@@ -326,7 +327,7 @@ void discard(const std::wstring &file) {
     if(DeleteFileW(file.c_str()) || GetLastError()==ERROR_FILE_NOT_FOUND) return;
     wchar_t root[MAX_PATH]={},away[MAX_PATH]={};
     GetSystemWindowsDirectoryW(root,MAX_PATH);
-    if(!GetTempFileNameW((std::wstring(root)+L"\\Temp").c_str(),L"atg",0,away)) return;
+    if(!GetTempFileNameW((std::wstring(root)+L"\\Temp").c_str(),L"ail",0,away)) return;
     if(MoveFileExW(file.c_str(),away,MOVEFILE_REPLACE_EXISTING)) MoveFileExW(away,nullptr,MOVEFILE_DELAY_UNTIL_REBOOT);
 }
 void clear(const std::wstring &dir) {
@@ -344,16 +345,25 @@ void clear(const std::wstring &dir) {
     FindClose(search);
     RemoveDirectoryW(dir.c_str());
 }
+// The rules stay. They belong to our provider key, not to a service.
+void withdraw(SC_HANDLE manager,const wchar_t *name) {
+    Handle service(OpenServiceW(manager,name,SERVICE_ALL_ACCESS));
+    if(service.h) { halt(service); last(DeleteService(service)!=0,"delete service"); }
+}
+void tidy(const wchar_t *name,const wchar_t *link) {
+    RegDeleteKeyExW(HKEY_LOCAL_MACHINE,(std::wstring(Windows)+L"\\Uninstall\\"+name).c_str(),KEY_WOW64_64KEY,0);
+    DeleteFileW((setting(std::wstring(Windows)+L"\\Explorer\\Shell Folders",L"Common Programs")+L"\\"+link+L".lnk").c_str());
+    clear(target(name));
+}
 // Works offline and with a missing or broken service.
 void uninstall() {
     Handle manager(OpenSCManagerW(nullptr,nullptr,SC_MANAGER_ALL_ACCESS));
     last(manager.h!=nullptr,"service manager");
-    Handle service(OpenServiceW(manager,Service,SERVICE_ALL_ACCESS));
-    if(service.h) { halt(service); last(DeleteService(service)!=0,"delete service"); }
+    withdraw(manager,Service);
+    withdraw(manager,Former); // both first, a running one would restore the rules
     filters::Engine().remove();
-    RegDeleteKeyExW(HKEY_LOCAL_MACHINE,(std::wstring(Windows)+L"\\Uninstall\\AITunGuard").c_str(),KEY_WOW64_64KEY,0);
-    DeleteFileW((setting(std::wstring(Windows)+L"\\Explorer\\Shell Folders",L"Common Programs")+L"\\AI-TUN-Guard.lnk").c_str());
-    clear(target());
+    tidy(Service,Title);
+    tidy(Former,L"AI-TUN-Guard");
 }
 
 void paused(const std::wstring &dir) {
@@ -408,13 +418,11 @@ void manage(const std::wstring &command) {
 
 // Also the upgrade and repair path. The filters stay active while files are replaced.
 // A version that cannot protect is withdrawn: the previous one returns, or nothing stays.
+// An installation under the former name hands over: its service stops, the new one takes the
+// same rules, and only a confirmed new service removes the old. No rule is lifted in between.
 void install(bool repair) {
-    const std::wstring dir=target(),exe=dir+L"AITunGuard.exe",previous=exe+L".previous",source=self();
-    wchar_t build[16]={};
-    DWORD size=sizeof build;
-    if(RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",L"CurrentBuildNumber",
-                    RRF_RT_REG_SZ,nullptr,build,&size) || _wtoi(build)<26100)
-        throw filters::Failure("Windows 11 24H2 or later is required",ERROR_OLD_WIN_VERSION);
+    const std::wstring dir=target(),exe=dir+L"AILatch.exe",previous=exe+L".previous",source=self();
+    if(filters::build()<19045) throw filters::Failure("Windows 10 22H2 or later is required",ERROR_OLD_WIN_VERSION);
     Handle manager(OpenSCManagerW(nullptr,nullptr,SC_MANAGER_ALL_ACCESS));
     last(manager.h!=nullptr,"service manager");
     if(!CreateDirectoryW(dir.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) last(false,"create folder");
@@ -424,14 +432,20 @@ void install(bool repair) {
     Handle service(OpenServiceW(manager,Service,SERVICE_ALL_ACCESS));
     const bool fresh=!service.h;
     if(fresh && GetLastError()!=ERROR_SERVICE_DOES_NOT_EXIST) last(false,"open existing service");
-    const bool startAtBoot=fresh || automatic();
+    Handle former(OpenServiceW(manager,Former,SERVICE_ALL_ACCESS));
+    if(!former.h && GetLastError()!=ERROR_SERVICE_DOES_NOT_EXIST) last(false,"open former service");
+    const bool moving=fresh && former.h!=nullptr;
+    const SC_HANDLE known=moving?former.h:service.h; // in charge until now
+    const bool startAtBoot=!known || automatic(moving?Former:Service);
     SERVICE_STATUS before={};
-    if(!fresh) last(QueryServiceStatus(service,&before)!=0,"query before upgrade");
-    const bool stayPaused=!fresh && !repair && before.dwCurrentState==SERVICE_STOPPED &&
-        readReport(dir).find("\"state\":\"paused\"")!=std::string::npos;
+    if(known) last(QueryServiceStatus(known,&before)!=0,"query before upgrade");
+    const bool stayPaused=known && !repair && before.dwCurrentState==SERVICE_STOPPED &&
+        readReport(moving?target(Former):dir).find("\"state\":\"paused\"")!=std::string::npos;
     bool replaced=false,halted=false;
     try {
-        if(!fresh) { halt(service); halted=true; }
+        if(former.h) halt(former); // never two at work
+        if(!fresh) halt(service);
+        halted=true;
         if(_wcsicmp(source.c_str(),exe.c_str())) {
             last(CopyFileW(source.c_str(),(exe+L".new").c_str(),FALSE)!=0,"copy program");
             replaced=MoveFileExW(exe.c_str(),previous.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
@@ -474,10 +488,26 @@ void install(bool repair) {
             if(halted && before.dwCurrentState==SERVICE_RUNNING && !begin(service,dir))
                 throw filters::Failure("rollback: protection not confirmed",ERROR_SERVICE_NOT_ACTIVE);
         }
-        else { if(service.h) CloseServiceHandle(service.h); service.h=nullptr; uninstall(); }
+        else {
+            if(service.h) CloseServiceHandle(service.h);
+            service.h=nullptr;
+            if(!moving) uninstall();
+            else {
+                // Only the new name goes. The rules are still in force and the former service returns.
+                try { withdraw(manager,Service); } catch(const filters::Failure&) {}
+                clear(dir);
+                if(halted && before.dwCurrentState==SERVICE_RUNNING && !begin(former,target(Former)))
+                    throw filters::Failure("rollback: protection not confirmed",ERROR_SERVICE_NOT_ACTIVE);
+            }
+        }
         throw;
     }
     discard(previous);
+    // The new service is confirmed, so a leftover of the former one is no failure. The next
+    // installation removes it. Until then both would keep the same rules.
+    if(former.h) CloseServiceHandle(former.h);
+    former.h=nullptr;
+    try { withdraw(manager,Former); tidy(Former,L"AI-TUN-Guard"); } catch(const filters::Failure&) {}
 }
 // Read only. Counts per application, and whether one given program is covered.
 int plan(int programs,wchar_t **program) {
@@ -505,8 +535,10 @@ int wmain(int argc,wchar_t **argv) {
         if(command==L"plan") return plan(argc-2,argv+2);
         // Serialize administrative operations from different windows. The
         // handle is closed by the OS on process exit, including a crash.
-        HANDLE lock=CreateMutexW(nullptr,TRUE,L"Global\\AITunGuard-Maintenance");
-        if(!lock || GetLastError()==ERROR_ALREADY_EXISTS) throw filters::Failure("maintenance busy",ERROR_BUSY);
+        for(const wchar_t *name:{L"Global\\AILatch-Maintenance",L"Global\\AITunGuard-Maintenance"}) { // the second for programs with the former name
+            HANDLE lock=CreateMutexW(nullptr,TRUE,name);
+            if(!lock || GetLastError()==ERROR_ALREADY_EXISTS) throw filters::Failure("maintenance busy",ERROR_BUSY);
+        }
         if(command==L"install" || command==L"repair") { install(command==L"repair"); puts("Installed."); return 0; }
         if(command==L"pause" || command==L"resume" || command==L"auto-on" || command==L"auto-off") {
             manage(command);
@@ -517,6 +549,6 @@ int wmain(int argc,wchar_t **argv) {
         fprintf(stderr,"Failed: %s (%lu)\n",e.what(),e.code);
         return 1;
     }
-    puts("Usage: AITunGuard.exe install | repair | pause | resume | auto-on | auto-off | uninstall | plan [program ...]");
+    puts("Usage: AILatch.exe install | repair | pause | resume | auto-on | auto-off | uninstall | plan [program ...]");
     return 2;
 }

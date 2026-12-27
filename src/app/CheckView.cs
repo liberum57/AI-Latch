@@ -58,17 +58,26 @@ sealed partial class MainWindow {
         Array.Clear(outdated,0,outdated.Length);
         if(reveal!=null && !reveal.IsDisposed) reveal.Checked=false;
     }
-    // The reminder always opens the status page. It cannot start an online check.
-    internal void OpenHome() {
+    void Front() {
         if(WindowState==FormWindowState.Minimized) WindowState=FormWindowState.Normal;
         Show(); Activate();
-        ShowPage(0);
+    }
+    // An alert opens the status page and starts nothing.
+    internal void OpenHome() { Front(); ShowPage(0); }
+    // The user chose to run a check in the reminder. That was the click.
+    internal void OpenCheck(int index) {
+        Front();
+        if(request==null) target=index;
+        ShowPage(1);
+        Draw();
+        Measure();
     }
     async void Measure() {
         if(request!=null || busy) return;
         adapterCount=ExitCheck.AdapterCount();
         if(adapterCount!=1) { ClearChecks(); Draw(); return; }
         int index=target;
+        Invite.Done(); // no need to offer it any more
         results[index]=null; failures[index]=false;
         ReadLocal();
         int before=network;
@@ -272,9 +281,9 @@ sealed partial class MainWindow {
         Fact(s,2,Lower,1,T("结果","Result"),!done?"—":expired?T("可能已过期","May be out of date"):T("10 分钟内参考","For 10 minutes"),done && expired?Mark.Off:Mark.None);
         Fact(s,2,Lower,2,T("与国内出口","Exit for China"),!home?none:location.SameExit?T("相同，请确认","Same, please check"):T("不同","Different"),
             !have?Mark.None:!home?Mark.Off:location.SameExit?Mark.Warn:Mark.None);
-        Fact(s,2,Lower,3,T("检测范围","Covers"),T("仅 Guard 本次请求","This request only"),Mark.None);
-        s.Text(T("由 Guard 代为访问，桌面软件的实际线路可能不同。切换节点后请重新检测。结果不代表账号安全，也不能证明没有泄露。",
-            "Requested by Guard, apps may take another route. Check again after changing the node. No proof of account safety or against leaks."),
+        Fact(s,2,Lower,3,T("检测范围","Covers"),T("仅本次请求","This request only"),Mark.None);
+        s.Text(T("由 AI Latch 代为访问，桌面软件的实际线路可能不同。切换节点后请重新检测。结果不代表账号安全，也不能证明没有泄露。",
+            "Requested by AI Latch, apps may take another route. Check again after changing the node. No proof of account safety or against leaks."),
             X+6,Lower+66+4*Step,12,t.Faint,false,0,Wide-10);
     }
     const float Gap=14,Upper=314,Pad=18;

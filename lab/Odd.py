@@ -261,7 +261,7 @@ def main():
         case("second VPN gone: protected", protected, "second VPN gone to protected")
         case("second VPN gone: proxy", once, CLIENT, NAME, AI, node, NAME)
 
-        subprocess.run(["sc.exe", "stop", "AITunGuard"], check=True, timeout=20, capture_output=True)
+        subprocess.run(["sc.exe", "stop", "AILatch"], check=True, timeout=20, capture_output=True)
 
         def renew():
             nonlocal proc
@@ -271,7 +271,7 @@ def main():
             until(lambda: shell(f"(Get-NetAdapter -Name {ADAPTER} -ErrorAction SilentlyContinue).Status") == "Up", "adapter", 40)
             time.sleep(3)
         case("Clash restarts while the service is stopped: nothing escapes", lambda: escaped(wire, renew))
-        subprocess.run(["sc.exe", "start", "AITunGuard"], check=True, timeout=20, capture_output=True)
+        subprocess.run(["sc.exe", "start", "AILatch"], check=True, timeout=20, capture_output=True)
         case("service started again: protected", protected, "service start to protected")
         case("service started again: proxy", once, CLIENT, NAME, AI, node, NAME)
         case("ordinary direct access works", online)

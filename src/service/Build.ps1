@@ -1,5 +1,5 @@
 # Static runtime: the installed program needs no redistributable package.
-param([Parameter(Mandatory)][string]$OutDir, [string]$Source = "$PSScriptRoot\Guard.cpp", [string]$Name = 'AITunGuard.exe')
+param([Parameter(Mandatory)][string]$OutDir, [string]$Source = "$PSScriptRoot\Guard.cpp", [string]$Name = 'AILatch.exe')
 $ErrorActionPreference = 'Stop'
 $out = [IO.Directory]::CreateDirectory($OutDir).FullName
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

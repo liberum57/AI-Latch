@@ -48,8 +48,8 @@ def main():
     CLIENT.parent.mkdir(parents=True)
     shutil.copyfile("GuardTestClient.exe", CLIENT)
     app("--install")
-    window = INSTALLED / "AI-TUN-Guard.exe"
-    subprocess.run(["reg", "add", START, "/v", "AI-TUN-Guard", "/d", f'"{window}" --watch', "/f"], check=True, timeout=10)
+    window = INSTALLED / "AI-Latch.exe"
+    subprocess.run(["reg", "add", START, "/v", "AI Latch", "/d", f'"{window}" --watch', "/f"], check=True, timeout=10)
     others = {"window": subprocess.Popen([str(window)]), "reminder": subprocess.Popen([str(window), "--watch"])}
     core = Common.core(secrets.token_hex(24))
     try:
@@ -72,7 +72,7 @@ def main():
         if pid() != first or status().get("state") != "protected":
             raise RuntimeError("The service did not stay up")
         retry(CLIENT)
-        subprocess.run(["reg", "delete", START, "/v", "AI-TUN-Guard", "/f"], check=True, timeout=10)
+        subprocess.run(["reg", "delete", START, "/v", "AI Latch", "/f"], check=True, timeout=10)
         until(lambda: others["reminder"].poll() is not None, "reminder switched off to gone", 15)
     finally:
         for other in others.values():
