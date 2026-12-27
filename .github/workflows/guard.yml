@@ -5,6 +5,13 @@ on:
     branches:
       - main
       - 'feat/**'
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Validation scope
+        type: choice
+        options: [quick, smoke, full, deep]
+        default: quick
   pull_request:
     branches:
       - main
@@ -18,7 +25,9 @@ concurrency:
 
 # Only a failure on main fails the run, because GitHub mails about every failed run.
 # On other branches the run is green even when a job failed: read each job.
-# [build] in the message only builds the package, for a local trial before the tests.
+# [quick] compiles both parts and runs offline checks. [smoke] adds a
+# disposable Windows VM for mode changes. Untagged pushes keep full coverage.
+# [build] only packages a development preview. Never promote it directly.
 jobs:
   guard-tests:
     if: ${{ !contains(github.event.head_commit.message, '[build]') }}
@@ -52,7 +61,7 @@ jobs:
         run: ./tests/test_service.ps1 -OutDir "$env:RUNNER_TEMP\service"
 
   product-lab:
-    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]')
+    if: (inputs.suite == 'full' || inputs.suite == 'deep' || (github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]') && !contains(github.event.head_commit.message, '[quick]') && !contains(github.event.head_commit.message, '[smoke]')))
     # Server 2022 has the older kernel (20348) without package rules, like Windows 10 and Windows 11 before 24H2.
     runs-on: ${{ matrix.system }}
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
@@ -70,7 +79,7 @@ jobs:
         run: ./lab/Run.ps1 -Test Product
 
   network-lab:
-    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]')
+    if: (inputs.suite == 'full' || inputs.suite == 'deep' || (github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]') && !contains(github.event.head_commit.message, '[quick]') && !contains(github.event.head_commit.message, '[smoke]')))
     # Server 2022 has the older kernel (20348) without package rules, like Windows 10 and Windows 11 before 24H2.
     runs-on: ${{ matrix.system }}
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
@@ -86,18 +95,18 @@ jobs:
       - name: Full TUN takeover, names, long connections and network changes
         shell: powershell
         env:
-          GUARD_EXIT_SMOKE: ${{ contains(github.event.head_commit.message, '[exit]') }}
+          GUARD_EXIT_SMOKE: ${{ inputs.suite == 'deep' || contains(github.event.head_commit.message, '[exit]') }}
         run: ./lab/Run.ps1 -Test Network
 
   setup-lab:
-    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]')
+    if: (inputs.suite == 'full' || inputs.suite == 'deep' || (github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]') && !contains(github.event.head_commit.message, '[quick]') && !contains(github.event.head_commit.message, '[smoke]')))
     runs-on: windows-2025
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        from: ['', '1.0.0', '1.1.0', '1.2.0']
+        from: ['', '1.0.0', '1.1.0', '1.2.0', '1.2.1', '1.2.2']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -109,8 +118,21 @@ jobs:
           GUARD_UPGRADE_FROM: ${{ matrix.from }}
         run: ./lab/Run.ps1 -Test Setup
 
+  smoke:
+    if: inputs.suite == 'smoke' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[smoke]') && !contains(github.event.head_commit.message, '[build]'))
+    runs-on: windows-2025
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Direct, Global and rule enforcement
+        shell: powershell
+        run: ./lab/Run.ps1 -Test Modes
+
   stress-lab:
-    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]')
+    if: (inputs.suite == 'full' || inputs.suite == 'deep' || (github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]') && !contains(github.event.head_commit.message, '[quick]') && !contains(github.event.head_commit.message, '[smoke]')))
     runs-on: windows-2025
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     timeout-minutes: 25
@@ -127,7 +149,7 @@ jobs:
         run: ./lab/Run.ps1 -Test ${{ matrix.test }}
 
   real-lab:
-    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]') && contains(github.event.head_commit.message, '[real]')
+    if: inputs.suite == 'deep' || (github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]') && contains(github.event.head_commit.message, '[real]'))
     runs-on: windows-2025
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     timeout-minutes: 20
@@ -160,7 +182,7 @@ jobs:
           if-no-files-found: error
 
   soak:
-    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]') && contains(github.event.head_commit.message, '[soak]')
+    if: inputs.suite == 'deep' || (github.event_name == 'push' && !contains(github.event.head_commit.message, '[build]') && contains(github.event.head_commit.message, '[soak]'))
     runs-on: windows-2025
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     timeout-minutes: 50

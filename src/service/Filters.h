@@ -128,8 +128,9 @@ class Engine {
     // Fence: everything except the tunnel adapter and loopback. Path repeats it for the
     // real next hop, because "local interface" only means the owner of the source
     // address: the core enables forwarding on its adapter, which can then send elsewhere.
-    enum Kind { Fence, Path };
-    struct Rule { GUID layer; const catalog::Span *span; const wchar_t *family; Kind kind; };
+    // Port: a local proxy port of the core. Closed only while the core itself uses no node.
+    enum Kind { Fence, Path, Port };
+    struct Rule { GUID layer; const catalog::Span *span; const wchar_t *family; Kind kind; UINT16 port; };
 
     struct Transaction {
         HANDLE engine;
@@ -188,10 +189,15 @@ private:
         if(rule.family) package.emplace(rule.family).set(c[n++]);
         else image.emplace(*rule.span).set(c[n++]);
         c[n].fieldKey=FWPM_CONDITION_FLAGS;
-        c[n].matchType=FWP_MATCH_FLAGS_NONE_SET;
+        c[n].matchType=rule.kind==Port?FWP_MATCH_FLAGS_ANY_SET:FWP_MATCH_FLAGS_NONE_SET;
         c[n].conditionValue.type=FWP_UINT32;
         c[n++].conditionValue.uint32=FWP_CONDITION_FLAG_IS_LOOPBACK;
-        if(luid) {
+        if(rule.kind==Port) {
+            c[n].fieldKey=FWPM_CONDITION_IP_REMOTE_PORT;
+            c[n].matchType=FWP_MATCH_EQUAL;
+            c[n].conditionValue.type=FWP_UINT16;
+            c[n++].conditionValue.uint16=rule.port;
+        } else if(luid) {
             c[n].fieldKey=rule.kind==Path?FWPM_CONDITION_IP_NEXTHOP_INTERFACE:FWPM_CONDITION_IP_LOCAL_INTERFACE;
             c[n].matchType=FWP_MATCH_NOT_EQUAL;
             c[n].conditionValue.type=FWP_UINT64;
@@ -293,14 +299,15 @@ public:
         return out;
     }
 private:
-    Change sync(const std::vector<catalog::Span> &spans,UINT64 luid,bool persistent,DWORD &familyError) {
+    Change sync(const std::vector<catalog::Span> &spans,UINT64 luid,const std::vector<UINT16> &ports,bool persistent,DWORD &familyError) {
         std::map<GUID,Rule,Less> wanted;
         const auto add=[&](const std::wstring &target,const catalog::Span *span,const wchar_t *family) {
             for(int i=0;i<4;++i) {
                 std::wstring base=std::to_wstring(i)+L"|"+target+L"|";
                 if(!persistent) base+=L"manual|";
-                wanted[identity(base+std::to_wstring(luid))]={layers()[i],span,family,Fence};
-                if(i<2 && luid) wanted[identity(base+L"path "+std::to_wstring(luid))]={layers()[i],span,family,Path};
+                wanted[identity(base+std::to_wstring(luid))]={layers()[i],span,family,Fence,0};
+                if(i<2 && luid) wanted[identity(base+L"path "+std::to_wstring(luid))]={layers()[i],span,family,Path,0};
+                if(i<2) for(const UINT16 port:ports) wanted[identity(base+L"port "+std::to_wstring(port))]={layers()[i],span,family,Port,port};
             }
         };
         for(const auto &span:spans) add(std::to_wstring(span.app)+L"|"+span.low,&span,nullptr);
@@ -334,12 +341,12 @@ public:
     // A rejected first package installation must not prevent the directory rules.
     // Abort the whole transaction before retrying. Never withdraw working package
     // rules on a later failure. The next service pass retries the full set.
-    Change apply(const std::vector<catalog::Span> &spans,UINT64 luid,bool persistent) {
+    Change apply(const std::vector<catalog::Span> &spans,UINT64 luid,const std::vector<UINT16> &ports,bool persistent) {
         static const DWORD unsupported=static_cast<DWORD>(build()<26100?ERROR_NOT_SUPPORTED:ERROR_SUCCESS);
         DWORD familyError=unsupported;
-        try { return sync(spans,luid,persistent,familyError); }
+        try { return sync(spans,luid,ports,persistent,familyError); }
         catch(const Failure &) { if(familyError==unsupported) throw; }
-        return sync(spans,luid,persistent,familyError);
+        return sync(spans,luid,ports,persistent,familyError);
     }
     // Explicit pause or uninstall only. Everything carries our provider key.
     void remove() {

@@ -18,7 +18,7 @@ from Common import ADAPTER, Wire, case, denied, drain, expect, rules, upstreams,
 from Core import ROOT, prepare, switch
 from Network import configure
 import Plain
-from Product import APP, CLIENT, CONTROL, INSTALLED, guard, pid, reachable, retry, status, until
+from Product import APP, CLIENT, CONTROL, INSTALLED, closed, guard, pid, reachable, retry, status, until
 
 GROUP, AWAY = "🚀 节点选择", "直连 / Direct"
 ntdll = ctypes.WinDLL("ntdll")
@@ -137,46 +137,57 @@ def main():
         case("Global, group with a node", state, "protected", "global with a node", observed=True, direct=False)
         case("Global, group with a node: proxy", retry, CLIENT)
         choose(token, AWAY)
-        case("Global, group that ends direct", state, "protected", "global group to reported", observed=True, direct=True)
-        case("Global, group that ends direct: around the adapter refused", denied, wire, CLIENT, "tcp-bound")
+        case("Global, group that ends direct", state, "waiting", "global group to offline", observed=True, direct=True)
+        case("Global, group that ends direct: offline", denied, wire, CLIENT)
         configure(token, "PUT", "/proxies/" + "%E7%9B%B4%E8%BF%9E%20%2F%20Direct", {"name": "LabNode"})
         case("the same group with a node", state, "protected", "group back to a node", observed=True, direct=False)
         case("the same group with a node: proxy", retry, CLIENT)
 
         switch(token, "direct")
-        case("Direct", state, "protected", "direct to reported", observed=True, direct=True)
-        case("Direct: local port open", reachable, CLIENT, 38650)
-        case("Direct: around the adapter refused", denied, wire, CLIENT, "tcp-bound")
+        case("Direct", state, "waiting", "direct to offline", direct=True)
+        configure(token, "PATCH", "/configs", {"mixed-port": 39650})
+        case("the proxy port moves while Direct", until, lambda: subprocess.run(
+            [str(CLIENT), "reach", "39650"], timeout=10).returncode == 1, "moved port closed", 15)
+        case("the moved port is open for others", reachable, CONTROL, 39650)
+        configure(token, "PATCH", "/configs", {"mixed-port": 38650})
+        case("the port moves back", until, lambda: subprocess.run(
+            [str(CLIENT), "reach", "38650"], timeout=10).returncode == 1, "port closed again", 15)
 
-        for _ in range(3):
-            old = pid()
-            subprocess.run(["taskkill", "/F", "/PID", str(old)], timeout=10, capture_output=True)
-            until(lambda: pid() not in (0, old) and status().get("direct") is True, "service back in Direct", 40)
-        case("Direct, service killed 3 times: around the adapter refused", denied, wire, CLIENT, "tcp-bound")
+        def service_dies():
+            for _ in range(3):
+                old = pid()
+                subprocess.run(["taskkill", "/F", "/PID", str(old)], timeout=10, capture_output=True)
+                until(lambda: pid() not in (0, old) and status().get("direct") is True, "service back in Direct", 40)
+        quiet("Direct, service killed 3 times", wire, service_dies)
+        case("Direct, service back: local port closed", closed, CLIENT, 38650)
         guard("pause")
         case("Direct, paused: no rules", lambda: expect(rules(), 0))
         guard("resume")
-        case("Direct, resumed", state, "protected", "resume in Direct", direct=True)
+        case("Direct, resumed", state, "waiting", "resume in Direct", direct=True)
+        case("Direct, resumed: offline", denied, wire, CLIENT)
 
-        frozen(core, True)
-        try:
-            case("Direct, core frozen: no longer claimed", state, "protected", "frozen core unverified", observed=False, direct=False)
-        finally:
-            frozen(core, False)
-        case("Direct, core answers again", state, "protected", "thaw in Direct", direct=True, observed=True)
+        def freeze():
+            frozen(core, True)
+            try:
+                state("waiting", "frozen core unverified", 20, direct=True, observed=False)
+                time.sleep(8)
+                expect(status().get("direct"), True)
+            finally:
+                frozen(core, False)
+        quiet("Direct, core frozen", wire, freeze)
+        case("Direct, core answers again", state, "waiting", "thaw in Direct", direct=True, observed=True)
 
         configure(token, "PATCH", "/configs", {"tun": {"enable": False}})
-        case("Direct, Tun Mode off", state, "waiting", "adapter gone")
-        case("Direct, Tun Mode off: offline", denied, wire, CLIENT)
+        time.sleep(6)
+        case("Direct, Tun Mode off: local port closed", closed, CLIENT, 38650)
         configure(token, "PATCH", "/configs", {"tun": {"enable": True}})
-        case("Direct, Tun Mode on again", state, "protected", "adapter back", 40, direct=True)
 
         def dies():
             nonlocal core
             core.kill()
             core.wait(timeout=10)
-            state("waiting", "core gone")
             time.sleep(6)
+            expect(status().get("direct"), True)
             core = start(token)
             state("protected", "core back in rule mode", 40, observed=True, direct=False)
         quiet("Direct, core killed and back in rule mode", wire, dies)

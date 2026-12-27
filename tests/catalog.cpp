@@ -54,33 +54,35 @@ static void search() {
     const std::string aside=R"({"mode":"direct","mixed-port":7999,"tun":{"enable":false}})";
     clash::Core core;
     const Pipe stuck(L"a-mihomo-stuck",""),garbage(L"b-mihomo-garbage","{not json"),other(L"c-mihomo-other",aside);
-    core.refresh();
-    expect(!core.way.observed && !core.way.direct,"a core without an adapter has no say");
+    core.refresh(true);
+    expect(!core.way.observed && !core.way.direct,"a core without an adapter has no say beside one");
+    core.refresh(false);
+    expect(!core.way.observed && core.way.direct && core.way.ports==std::vector<UINT16>{7999},"a direct core without an adapter");
     {
         const Pipe pipe(L"d-mihomo-lab",rule);
         const auto begin=GetTickCount64();
-        core.refresh();
-        expect(core.way.observed && !core.way.direct,"found beside pipes that hang or lie");
+        core.refresh(true);
+        expect(core.way.observed && !core.way.direct && core.way.ports.empty(),"found beside pipes that hang or lie");
         expect(GetTickCount64()-begin<1000,"the search has a limit");
-        core.refresh();
+        core.refresh(true);
         expect(core.way.observed,"asked again by name");
     }
-    core.refresh();
-    core.refresh();
+    core.refresh(true);
+    core.refresh(true);
     expect(!core.way.observed && !core.way.direct,"the other core does not take over from a silent one");
 }
 static void silence() {
     const std::string rule=R"({"mode":"rule","tun":{"enable":true}})",direct=R"({"mode":"direct","mixed-port":7890,"tun":{"enable":true}})";
     clash::Core core;
-    { const Pipe pipe(L"mihomo-lab",rule); core.refresh(); }
+    { const Pipe pipe(L"mihomo-lab",rule); core.refresh(true); }
     expect(core.way.observed,"observed");
-    expect(!core.refresh() && core.way.observed,"one silent moment alarms nobody");
-    expect(core.refresh() && !core.way.observed && !core.way.direct,"a second one is reported");
-    { const Pipe pipe(L"mihomo-lab",direct); expect(core.refresh() && core.way.observed && core.way.direct,"back in direct mode"); }
-    expect(!core.refresh() && core.way.direct,"one silent moment in direct mode");
-    expect(core.refresh() && !core.way.observed && !core.way.direct,"an old answer is not repeated for long");
-    { const Pipe pipe(L"mihomo-lab",rule); expect(core.refresh() && core.way.observed && !core.way.direct,"back in rule mode"); }
-    expect(core.refresh(true) && !core.way.observed,"no patience after the adapter changed");
+    expect(!core.refresh(true) && core.way.observed,"one silent moment alarms nobody");
+    expect(core.refresh(true) && !core.way.observed && !core.way.direct,"a second one is reported");
+    { const Pipe pipe(L"mihomo-lab",direct); expect(core.refresh(true) && core.way.observed && core.way.direct,"back in direct mode"); }
+    for(int i=0;i<4;++i) core.refresh(true);
+    expect(!core.way.observed && core.way.direct && core.way.ports.size()==1,"silence never lifts a direct decision");
+    { const Pipe pipe(L"mihomo-lab",rule); expect(core.refresh(true) && core.way.observed && !core.way.direct,"only an answer lifts it"); }
+    expect(core.refresh(true,true) && !core.way.observed,"no patience after the adapter changed");
 }
 int wmain() {
     using namespace catalog;
@@ -123,9 +125,24 @@ int wmain() {
     const auto now=[&](const char *is) { mode=rule; mode.replace(mode.find("\"rule\""),6,std::string("\"")+is+"\""); };
     clash::Way way;
     bool adapter=false;
-    expect(clash::read(answer,way,adapter) && adapter && !way.direct,"rule mode");
+    expect(clash::read(answer,way,adapter) && adapter && !way.direct && way.ports.empty(),"rule mode");
+    std::string rows=R"({"connections":[{"metadata":{"host":"API.ANTHROPIC.COM.","process":"Claude.exe"},"chains":["DIRECT","Group"]}]})";
+    const auto snapshot=[&](const std::string &path)->std::string { return path=="/connections"?rows:answer(path); };
+    expect(clash::read(snapshot,way,adapter,true) && way.direct && way.rule && way.inspected && way.ports.size()==2,"rule trip");
+    expect(clash::read(snapshot,way,adapter,true,true,true) && way.rule,"still direct on acknowledgement");
+    rows=R"({"connections":[{"metadata":{"process":"chrome.exe","host":"chatgpt.com"},"chains":["DIRECT"]},{"metadata":{"process":"Codex.exe","host":"notopenai.com"},"chains":["DIRECT"]},{"metadata":{"process":"Claude.exe","host":"claude.ai"},"chains":["Node"]}]})";
+    expect(clash::read(snapshot,way,adapter,true,true) && way.rule && way.inspected,"quiet does not release the latch");
+    expect(clash::read(snapshot,way,adapter,true,true,true) && !way.direct && way.inspected,"explicit release");
+    rows="{";
+    expect(clash::read(snapshot,way,adapter,true,true,true) && way.rule && !way.inspected,"invalid snapshot cannot release");
+    rows=R"({"connections":[{"metadata":{"processPath":"C:\\AI\\codex.exe","sniffHost":"chatgpt.com"},"chains":["DIRECT"]}]})";
+    expect(clash::read(snapshot,way,adapter,true) && way.rule,"sniffed host and path fallback");
+    expect(clash::service(Gemini,L"gemini.google.com") && clash::service(Antigravity,L"cloudcode-pa.googleapis.com") &&
+           !clash::service(Claude,L"chatgpt.com"),"domains belong to the application");
+    now("global");
+    expect(clash::read(snapshot,way,adapter,true,true,true) && way.rule,"global cannot reset a rule incident");
     now("direct");
-    expect(clash::read(answer,way,adapter) && way.direct,"direct mode");
+    expect(clash::read(answer,way,adapter) && way.direct && way.ports==std::vector<UINT16>{7890,7891},"direct mode and its ports");
     now("global");
     expect(clash::read(answer,way,adapter) && way.direct,"global mode that ends in a direct exit");
     second=R"({"name":"Group A","type":"Trojan"})";
@@ -136,8 +153,8 @@ int wmain() {
     expect(!clash::read(answer,way,adapter),"no core");
 
     mode=R"({"tun": { "device":"lab","enable" : true }, "mode" : "direct", "port":7890,"mixed-port":7890})";
-    expect(clash::read(answer,way,adapter) && adapter && way.observed && way.direct,"JSON order");
-    for(const char *invalid:{"{",R"({"mode":"other","tun":{"enable":true}})",R"({"mode":"direct"})"}) {
+    expect(clash::read(answer,way,adapter) && adapter && way.observed && way.direct && way.ports.size()==1,"JSON order and port deduplication");
+    for(const char *invalid:{"{",R"({"mode":"other","tun":{"enable":true}})",R"({"mode":"direct","port":65536,"tun":{"enable":true}})"}) {
         mode=invalid;
         expect(!clash::read(answer,way,adapter) && way.direct,"invalid answer retains the last decision");
     }

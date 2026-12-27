@@ -19,9 +19,10 @@ try {
     & "$PSScriptRoot\..\src\service\Build.ps1" -OutDir $work -Source "$PSScriptRoot\Broken.cpp" -Name 'Broken.exe'
     & "$PSScriptRoot\..\src\app\Build.ps1" -OutDir $work -Service AILatch.exe
     if ($Test -eq 'Setup') { & "$PSScriptRoot\..\src\app\Build.ps1" -OutDir "$work\broken" -Service Broken.exe }
-    if ($env:GUARD_UPGRADE_FROM -in @('1.1.0','1.2.0')) {
-        $oldRef = if ($env:GUARD_UPGRADE_FROM -eq '1.2.0') { 'ddb9cba' } else { '38fc08b' }
-        $oldService = if ($env:GUARD_UPGRADE_FROM -eq '1.2.0') { 'AILatch.exe' } else { 'AITunGuard.exe' }
+    $earlier = @{ '1.1.0' = '38fc08b'; '1.2.0' = 'ddb9cba'; '1.2.1' = 'bbcc665'; '1.2.2' = 'e70cec9' }
+    if ($env:GUARD_UPGRADE_FROM -and $earlier.ContainsKey($env:GUARD_UPGRADE_FROM)) {
+        $oldRef = $earlier[$env:GUARD_UPGRADE_FROM]
+        $oldService = if ($env:GUARD_UPGRADE_FROM -eq '1.1.0') { 'AITunGuard.exe' } else { 'AILatch.exe' }
         & git -C "$PSScriptRoot\.." archive --format=zip -o "$work\earlier.zip" $oldRef src
         if ($LASTEXITCODE) { throw 'Earlier source is missing' }
         Expand-Archive "$work\earlier.zip" "$work\old"

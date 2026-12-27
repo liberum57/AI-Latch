@@ -2,6 +2,7 @@
 #include "Filters.h"
 #include "Tunnel.h"
 #include "Clash.h"
+#include "History.h"
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -12,12 +13,36 @@ namespace {
 constexpr wchar_t Service[]=L"AILatch";
 constexpr wchar_t Former[]=L"AITunGuard"; // service and folder up to the first builds of 1.2.0
 constexpr wchar_t Title[]=L"AI Latch";
-constexpr char Version[]="1.2.2";
+constexpr char Version[]="1.3.0";
 SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;
 volatile LONG rescan=0; // 1: session or power change, 2: release profile handles on logoff
-constexpr DWORD RefreshStartup=128,PrepareImage=129;
+constexpr DWORD RefreshStartup=128,PrepareImage=129,ConfirmRules=130,HistoryChanged=131;
+volatile LONG acknowledge=0,events=0;
+// Keep the decision, never the evidence. A restart cannot turn loss of
+// the controller into permission to route a previously blocked application.
+struct Decision {
+    UINT16 flags=0,ports[3]={};
+    void load(clash::Way &way) {
+        DWORD size=sizeof *this;
+        LONG result=RegGetValueW(HKEY_LOCAL_MACHINE,history::Key,L"DirectBlock",RRF_RT_REG_BINARY,nullptr,this,&size);
+        if(result==ERROR_FILE_NOT_FOUND) return;
+        if(result || size!=sizeof *this || flags>2) { way.direct=way.rule=true; return; }
+        way.direct=flags!=0;
+        way.rule=flags==2;
+        for(auto p:ports) if(p) way.ports.push_back(p);
+    }
+    bool remember(const clash::Way &way) {
+        Decision next;
+        next.flags=way.rule?2:way.direct?1:0;
+        for(size_t i=0;i<way.ports.size() && i<3;++i) next.ports[i]=way.ports[i];
+        if(flags==next.flags && std::equal(ports,ports+3,next.ports)) return true;
+        if(RegSetKeyValueW(HKEY_LOCAL_MACHINE,history::Key,L"DirectBlock",REG_BINARY,&next,sizeof next)) return false;
+        *this=next;
+        return true;
+    }
+};
 volatile LONG requested=0;
 // This volatile key is below the administrator-controlled service. One serialized
 // maintenance command, no installed path list, and no persistent request file.
@@ -81,8 +106,8 @@ struct Report {
     std::string ranges; // stamps of the active ranges, 16 digits each
 };
 constexpr int Interval=60; // seconds between two confirmations
-constexpr DWORD ModeCheck=1000,ProcessCheck=5000;
-void WINAPI networkChanged(void*,MIB_IPINTERFACE_ROW*,MIB_NOTIFICATION_TYPE) { SetEvent(wake); }
+constexpr DWORD ModeCheck=250,ProcessCheck=2000;
+void WINAPI networkChanged(void*,MIB_IPINTERFACE_ROW*,MIB_NOTIFICATION_TYPE) { InterlockedOr(&events,8); SetEvent(wake); }
 bool touch(const std::wstring &file) {
     HANDLE h=CreateFileW(file.c_str(),FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                          nullptr,OPEN_EXISTING,0,nullptr);
@@ -114,13 +139,14 @@ bool publish(const Report &r,const std::wstring &dir=folder(self())) {
     int n=snprintf(head,sizeof head,
         "{\"version\":\"%s\",\"state\":\"%s\",\"filters\":%d,\"repairs\":%d,"
         "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"problem\":\"%s\",\"persistent\":%s,"
-        "\"interval\":%d,\"unassigned\":%d,\"limited\":%s,\"families\":%s,\"familyError\":%lu,\"direct\":%s,"
+        "\"interval\":%d,\"unassigned\":%d,\"limited\":%s,\"families\":%s,\"familyError\":%lu,\"direct\":%s,\"ports\":%d,\"ruleBlock\":%s,\"inspected\":%s,"
         "\"observed\":%s,\"incomplete\":%s,\"watching\":%s,\"watchError\":%lu,\"ranges\":\"",
         Version,r.state.c_str(),r.filters,r.repairs,r.spans[0],r.spans[1],r.spans[2],r.spans[3],
         r.changed,r.problem.c_str(),r.persistent?"true":"false",Interval,
         r.spans[catalog::Unassigned],r.limited?"true":"false",
         active && !r.familyError?families.c_str():"[]",r.familyError,
-        active && r.way.direct?"true":"false",
+        active && r.way.direct?"true":"false",active?static_cast<int>(r.way.ports.size()):0,
+        active && r.way.rule?"true":"false",r.way.inspected?"true":"false",
         r.way.observed?"true":"false",r.incomplete?"true":"false",r.watching?"true":"false",r.watchError);
     if(n<=0 || n>=static_cast<int>(sizeof head)) return false;
     const std::string body=std::string(head,static_cast<size_t>(n))+r.ranges+"\"}\n";
@@ -145,7 +171,15 @@ class Worker {
     catalog::InstallWatch installs;
     std::vector<catalog::Span> spans;
     clash::Core core;
-    UINT64 current=0,adapter=0; // the adapter the rules allow, and the one that is there
+    Decision saved;
+    history::Log log{folder(self())};
+    void record(bool paths=false,bool moved=false) {
+        const char *label=report.state=="waiting" && report.way.direct?
+            (report.way.rule?"rule-block":"direct-block"):report.state.c_str();
+        log.update(label,report.filters,report.repairs,report.way.observed,report.watching,report.incomplete,
+                   paths,moved,InterlockedExchange(&events,0));
+    }
+    UINT64 current=0,adapter=0; // the adapter that may be used, and the one that is there
     ULONGLONG nextScan=0,nextInstall=0,nextGlance=0,nextProcess=0,nextSubscribe=0;
     bool settled=false,told=false,grown=false;
     HANDLE changes[filters::Engine::Layers]={},network=nullptr;
@@ -181,9 +215,10 @@ class Worker {
     bool glance(bool adapterChanged=false) {
         const auto now=GetTickCount64();
         bool changed=false;
-        if(adapterChanged || now>=nextGlance) {
-            changed=core.refresh(adapterChanged);
-            nextGlance=now+(adapterChanged?500:core.way.observed?ModeCheck:ProcessCheck);
+        const bool confirm=InterlockedExchange(&acknowledge,0)!=0;
+        if(adapterChanged || confirm || now>=nextGlance) {
+            changed=core.refresh(adapter!=0,adapterChanged,confirm && adapter!=0);
+            nextGlance=GetTickCount64()+(adapterChanged || core.way.observed?ModeCheck:ProcessCheck);
         }
         if(!spans.empty() && now>=nextProcess) {
             nextProcess=now+ProcessCheck;
@@ -204,6 +239,7 @@ class Worker {
         }
     }
 public:
+    Worker() { saved.load(core.way); }
     ~Worker() { if(network) CancelMibChangeNotify2(network); }
     // Use the existing service thread. Registry bursts have a separate cooldown so
     // a change to the tunnel, a stop request or rule repair can always interrupt it.
@@ -229,6 +265,7 @@ public:
     // One idempotent pass. Rules that are already right stay, so open connections survive.
     void pass() {
         Request request;
+        bool paths=false,adapterMoved=false;
         try {
             if(!engine) { engine.reset(new filters::Engine); nextSubscribe=0; }
             subscribe(GetTickCount64());
@@ -267,19 +304,24 @@ public:
             rescanned|=grown;
             grown=false;
             if(rescanned) tally();
-            // Direct mode is reported, not blocked: the way through the adapter stays open.
-            const bool keep=automatic();
-            const auto change=engine->apply(spans,there,keep);
+            const UINT64 luid=core.way.direct?0:there;
+            const bool keep=automatic(),same=core.way==report.way;
+            // Close even if persistence failed. Never report a healthy pass in that case.
+            const bool stored=!core.way.direct || saved.remember(core.way);
+            const auto change=engine->apply(spans,luid,core.way.ports,keep);
+            if(!stored || !saved.remember(core.way)) throw filters::Failure("save block state",ERROR_WRITE_FAULT);
+            paths=rescanned;
+            adapterMoved=moved;
             // Anything we had to restore after a settled pass was changed by someone else.
-            if(settled && !rescanned && there==current && report.persistent==keep &&
+            if(settled && !rescanned && same && luid==current && report.persistent==keep &&
                report.familyError==change.familyError && change.added) ++report.repairs;
             report.persistent=keep;
             report.way=core.way;
-            current=there;
+            current=luid;
             settled=true;
             report.filters=change.total;
             report.familyError=change.familyError;
-            std::string state=there?"protected":"waiting";
+            std::string state=luid?"protected":"waiting";
             if(state!=report.state) { report.state=state; report.changed=static_cast<long long>(time(nullptr)); }
             report.problem.clear();
         } catch(const filters::Failure &e) {
@@ -292,11 +334,12 @@ public:
             report.problem=std::string(e.what())+" "+std::to_string(e.code);
         }
         told=publish(report);
+        record(paths,adapterMoved);
         if(request.result==ERROR_IO_PENDING) request.result=healthy()?ERROR_SUCCESS:ERROR_GEN_FAILURE;
     }
     bool healthy() const { return told && report.problem.empty(); }
     // A report must never outlive the process it describes.
-    void mark(const char *state) { report.state=state; report.changed=static_cast<long long>(time(nullptr)); publish(report); }
+    void mark(const char *state) { report.state=state; report.changed=static_cast<long long>(time(nullptr)); publish(report); record(); }
 };
 
 void report(DWORD state,DWORD error=NO_ERROR) {
@@ -311,11 +354,19 @@ void report(DWORD state,DWORD error=NO_ERROR) {
 }
 DWORD WINAPI control(DWORD code,DWORD eventType,void*,void*) {
     if(code==SERVICE_CONTROL_STOP || code==SERVICE_CONTROL_SHUTDOWN) InterlockedExchange(&stopping,1);
+    else if(code==ConfirmRules) InterlockedExchange(&acknowledge,1);
+    else if(code==HistoryChanged) InterlockedOr(&events,32);
     else if(code==PrepareImage) InterlockedExchange(&requested,1);
     else if(code==SERVICE_CONTROL_INTERROGATE) return NO_ERROR;
     else if(code==SERVICE_CONTROL_SESSIONCHANGE && eventType==WTS_SESSION_LOGOFF) InterlockedExchange(&rescan,2);
     else if(code==SERVICE_CONTROL_POWEREVENT || code==SERVICE_CONTROL_SESSIONCHANGE) InterlockedCompareExchange(&rescan,1,0);
     else if(code!=RefreshStartup && code!=SERVICE_CONTROL_TIMECHANGE) return ERROR_CALL_NOT_IMPLEMENTED;
+    if(code==SERVICE_CONTROL_POWEREVENT) {
+        if(eventType==PBT_APMSUSPEND) InterlockedOr(&events,1);
+        if(eventType==PBT_APMRESUMEAUTOMATIC || eventType==PBT_APMRESUMESUSPEND) InterlockedOr(&events,2);
+    }
+    if(code==SERVICE_CONTROL_SESSIONCHANGE) InterlockedOr(&events,4);
+    if(code==SERVICE_CONTROL_TIMECHANGE) InterlockedOr(&events,16);
     SetEvent(wake);
     return NO_ERROR;
 }
@@ -484,7 +535,22 @@ void manage(const std::wstring &command) {
     const bool running=s.dwCurrentState==SERVICE_RUNNING;
     if(!running && s.dwCurrentState!=SERVICE_STOPPED)
         throw filters::Failure("service is changing state",ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
-    if(command==L"pause") {
+    if(command==L"record-on" || command==L"record-off") {
+        const DWORD value=command==L"record-on"?1:0;
+        filters::require(RegSetKeyValueW(HKEY_LOCAL_MACHINE,history::Key,L"LocalHistory",REG_DWORD,&value,sizeof value),"history");
+        if(running) ControlService(service,HistoryChanged,&s);
+    } else if(command==L"recheck") {
+        if(!running || readReport(dir).find("\"ruleBlock\":true")==std::string::npos)
+            throw filters::Failure("no rule block to acknowledge",ERROR_INVALID_STATE);
+        last(ControlService(service,ConfirmRules,&s)!=0,"confirm corrected rules");
+        for(int i=0;i<40;++i) {
+            Sleep(100);
+            const auto body=readReport(dir);
+            if(body.find("\"ruleBlock\":false")!=std::string::npos &&
+               body.find("\"state\":\"protected\"")!=std::string::npos) return;
+        }
+        throw filters::Failure("check Rule mode and direct connections",ERROR_RETRY);
+    } else if(command==L"pause") {
         halt(service);
         try {
             filters::Engine().remove();
@@ -675,7 +741,8 @@ int wmain(int argc,wchar_t **argv) {
         }
         if(command==L"prepare" && argc==3) { prepare(argv[2]); puts("File covered."); return 0; }
         if(command==L"install" || command==L"repair") { install(command==L"repair"); puts("Installed."); return 0; }
-        if(command==L"pause" || command==L"resume" || command==L"auto-on" || command==L"auto-off") {
+        if(command==L"recheck" || command==L"record-on" || command==L"record-off" ||
+           command==L"pause" || command==L"resume" || command==L"auto-on" || command==L"auto-off") {
             manage(command);
             return 0;
         }
@@ -684,6 +751,6 @@ int wmain(int argc,wchar_t **argv) {
         fprintf(stderr,"Failed: %s (%lu)\n",e.what(),e.code);
         return 1;
     }
-    puts("Usage: AILatch.exe install | repair | pause | resume | auto-on | auto-off | uninstall | prepare <program> | plan [program ...]");
+    puts("Usage: AILatch.exe install | repair | pause | resume | auto-on | auto-off | recheck | record-on | record-off | uninstall | prepare <program> | plan [program ...]");
     return 2;
 }
