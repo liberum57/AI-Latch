@@ -115,7 +115,7 @@ int wmain() {
     const auto kept=merge(partial,many,limited,start);
     expect(limited && kept.size()==66 && find(kept,locked.low+L"app.exe")==Claude &&
            find(kept,partial[0].low+L"new.exe")==Gemini,"many missing paths do not hide a new one");
-    for(const auto &rule:many) expect(find(kept,rule.low+L"app.exe")==Claude,"no old path silently dropped");
+    for(const auto &entry:many) expect(find(kept,entry.low+L"app.exe")==Claude,"no old path silently dropped");
     expect(merge(partial,{locked},limited,deadline).size()==2 && !limited,"normal scan resumes");
     expect(stamp(L"ab")==0x089c4407b545986aull,"stamp");
     bool early=false;

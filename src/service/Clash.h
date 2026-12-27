@@ -155,12 +155,20 @@ public:
         now.observed=false;
         bool adapter=false;
         const std::wstring previous=known;
-        if(!known.empty() && ask(known,other,adapter,end) && adapter) now=other;
+        const bool answered=!known.empty() && ask(known,other,adapter,end);
+        if(answered && adapter) now=other;
         else {
             known.clear();
+            // With TUN disabled, a Direct core may still expose a local proxy.
+            // Keep its port block unless a TUN owner answers authoritatively.
+            if(answered && other.direct) { now=other; now.observed=false; }
             for(const auto &name:pipes()) {
                 if(name==previous || GetTickCount64()>=end) continue;
-                if(!ask(name,other,adapter,end) || !adapter) continue;
+                if(!ask(name,other,adapter,end)) continue;
+                if(!adapter) {
+                    if(other.direct && !now.direct) { now=other; now.observed=false; }
+                    continue;
+                }
                 now=other;
                 known=name;
                 break;
