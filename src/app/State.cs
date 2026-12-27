@@ -18,7 +18,7 @@ class State {
     public int[] Apps=new int[4];
     public DateTime Changed;
     public bool Running,Limited,Modern;
-    public bool Direct; // Clash sends everything out directly, so the service keeps the applications offline
+    public bool Direct; // Clash sends everything out without a node. Reported, not blocked
     public bool? Observed; // null for a previous service
     public bool Incomplete,NotificationsMissing;
     public bool Degraded { get { return Incomplete || NotificationsMissing || Kind==Kind.Protected && Observed==false; } }
@@ -153,8 +153,8 @@ class State {
                     s.NotificationsMissing=!(bool)d["watching"];
                 }
                 if(d.TryGetValue("direct",out direct)) s.Direct=(bool)direct;
-                int closed=d.TryGetValue("ports",out ports)?(int)ports:0; // local ports of Clash, closed meanwhile
-                if(closed<0 || closed>3 || !s.Direct && closed>0 || s.Direct && s.Kind==Kind.Protected) throw new InvalidDataException();
+                int closed=d.TryGetValue("ports",out ports)?(int)ports:0; // only version 1.2.1 closed local ports of Clash
+                if(closed<0 || closed>3 || !s.Direct && closed>0) throw new InvalidDataException();
                 if(d.TryGetValue("unassigned",out extra)) s.Unassigned=(int)extra;
                 if(d.TryGetValue("limited",out limited)) s.Limited=(bool)limited;
                 if(s.Unassigned<0) throw new InvalidDataException();

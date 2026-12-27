@@ -136,33 +136,31 @@ static class Programs {
 
 // Is a problem worth an interruption? It has to last for two looks, so waking up or a short
 // change stays quiet. While traffic is cut or merely unconfirmed, one reminder in ten minutes is
-// enough, also when a rule of Clash sends single connections out directly, which come and go.
-// A program outside the protected folders is always reported.
+// enough. A direct connection by Clash is told at first sight, because nothing blocks it. When a
+// rule sends out single connections, which come and go, that is once in ten minutes. When Clash
+// sends out everything, it is every time. A program outside the protected folders is always reported.
 sealed class Incident {
     public enum Step { Keep, Close, Show }
     static readonly TimeSpan Quiet=TimeSpan.FromMinutes(10);
     readonly DateTime[] until=new DateTime[6]; // by Alert
     int shown=-1,seen=-1;
     Alert last,next;
-    Route prior;
-    public Step Next(int index,Alert problem,DateTime now,Route sample=null) {
-        // A previously cached observation does not confirm a second sighting.
-        if(problem==Alert.Direct && sample!=null && Object.ReferenceEquals(prior,sample)) return Step.Keep;
-        prior=problem==Alert.Direct?sample:null;
+    bool whole; // the reminder shown was about all connections
+    public Step Next(int index,Alert problem,DateTime now,bool all=false) {
         if(problem==Alert.None) {
             bool open=last!=Alert.None;
             shown=seen=-1; last=next=Alert.None;
             return open?Step.Close:Step.Keep;
         }
-        if(index==shown && problem==last) { seen=-1; next=Alert.None; return Step.Keep; }
-        if(index!=seen || problem!=next) { seen=index; next=problem; return Step.Keep; }
-        if(problem==Alert.Blocked || problem==Alert.Unconfirmed || problem==Alert.Direct) {
+        if(problem==last && (all?whole:index==shown)) { seen=-1; next=Alert.None; return Step.Keep; }
+        if(problem!=Alert.Direct && (index!=seen || problem!=next)) { seen=index; next=problem; return Step.Keep; }
+        if(problem==Alert.Blocked || problem==Alert.Unconfirmed || problem==Alert.Direct && !all) {
             var left=until[(int)problem]-now;
             // Not marked as shown: if it lasts longer than the quiet time, it is reported then.
             if(left>TimeSpan.Zero && left<=Quiet) { shown=-1; last=Alert.None; return Step.Close; }
             until[(int)problem]=now+Quiet;
         }
-        shown=index; last=problem;
+        shown=index; last=problem; whole=all;
         return Step.Show;
     }
 }
@@ -223,9 +221,7 @@ static class Tray {
         if(mood==Mood.Wait) return zh?"正在检查":"Checking";
         if(state.Active && problem==Alert.Outside) return zh?"需要处理，有应用不在保护范围":"Needs attention, app not covered";
         if(state.Active && problem==Alert.Direct) return zh?"需要处理，Clash 正在直连":"Needs attention, Clash is direct";
-        if(state.Kind==Kind.Waiting && state.Direct && state.Observed==false) return zh?"已断网，等待确认模式":"Offline, waiting for mode confirmation";
         if(state.Kind==Kind.Protected && state.Observed==false) return zh?"规则已就绪，出口未核实":"Rules ready, routing unverified";
-        if(state.Kind==Kind.Waiting && state.Direct) return zh?"AI 已断网，Clash 正在直连":"AI apps offline, Clash is direct";
         if(state.Kind==Kind.Waiting) return zh?"AI 已断网，Clash 未就绪":"AI apps offline, Clash not ready";
         if(state.Active) return zh?"需要处理，请打开查看":"Needs attention, open to see why";
         return state.Kind==Kind.Fault || state.Kind==Kind.Stopped?zh?"需要处理":"Needs attention":zh?"保护未开启":"Protection is off";
@@ -253,12 +249,13 @@ static class Tray {
 }
 
 sealed class Watcher : IDisposable {
-    readonly Timer timer=new Timer { Interval=5000 };
+    readonly Timer timer=new Timer { Interval=1000 };
     readonly Func<State> state;
     readonly Action open;
     readonly Action<int> check;
     public event Action<State,Alert> Seen;
-    bool scanning,disposed;
+    bool scanning,disposed,direct;
+    int turn;
     readonly Incident incident=new Incident();
     readonly Opening opening=new Opening();
     Reminder reminder;
@@ -270,18 +267,24 @@ sealed class Watcher : IDisposable {
     }
     async void Tick() {
         if(scanning || disposed) return;
+        // The report of the service is read every second, the applications every five. Once Clash
+        // turns direct they are looked at right away, and more often while it lasts.
+        var report=state();
+        bool all=report.Kind==Kind.Protected && report.Direct;
+        if(all==direct && ++turn<(all?2:5)) return;
+        turn=0; direct=all;
         scanning=true;
         try {
             bool[] windows=null;
             Route route=null;
-            var report=state();
             var files=await Task.Run(()=> {
                 if(Invite.Due) windows=new bool[Programs.Count];
                 var now=Programs.Files(windows);
-                if(report.Kind==Kind.Protected && now!=null && Array.Exists(now,x=>x.Count>0)) route=Route.Read();
+                if(!all && report.Kind==Kind.Protected && now!=null && Array.Exists(now,x=>x.Count>0)) route=Route.Read();
                 return now;
             });
             if(disposed) return;
+            all|=route!=null && route.All;
             if(files==null) {
                 if(Seen!=null) Seen(report,Alert.Unconfirmed);
                 incident.Next(-1,Alert.None,DateTime.UtcNow);
@@ -291,14 +294,14 @@ sealed class Watcher : IDisposable {
             Alert problem=Alert.None;
             for(int i=0;i<files.Length;i++) {
                 if(files[i].Count==0) continue;
-                var next=Programs.Problem(report,Programs.Coverage(report,files[i]),route!=null && route.Direct(i));
+                var next=Programs.Problem(report,Programs.Coverage(report,files[i]),all || route!=null && route.Direct(i));
                 if(next==Alert.None && report.Kind==Kind.Protected && report.Observed.HasValue && route==null)
                     next=Alert.Unconfirmed;
                 if((int)next>(int)problem) { index=i; problem=next; }
             }
             // Direct mode is worth a red icon even before an application is opened.
-            if(Seen!=null) Seen(report,problem==Alert.None && report.Kind==Kind.Protected && route!=null && route.All?Alert.Direct:problem);
-            var step=incident.Next(index,problem,DateTime.UtcNow,route);
+            if(Seen!=null) Seen(report,problem==Alert.None && all?Alert.Direct:problem);
+            var step=incident.Next(index,problem,DateTime.UtcNow,problem==Alert.Direct && all);
             int first=windows==null?-1:opening.Next(windows,i=>step==Incident.Step.Keep && problem==Alert.None &&
                 reminder==null && Invite.Fits(report,files[i]));
             if(step==Incident.Step.Keep) {
@@ -356,17 +359,17 @@ sealed class Reminder : Form, IZoom {
             about=zh?"程序从保护范围外启动，可能直接联网。请先退出该应用，再检查安装位置。":
                 "This copy may connect directly. Close it and check its installation folder.";
         } else if(problem==Alert.Direct) {
-            title=zh?name+" 需要处理":name+" needs attention";
-            about=zh?"Clash 正在让它直接联网。请先暂停使用，在 Clash 切回 Rule（规则）模式或检查分流规则。":
-                "Clash sends it out directly. Pause use, switch Clash back to Rule mode or check its rules.";
+            title=zh?name+" 正在直连":name+" connects directly";
+            about=zh?"Clash 没有经过节点，AI Latch 不会拦截。请先暂停使用，切回 Rule（规则）模式或检查分流规则。":
+                "Clash uses no node and AI Latch does not block this. Pause use, switch back to Rule mode or check its rules.";
         } else if(problem==Alert.Unconfirmed) {
             title=zh?name+" 需要处理":name+" needs attention";
             about=zh?"暂时无法核实保护，请先暂停使用该应用，在 AI Latch 中查看状态。":
                 "Protection could not be confirmed. Pause use of this app and check AI Latch.";
         } else if(problem==Alert.Blocked) {
             title=zh?name+" 已断网":name+" is offline";
-            about=zh?"Clash 的虚拟网卡没有就绪，或 Clash 正在直连。请检查虚拟网卡模式和代理模式。":
-                "The Clash adapter is not ready, or Clash is direct. Check Tun Mode and the proxy mode.";
+            about=zh?"未找到唯一可用的 Clash 虚拟网卡，请检查虚拟网卡模式。":
+                "AI Latch needs one active Clash adapter. Check Tun Mode.";
         } else {
             title=zh?name+" 的保护未开启":name+" has no protection";
             about=zh?"应用可能直接联网。请先退出它，开启保护后再使用。":"It may connect directly. Close the app until protection is on.";
@@ -503,6 +506,7 @@ sealed class Background : ApplicationContext {
         timer.Start();
     }
     // Like a reminder, a change has to last for two looks, so waking up does not flicker.
+    // Only a direct connection shows at once.
     void Paint(State state,Alert problem) {
         var mood=Tray.Of(state,problem);
         // The service needs a moment after sign-in. Say nothing yet, but not for longer than a minute.
@@ -511,7 +515,7 @@ sealed class Background : ApplicationContext {
         string text=MainWindow.Product+": "+Tray.Word(state,problem,MainWindow.Chinese());
         bool now=Tray.Bright;
         if(text==shown && now==bright) { next=""; return; }
-        if(shown!="" && text!=shown && text!=next) { next=text; return; }
+        if(shown!="" && text!=shown && text!=next && problem!=Alert.Direct) { next=text; return; }
         shown=text; next=""; bright=now;
         var old=tray.Icon;
         tray.Icon=Tray.Draw(mood,SystemInformation.SmallIconSize.Width,bright);

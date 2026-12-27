@@ -12,7 +12,7 @@ namespace {
 constexpr wchar_t Service[]=L"AILatch";
 constexpr wchar_t Former[]=L"AITunGuard"; // service and folder up to the first builds of 1.2.0
 constexpr wchar_t Title[]=L"AI Latch";
-constexpr char Version[]="1.2.1";
+constexpr char Version[]="1.2.2";
 SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;
@@ -81,7 +81,7 @@ struct Report {
     std::string ranges; // stamps of the active ranges, 16 digits each
 };
 constexpr int Interval=60; // seconds between two confirmations
-constexpr DWORD ModeCheck=2000,ProcessCheck=5000;
+constexpr DWORD ModeCheck=1000,ProcessCheck=5000;
 void WINAPI networkChanged(void*,MIB_IPINTERFACE_ROW*,MIB_NOTIFICATION_TYPE) { SetEvent(wake); }
 bool touch(const std::wstring &file) {
     HANDLE h=CreateFileW(file.c_str(),FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
@@ -114,13 +114,13 @@ bool publish(const Report &r,const std::wstring &dir=folder(self())) {
     int n=snprintf(head,sizeof head,
         "{\"version\":\"%s\",\"state\":\"%s\",\"filters\":%d,\"repairs\":%d,"
         "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"problem\":\"%s\",\"persistent\":%s,"
-        "\"interval\":%d,\"unassigned\":%d,\"limited\":%s,\"families\":%s,\"familyError\":%lu,\"direct\":%s,\"ports\":%d,"
+        "\"interval\":%d,\"unassigned\":%d,\"limited\":%s,\"families\":%s,\"familyError\":%lu,\"direct\":%s,"
         "\"observed\":%s,\"incomplete\":%s,\"watching\":%s,\"watchError\":%lu,\"ranges\":\"",
         Version,r.state.c_str(),r.filters,r.repairs,r.spans[0],r.spans[1],r.spans[2],r.spans[3],
         r.changed,r.problem.c_str(),r.persistent?"true":"false",Interval,
         r.spans[catalog::Unassigned],r.limited?"true":"false",
         active && !r.familyError?families.c_str():"[]",r.familyError,
-        active && r.way.direct?"true":"false",active?static_cast<int>(r.way.ports.size()):0,
+        active && r.way.direct?"true":"false",
         r.way.observed?"true":"false",r.incomplete?"true":"false",r.watching?"true":"false",r.watchError);
     if(n<=0 || n>=static_cast<int>(sizeof head)) return false;
     const std::string body=std::string(head,static_cast<size_t>(n))+r.ranges+"\"}\n";
@@ -145,7 +145,7 @@ class Worker {
     catalog::InstallWatch installs;
     std::vector<catalog::Span> spans;
     clash::Core core;
-    UINT64 current=0,adapter=0; // the adapter that may be used, and the one that is there
+    UINT64 current=0,adapter=0; // the adapter the rules allow, and the one that is there
     ULONGLONG nextScan=0,nextInstall=0,nextGlance=0,nextProcess=0,nextSubscribe=0;
     bool settled=false,told=false,grown=false;
     HANDLE changes[filters::Engine::Layers]={},network=nullptr;
@@ -182,7 +182,7 @@ class Worker {
         const auto now=GetTickCount64();
         bool changed=false;
         if(adapterChanged || now>=nextGlance) {
-            changed=core.refresh(adapter!=0,adapterChanged);
+            changed=core.refresh(adapterChanged);
             nextGlance=now+(adapterChanged?500:core.way.observed?ModeCheck:ProcessCheck);
         }
         if(!spans.empty() && now>=nextProcess) {
@@ -267,19 +267,19 @@ public:
             rescanned|=grown;
             grown=false;
             if(rescanned) tally();
-            const UINT64 luid=core.way.direct?0:there;
-            const bool keep=automatic(),same=core.way==report.way;
-            const auto change=engine->apply(spans,luid,core.way.ports,keep);
+            // Direct mode is reported, not blocked: the way through the adapter stays open.
+            const bool keep=automatic();
+            const auto change=engine->apply(spans,there,keep);
             // Anything we had to restore after a settled pass was changed by someone else.
-            if(settled && !rescanned && same && luid==current && report.persistent==keep &&
+            if(settled && !rescanned && there==current && report.persistent==keep &&
                report.familyError==change.familyError && change.added) ++report.repairs;
             report.persistent=keep;
             report.way=core.way;
-            current=luid;
+            current=there;
             settled=true;
             report.filters=change.total;
             report.familyError=change.familyError;
-            std::string state=luid?"protected":"waiting";
+            std::string state=there?"protected":"waiting";
             if(state!=report.state) { report.state=state; report.changed=static_cast<long long>(time(nullptr)); }
             report.problem.clear();
         } catch(const filters::Failure &e) {

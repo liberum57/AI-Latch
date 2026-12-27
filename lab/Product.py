@@ -70,12 +70,6 @@ def reachable(exe, port):
     subprocess.run([str(exe), "reach", str(port)], check=True, timeout=10)
 
 
-def closed(exe, port):
-    done = subprocess.run([str(exe), "reach", str(port)], timeout=10)
-    if done.returncode != 1:  # refused by Windows, not merely unanswered
-        raise RuntimeError(f"Local port not closed: {done.returncode}")
-
-
 def prepared(wire):
     image = ROOT / "Portable" / "codex.exe"
     image.parent.mkdir()
@@ -107,37 +101,13 @@ def unlisted(wire):
         proc.wait(timeout=5)
 
 
-def transition(token, wire):
-    """Measure the polling window separately from enforcement after commit."""
-    import threading
-    stop = threading.Event()
-    observations = []
-
-    def probe():
-        while not stop.is_set():
-            started = time.monotonic()
-            result = subprocess.run([str(CLIENT), "reach", "38650"], timeout=6).returncode
-            observations.append((started, result))
-            stop.wait(0.08)
-
-    thread = threading.Thread(target=probe)
-    thread.start()
-    try:
-        until(lambda: any(code == 0 for _, code in observations), "pre-switch control", 8)
-        before = time.monotonic()
-        packets = wire.count
-        switch(token, "direct")
-        until(lambda: status().get("direct") is True, "direct mode to offline", 10)
-        committed = time.monotonic()
-        time.sleep(1)
-    finally:
-        stop.set()
-        thread.join()
-    after = [c for t, c in observations if t >= committed]
-    last = max((t - before for t, c in observations if c == 0 and t >= before), default=0)
-    print(f"TRANSITION confirmation {committed-before:.3f}s last local success {last:.3f}s probes after {len(after)}")
-    expect(bool(after) and all(c == 1 for c in after), True)
-    expect(wire.count, packets)
+def transition(token):
+    """From the switch until the service reports it. Nothing is blocked because of the mode."""
+    before, count = time.monotonic(), rules()
+    switch(token, "direct")
+    until(lambda: status().get("direct") is True, "direct mode to reported", 10)
+    print(f"TRANSITION reported {time.monotonic()-before:.3f}s")
+    expect((status().get("state"), rules()), ("protected", count))
 
 
 def sample(label):
@@ -335,19 +305,21 @@ def main():
         case("proxy running, IPv6 route around it: only the ordinary program leaves", refused_v6)
 
         case("core response verified", until, lambda: status().get("observed") is True, "core observation", 12)
-        case("Direct transition measured from before the switch", transition, token, wire)
-        case("Direct mode: application offline", denied, wire, CLIENT)
-        case("Direct mode: local proxy port closed", closed, CLIENT, 38650)
+        case("Direct mode: reported, rules unchanged", transition, token)
+        case("Direct mode: around the adapter still refused", denied, wire, CLIENT, "tcp-bound")
+        case("Direct mode: local proxy port open", reachable, CLIENT, 38650)
+        case("Direct mode: Clash sends the application out", wire.expect, CLIENT, True)
         case("Direct mode: ordinary program unaffected", reachable, CONTROL, 38650)
         case("Direct mode: application loopback works", subprocess.run, [str(CLIENT), "pass"], check=True, timeout=15)
         switch(token, "rule")
-        case("rule mode noticed", until, lambda: status().get("state") == "protected", "rule mode to protected", 15)
+        case("rule mode noticed", until, lambda: status().get("direct") is False, "rule mode to reported", 15)
+        time.sleep(8)  # the core repeats its own direct attempts for a while
         case("rule mode again", retry, CLIENT)
         case("local proxy port open again", reachable, CLIENT, 38650)
         switch(token, "global")  # its group starts with DIRECT
-        case("Global mode without a node noticed", until, lambda: status().get("direct") is True, "global direct to offline", 15)
+        case("Global mode without a node noticed", until, lambda: status().get("direct") is True, "global direct to reported", 15)
         switch(token, "rule")
-        case("rule mode after Global", until, lambda: status().get("state") == "protected", "global to protected", 15)
+        case("rule mode after Global", until, lambda: status().get("direct") is False, "global to rule", 15)
         case("a copy from an unknown place is covered", unlisted, wire)
 
         sample("protected idle")

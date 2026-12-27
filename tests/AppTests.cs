@@ -53,8 +53,10 @@ static class AppTests {
         Check(State.Parse(live,2,identity.Replace("protected","waiting").Replace("\"filters\":30","\"filters\":20")).Kind==Kind.Waiting,"package rules without tunnel");
         string halted=identity.Replace("protected","waiting").Replace("\"filters\":30","\"filters\":40").Replace("\"familyError\"","\"direct\":true,\"ports\":2,\"familyError\"");
         var direct=State.Parse(live,2,halted);
-        Check(direct.Kind==Kind.Waiting && direct.Direct,"offline because Clash is direct");
-        Check(Tray.Word(direct,Alert.None,false).Contains("direct"),"the icon says why");
+        Check(direct.Kind==Kind.Waiting && direct.Direct,"report of version 1.2.1");
+        var open=State.Parse(live,2,identity.Replace("\"familyError\"","\"direct\":true,\"familyError\""));
+        Check(open.Kind==Kind.Protected && open.Direct && !open.SameAs(both),"direct is reported while the rules stay");
+        Check(Tray.Word(open,Alert.Direct,false).Contains("direct") && Tray.Of(open,Alert.Direct)==Mood.Bad,"the icon says why");
         Check(State.Parse(live,2,halted.Replace("true,\"ports\"","false,\"ports\"")).Kind==Kind.Fault,"closed ports need a reason");
         const string clean="{\"status\":\"ok\",\"192.0.2.7\":{\"network\":{\"type\":\"Residential\"},\"detections\":{\"proxy\":false,\"vpn\":true,\"compromised\":false,\"scraper\":false,\"tor\":false,\"hosting\":false},\"attack_history\":null}}";
         var known=Registrar.Judge(clean,"192.0.2.7");
@@ -103,9 +105,12 @@ static class AppTests {
         Check(!directSample.CanCache && way("claude.exe","api.anthropic.com","Node").CanCache,"only normal answers cached");
         var eventLog=new Incident();
         var time=DateTime.UtcNow;
-        Check(eventLog.Next(1,Alert.Direct,time,directSample)==Incident.Step.Keep &&
-            eventLog.Next(1,Alert.Direct,time.AddSeconds(5),directSample)==Incident.Step.Keep &&
-            eventLog.Next(1,Alert.Direct,time.AddSeconds(10),way("claude.exe","api.anthropic.com","DIRECT"))==Incident.Step.Show,"independent evidence");
+        Func<Alert,double,bool,Incident.Step> tell=(problem,seconds,all)=>eventLog.Next(problem==Alert.None?-1:1,problem,time.AddSeconds(seconds),all);
+        Check(tell(Alert.Direct,0,false)==Incident.Step.Show && tell(Alert.Direct,5,false)==Incident.Step.Keep,"a direct rule is told at first sight");
+        Check(tell(Alert.None,10,false)==Incident.Step.Close && tell(Alert.Direct,15,false)==Incident.Step.Close,"but not again and again");
+        Check(tell(Alert.Direct,20,true)==Incident.Step.Show && tell(Alert.Direct,22,true)==Incident.Step.Keep &&
+            eventLog.Next(0,Alert.Direct,time.AddSeconds(24),true)==Incident.Step.Keep,"direct mode is told at once, for all applications together");
+        Check(tell(Alert.None,30,false)==Incident.Step.Close && tell(Alert.Direct,31,true)==Incident.Step.Show,"and again after every switch");
         Check(Route.Parse(rule,"{}")==null && Route.Parse(rule.Replace("rule","unknown"),null)==null,"missing route details");
         Pipes();
         Check(Route.Same(null,null) && !Route.Same(null,Route.Parse(rule,null)) && Route.Same(Route.Parse(rule,null),Route.Parse(rule,null)),"same route");

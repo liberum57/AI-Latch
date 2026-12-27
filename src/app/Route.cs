@@ -106,7 +106,7 @@ sealed class Route {
                 if(last!=null && last.CanCache && !missed) { missed=true; return last; }
             }
             last=found;
-            until=found!=null && found.CanCache?now+9000:0;
+            until=found!=null && found.CanCache?now+4000:0;
             return found;
         }
     }

@@ -14,7 +14,7 @@ using Timer=System.Windows.Forms.Timer;
 
 [assembly: AssemblyTitle(MainWindow.Product)]
 [assembly: AssemblyProduct(MainWindow.Product)]
-[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 // The frame shared by all pages: navigation, state, theme and administrator actions.
@@ -221,10 +221,13 @@ sealed partial class MainWindow : Form, IZoom {
     // Without the adapter nothing gets through, also in the moment before the service reports it.
     bool Cut { get { return state.Kind==Kind.Waiting || state.Kind==Kind.Protected && adapterCount==0; } }
     int Straight { get { // the first application that Clash sends out directly, or -1
-        if(state.Kind!=Kind.Protected || Cut || route==null) return -1;
-        for(int i=0;i<coverage.Length;i++) if(route.Direct(i) && (route.All || coverage[i]!=Cover.Closed)) return i;
+        if(state.Kind!=Kind.Protected || Cut) return -1;
+        if(AllDirect) return 0;
+        for(int i=0;i<coverage.Length;i++) if(Sent(i) && coverage[i]!=Cover.Closed) return i;
         return -1;
     } }
+    bool AllDirect { get { return state.Direct || route!=null && route.All; } }
+    bool Sent(int index) { return AllDirect || route!=null && route.Direct(index); }
     bool Fine { get { return !busy && state.Kind==Kind.Protected && !Checking && !Cut && !Uncertain && Exposed<0 && Straight<0; } }
     bool Idle { get { return running!=null && Array.TrueForAll(coverage,x=>x==Cover.Closed); } }
     // Stands alone in a table, and with a full stop in a text.
@@ -237,8 +240,6 @@ sealed partial class MainWindow : Form, IZoom {
         if(!adapterCount.HasValue) return T("暂时无法读取网卡状态","Adapter status unavailable");
         if(adapterCount>1) return T("检测到多块 Clash 虚拟网卡，请只保留一块开启","Multiple Clash adapters. Keep only one active");
         if(adapterCount==0) return T("请打开 Clash 的 Tun Mode（虚拟网卡模式）","Turn on Tun Mode in Clash");
-        if(state.Direct && state.Observed==false) return T("未确认已退出直连，暂时保持断网","Waiting for Clash to confirm a non-direct mode");
-        if(state.Direct) return T("Clash 正在直连，请切回 Rule（规则）模式","Clash is direct. Switch it back to Rule mode");
         return T("正在等待服务确认网卡状态","Waiting for the service to confirm the adapter");
     }
     // Which applications run, and whether Clash is there. Nothing is kept.

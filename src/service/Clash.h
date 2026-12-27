@@ -1,6 +1,6 @@
 // Asks the proxy core whether it still uses a node. The rules end at its adapter, so only the
-// core knows. Asked over its local pipe: no network, no password, read only. The answer can
-// close the way out, never open it. A core without such a pipe is treated as before.
+// core knows. Asked over its local pipe: no network, no password, read only. The answer is
+// reported so that the user is told at once. It never changes a rule.
 #pragma once
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -17,8 +17,7 @@ namespace clash {
 struct Way {
     bool observed=false;       // fresh evidence from the active core
     bool direct=false;         // everything leaves without a node
-    std::vector<UINT16> ports; // the local proxy ports, which lead the same way. Only while direct
-    bool operator==(const Way &o) const { return observed==o.observed && direct==o.direct && ports==o.ports; }
+    bool operator==(const Way &o) const { return observed==o.observed && direct==o.direct; }
 };
 
 inline std::string escape(const std::string &name) {
@@ -71,14 +70,6 @@ template<class Ask> bool read(Ask ask,Way &way,bool &adapter) {
                 break;
             }
         } else if(!now.direct && mode!=L"rule") return false;
-        if(now.direct) for(const wchar_t *key:{L"port",L"socks-port",L"mixed-port"}) {
-            if(!settings.HasKey(key)) continue;
-            const double port=settings.GetNamedNumber(key);
-            if(!(port>=0 && port<=65535) || port!=static_cast<UINT16>(port)) return false;
-            if(port!=0) now.ports.push_back(static_cast<UINT16>(port));
-        }
-        std::sort(now.ports.begin(),now.ports.end());
-        now.ports.erase(std::unique(now.ports.begin(),now.ports.end()),now.ports.end());
         way=now;
         return true;
     } catch(const winrt::hresult_error &) { return false; }
@@ -148,41 +139,29 @@ public:
         return out;
     }
     Way way;
-    // Losing a pipe is not evidence that the core stopped using Direct.
-    // Only a fresh answer from the TUN owner can lift a previous Direct decision.
-    // Every pipe has its own share of the time, so one that hangs cannot hide the others.
-    // present: a tunnel is up. Then a core without one has no say, however it is set itself.
-    bool refresh(bool present,bool adapterChanged=false) {
+    // Only a core that runs the adapter itself has a say. Every pipe has its own share of the
+    // time, so one that hangs cannot hide the others.
+    bool refresh(bool adapterChanged=false) {
         const ULONGLONG begin=GetTickCount64(),end=begin+800;
-        Way now=way,other;
-        now.observed=false;
+        Way now,other;
         bool adapter=false;
         const std::wstring previous=known;
-        const bool answered=!known.empty() && ask(known,other,adapter,begin+500);
-        bool heard=answered;
-        if(answered && adapter) now=other;
+        bool heard=!known.empty() && ask(known,other,adapter,begin+500) && adapter;
+        if(heard) now=other;
         else {
             known.clear();
-            // With TUN disabled, a Direct core may still expose a local proxy.
-            // Keep its port block unless a TUN owner answers authoritatively.
-            if(answered && other.direct) { now=other; now.observed=false; }
             for(const auto &name:pipes()) {
                 if(name==previous || GetTickCount64()>=end) continue;
-                if(!ask(name,other,adapter,std::min(end,GetTickCount64()+250))) continue;
-                heard|=adapter || !present;
-                if(!adapter) {
-                    if(!present && other.direct && !now.direct) { now=other; now.observed=false; }
-                    continue;
-                }
+                if(!ask(name,other,adapter,std::min(end,GetTickCount64()+250)) || !adapter) continue;
                 now=other;
                 known=name;
+                heard=true;
                 break;
             }
         }
-        // A core that is busy for a moment is asked again before anyone is alarmed. This
-        // concerns the report only: the decision itself stays as it was in either case.
+        // A core that is busy for a moment is asked again before anyone is alarmed.
         if(heard || adapterChanged) missed=false;
-        else if(way.observed && !missed) { missed=true; now.observed=true; }
+        else if(way.observed && !missed) { missed=true; now=way; }
         const bool changed=!(now==way);
         way=now;
         return changed;

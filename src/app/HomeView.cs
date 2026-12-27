@@ -40,7 +40,6 @@ sealed partial class MainWindow {
         var t=Look.Now;
         bool cut=Cut,fault=state.Kind==Kind.Fault || state.Kind==Kind.Stopped,on=state.Kind==Kind.Protected && !cut;
         int exposed=Exposed,straight=Straight;
-        bool halted=cut && state.Direct && adapterCount==1; // Clash works, but without a node
         string title,about;
         if(Checking) {
             title=T("正在检查…","Checking…");
@@ -52,8 +51,8 @@ sealed partial class MainWindow {
                     Called(exposed)+" may connect directly. Close the app and check its installation folder.");
         } else if(straight>=0) {
             title=T("需要处理","Needs attention");
-            about=route.All?T("Clash 处于 Direct（直连）模式，AI 应用会直接联网。\n请在 Clash 切回 Rule（规则）模式。",
-                    "Clash is in Direct mode, so AI apps connect directly. Switch Clash back to Rule mode."):
+            about=AllDirect?T("Clash 正在直连，AI 应用会直接联网。\n请在 Clash 切回 Rule（规则）模式。",
+                    "Clash uses no node, so AI apps connect directly. Switch Clash back to Rule mode."):
                 T(Called(straight)+" 的连接被 Clash 规则直接发出。\n请先暂停使用，再检查 Clash 的分流规则。",
                     "A Clash rule sends "+Called(straight)+" out directly. Pause use and check the rules in Clash.");
         } else if(Uncertain) {
@@ -78,9 +77,7 @@ sealed partial class MainWindow {
                 T("已核对运行中的应用。Clash 断开时，受保护应用将停止联网。","Running apps checked. Protected apps go offline if Clash stops.");
         } else if(cut) {
             title=T("AI 已断网","AI apps are offline");
-            about=halted && state.Observed==false?T("上次确认 Clash 正在直连。等待重新确认期间，AI 应用保持断网。","Clash was last seen in Direct mode. Apps stay offline pending confirmation."):
-                halted?T("Clash 正在直连，已让 AI 应用停网。\n在 Clash 切回 Rule（规则）模式后，几秒内自动恢复。","Clash sends everything out directly, so AI apps are kept offline. Switch Clash back to Rule mode and they return within seconds."):
-                T("没有可用的 Clash 虚拟网卡，AI 应用不会改走直连。\n","No usable Clash adapter, so nothing connects directly. ")+AdapterHint(true);
+            about=T("没有可用的 Clash 虚拟网卡，AI 应用不会改走直连。\n","No usable Clash adapter, so nothing connects directly. ")+AdapterHint(true);
         } else if(fault) {
             title=T("需要处理","Needs attention");
             about=T("暂时无法确认保护是否有效，请先不要使用 AI 应用。\n点击修复即可重新检查，不需要联网。",
@@ -125,8 +122,8 @@ sealed partial class MainWindow {
         bool settled=state.Active || Checking || !Installed;
         s.Text(!Installed?T("AI Latch 未安装","Not installed"):settled?Product:Off?T("AI Latch 未开启","AI Latch is off"):T("AI Latch 需要处理","Check AI Latch"),b,y+42,12.5f,
             settled?t.Muted:t.Red,!settled,1,160);
-        bool quiet=clash && !warned && !halted || !scanComplete;
-        s.Text(warned || halted && scanComplete?T("Clash 正在直连","Clash is direct"):quiet?"Clash":!adapterCount.HasValue?T("网卡状态未知","Adapter unknown"):adapterCount>1?T("多块虚拟网卡","Multiple adapters"):
+        bool quiet=clash && !warned || !scanComplete;
+        s.Text(warned?T("Clash 正在直连","Clash is direct"):quiet?"Clash":!adapterCount.HasValue?T("网卡状态未知","Adapter unknown"):adapterCount>1?T("多块虚拟网卡","Multiple adapters"):
             T("Clash 未连接","Clash not connected"),c,y+42,12.5f,quiet?t.Muted:t.Red,!quiet,1,160);
         s.Text(T("互联网","Internet"),d,y+42,12.5f,t.Muted,false,1,140);
 
@@ -138,7 +135,7 @@ sealed partial class MainWindow {
             // Green needs a running program whose own file lies in a protected folder.
             var cover=coverage[i];
             bool ready=state.Active && state.Apps[i]>0,closed=cover==Cover.Closed;
-            bool direct=straight>=0 && !closed && route.Direct(i);
+            bool direct=straight>=0 && !closed && Sent(i);
             bool wrong=!state.Active?!Off:cover==Cover.Outside || direct || cover==Cover.Unknown || cover==Cover.PackageOnly ||
                 state.Limited || !closed && (state.Degraded || NoRoute) || closed && !ready || on && adapterCount!=1;
             string word=busy?T("正在处理","Working"):Checking?T("正在检查","Checking"):Off?T("未开启","Off"):
