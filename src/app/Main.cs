@@ -14,7 +14,7 @@ using Timer=System.Windows.Forms.Timer;
 
 [assembly: AssemblyTitle(MainWindow.Product)]
 [assembly: AssemblyProduct(MainWindow.Product)]
-[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.3.1.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 // The frame shared by all pages: navigation, state, theme and administrator actions.
@@ -107,6 +107,7 @@ sealed partial class MainWindow : Form, IZoom {
         float most=Math.Min((area.Width*.96f-frame.Width)/Across,(area.Height*.96f-frame.Height)/Down);
         MinimumSize=new Size((int)(Across*Math.Min(most,Zoom*.7f))+frame.Width,(int)(Down*Math.Min(most,Zoom*.7f))+frame.Height);
         ClientSize=SavedSize(area.Size-frame) ?? new Size((int)(Across*Math.Min(most,Zoom)),(int)(Down*Math.Min(most,Zoom)));
+        CenterToScreen(); // the handle exists since CreateGraphics, so StartPosition centred the small default size
         Fit();
         Resize+=(s,e)=> { timer.Enabled=WindowState!=FormWindowState.Minimized; if(timer.Enabled) Fit(); else Badge(); };
         Activated+=(s,e)=> { if(IsHandleCreated) { Reload(false); Scan(true); } };

@@ -13,7 +13,7 @@ namespace {
 constexpr wchar_t Service[]=L"AILatch";
 constexpr wchar_t Former[]=L"AITunGuard"; // service and folder up to the first builds of 1.2.0
 constexpr wchar_t Title[]=L"AI Latch";
-constexpr char Version[]="1.3.0";
+constexpr char Version[]="1.3.1";
 SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;

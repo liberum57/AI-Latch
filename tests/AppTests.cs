@@ -324,6 +324,9 @@ static class AppTests {
         state.Version=Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
         string prefix=chinese?"zh-":"en-";
         using(var window=new MainWindow(()=>state,()=>false)) {
+            var area=Screen.FromControl(window).WorkingArea;
+            Check(Math.Abs(window.Left+window.Right-area.Left-area.Right)<=2 &&
+                Math.Abs(window.Top+window.Bottom-area.Top-area.Bottom)<=2,"opens in the middle of the screen");
             Field("chinese").SetValue(window,chinese);
             Field("adapterCount").SetValue(window,1);
             Field("scanComplete").SetValue(window,true);

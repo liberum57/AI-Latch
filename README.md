@@ -8,7 +8,7 @@
 
 [English](README.en.md) · [架构](docs/ARCHITECTURE.md) · [验证记录](docs/VALIDATION.md) · [旧版 PowerShell Guard](docs/LEGACY.md)
 
-> 当前版本 1.3.0。服务检测到 Clash 整体直连或指定 AI 服务的分流直连时，会阻断所有受保护应用，包括它们通往已识别的本机代理端口的连接。**检测有延迟，首次请求仍可能发出。** [验证记录](docs/VALIDATION.md)列出了已测范围和限制。
+> 当前版本 1.3.1。服务检测到 Clash 整体直连或指定 AI 服务的分流直连时，会阻断所有受保护应用，包括它们通往已识别的本机代理端口的连接。**检测有延迟，首次请求仍可能发出。** [验证记录](docs/VALIDATION.md)列出了已测范围和限制。
 
 ## 特点
 
