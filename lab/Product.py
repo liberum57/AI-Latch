@@ -147,6 +147,7 @@ def transition(token, wire):
     print(f"TRANSITION confirmation {committed-before:.3f}s first denied probe completed {first:.3f}s "
           f"last local success {last:.3f}s probes after {len(after)}")
     expect(bool(after) and all(c == 1 for c in after), True)
+    expect(first < 1, True)  # the application was opened a moment ago, which must not slow the check down
     expect(wire.count, packets)
 
 

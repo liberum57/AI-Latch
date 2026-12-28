@@ -106,10 +106,11 @@ struct Report {
     std::string ranges; // stamps of the active ranges, 16 digits each
 };
 constexpr int Interval=60; // seconds between two confirmations
-// The mode is asked for often only while an AI application runs. The core reports new connections
-// by itself, and with that the long list of connections is needed rarely. Without it, in Global mode
-// and while already blocked the slower pace remains.
-constexpr DWORD ModeCheck=100,FullCheck=250,IdleCheck=1000,ProcessCheck=2000,HintGap=25;
+// The core reports new connections by itself, and with that the long list of connections is needed
+// rarely, so the mode can be asked for more often at less cost. Without it, in Global mode and while
+// already blocked the slower pace remains. Never slower while no AI application seems to run: one
+// that was just opened is not known yet.
+constexpr DWORD ModeCheck=100,FullCheck=250,ProcessCheck=2000,HintGap=25;
 double clockNow() { // milliseconds
     static const double rate=[] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 1000.0/static_cast<double>(f.QuadPart); }();
     LARGE_INTEGER now;
@@ -243,16 +244,13 @@ class Worker {
             ++tally1h.checks;
             if(!core.way.observed) ++tally1h.missed;
             tally1h.slowest=std::max(tally1h.slowest,cost);
-            nextGlance=GetTickCount64()+(adapterChanged?FullCheck:!core.way.observed?ProcessCheck:
-                active.empty()?IdleCheck:feed.live() && core.way.rules && !core.way.direct?ModeCheck:FullCheck);
+            nextGlance=GetTickCount64()+(adapterChanged?FullCheck:!core.way.observed?ProcessCheck:feed.live() && core.way.rules && !core.way.direct?ModeCheck:FullCheck);
         }
         if(!spans.empty() && now>=nextProcess) {
             nextProcess=now+ProcessCheck;
             const bool previous=report.incomplete;
             std::set<catalog::Span> live;
             if(catalog::running(spans,report.incomplete,&live)) changed=grown=true;
-            // The first one was just opened. Know the mode now, not at the slow pace.
-            if(active.empty() && !live.empty()) nextGlance=std::min(nextGlance,now);
             active.swap(live);
             if(previous!=report.incomplete) changed=true;
         }
