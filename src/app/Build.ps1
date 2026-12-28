@@ -15,7 +15,7 @@ $options = @('/nologo', "/out:$out\AI-Latch.exe", '/target:winexe', '/platform:x
     '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.ServiceProcess.dll', '/r:System.Web.Extensions.dll',
     '/r:System.Core.dll', '/r:Microsoft.CSharp.dll')
 if ($Service) { $options += "/resource:$((Resolve-Path $Service).Path),service" }
-$sources = 'Main.cs','HomeView.cs','CheckView.cs','SettingsView.cs','Look.cs','Emblem.cs','AppIcons.cs','Watch.cs','Route.cs','State.cs','Setup.cs','Checks.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$sources = 'Main.cs','HomeView.cs','CheckView.cs','SettingsView.cs','Look.cs','Emblem.cs','AppIcons.cs','Watch.cs','Door.cs','Route.cs','State.cs','Setup.cs','Checks.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
 & $compiler $options $sources
 if ($LASTEXITCODE) { throw 'Build failed' }
 Get-Item "$out\AI-Latch.exe" | Select-Object Name,Length

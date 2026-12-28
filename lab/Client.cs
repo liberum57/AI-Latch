@@ -55,6 +55,7 @@ class Client {
         throw new InvalidOperationException("No physical address");
     }
     static int Main(string[] args) {
+        if(args.Length==0) { System.Threading.Thread.Sleep(60000); return 0; } // opened as from the Start menu
         if(args[0]=="hold") { Console.ReadLine(); return 0; }
         if(args[0]=="rule") {
             // The lab core maps this synthetic name to a loopback listener.

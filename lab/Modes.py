@@ -141,6 +141,70 @@ def paced(token):
         app.wait(timeout=5)
 
 
+def running(image):
+    found = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                            f"@(Get-Process Gemini -ErrorAction SilentlyContinue | Where-Object Path -eq '{image}').Id"],
+                           capture_output=True, text=True, timeout=30).stdout
+    return [int(line) for line in found.split()]
+
+
+def kept_closed(token):
+    """The helper beside the clock closes an application opened during an outage, and opens it afterwards."""
+    window, image, other = INSTALLED / "AI-Latch.exe", APP / "Gemini.exe", ROOT / "Gemini.exe"
+    shutil.copyfile("AI-Latch.exe", window)
+    for path in (image, other):
+        shutil.copyfile(CLIENT, path)
+    key = ["reg", "add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "AI Latch"]
+    subprocess.run([*key, "/d", f'"{window}" --watch', "/f"], check=True, capture_output=True, timeout=10)
+    guard("record-on")
+    helper = subprocess.Popen([str(window), "--watch"])
+    folder, open_now = Path(os.environ["LOCALAPPDATA"]) / "AILatch", []
+
+    def launch(path):
+        open_now.append(subprocess.Popen([str(path)], creationflags=subprocess.CREATE_NEW_CONSOLE))
+        return open_now[-1]
+    try:
+        time.sleep(8)
+        for cut, back in ((lambda: switch(token, "direct"), lambda: switch(token, "rule")),
+                          (lambda: configure(token, "PATCH", "/configs", {"tun": {"enable": False}}),
+                           lambda: configure(token, "PATCH", "/configs", {"tun": {"enable": True}}))):
+            before = launch(image)
+            time.sleep(7)
+            cut()
+            state("waiting", "outage for the helper", 15)
+            time.sleep(3)
+            expect(before.poll(), None)  # open before the outage: never touched
+            before.kill()
+            before.wait(timeout=5)
+            time.sleep(1)
+            same_name = launch(other)
+            begun = time.monotonic()
+            launch(image).wait(timeout=5)
+            print(f"TIMING opened during the outage, closed after {time.monotonic()-begun:.2f} s", flush=True)
+            time.sleep(2)
+            expect((running(image), same_name.poll()), ([], None))
+            back()
+            state("protected", "outage over for the helper", 40, observed=True, direct=False)
+            until(lambda: running(image), "opened again after the outage", 15)
+            time.sleep(2)
+            expect(len(running(image)), 1)
+            for number in running(image):
+                subprocess.run(["taskkill", "/F", "/PID", str(number)], check=True, timeout=10, capture_output=True)
+            same_name.kill()
+            time.sleep(6)  # the regular look notices that it is closed
+        notes = "".join(p.read_text("utf8") for p in folder.glob("notices-*.log"))
+        print("\n".join("TIMING " + line for line in notes.splitlines()), flush=True)
+        expect([notes.count(word) for word in (" kept-closed Gemini ", " reopened Gemini ", "failed")], [2, 2, 0])
+        expect("shown Halted" in notes and "seen-after=" in notes, True)
+    finally:
+        subprocess.run(["reg", "delete", key[2], "/v", "AI Latch", "/f"], capture_output=True, timeout=10)
+        helper.kill()
+        helper.wait(timeout=5)
+        for item in open_now:
+            item.kill()
+            item.wait(timeout=5)
+
+
 def rule_trip(wire):
     """A live, named connection through the real core, terminated on the same VM."""
     image = CLIENT.with_name("gemini.exe")
@@ -293,6 +357,7 @@ def main():
         case("after the changes: proxy", retry, CLIENT)
         case("after the changes: physical address refused", denied, wire, CLIENT, "tcp-bound")
         case("five timed switches to Direct", paced, token)
+        case("opened during an outage: closed at once and opened afterwards", kept_closed, token)
         case("20 programs from unknown places", copies, 20)
         case("every rule is in place", until, lambda: rules() == status().get("filters"), "all rules")
         case("notifications still active", lambda: expect((status().get("watching"), status().get("watchError")), (True, 0)))
