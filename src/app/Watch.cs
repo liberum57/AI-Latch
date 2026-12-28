@@ -148,7 +148,9 @@ sealed class Incident {
     int shown=-1,seen=-1;
     Alert last,next;
     bool whole; // the reminder shown was about all connections or the whole outage
+    public bool Unsure { get; private set; } // it has to last for another look
     public Step Next(int index,Alert problem,DateTime now,bool all=false) {
+        Unsure=false;
         if(problem==Alert.None) {
             bool open=last!=Alert.None;
             shown=seen=-1; last=next=Alert.None;
@@ -157,7 +159,7 @@ sealed class Incident {
         all|=problem==Alert.Blocked;
         if(problem==last && (all?whole:index==shown)) { seen=-1; next=Alert.None; return Step.Keep; }
         bool sure=problem==Alert.Blocked || problem==Alert.Direct || problem==Alert.Halted;
-        if(!sure && (index!=seen || problem!=next)) { seen=index; next=problem; return Step.Keep; }
+        if(!sure && (index!=seen || problem!=next)) { seen=index; next=problem; Unsure=true; return Step.Keep; }
         if(problem==Alert.Blocked || problem==Alert.Unconfirmed || problem==Alert.Direct && !all) {
             var left=until[(int)problem]-now;
             // Not marked as shown: if it lasts longer than the quiet time, it is reported then.
@@ -181,14 +183,17 @@ sealed class Arrivals {
     static readonly TimeSpan Again=TimeSpan.FromMinutes(1);
     readonly DateTime[] told=new DateTime[Programs.Count];
     bool[] known;
+    public int Skipped { get; private set; } // opened, but told less than a minute ago, or -1
+    public Arrivals() { Skipped=-1; }
     public int Next(bool[] running,bool cut,DateTime now) {
+        Skipped=-1;
         if(!cut || known==null) known=(bool[])running.Clone();
         for(int i=0;i<known.Length;i++) known[i]&=running[i]; // closed, so it can be opened again
         for(int i=0;i<known.Length;i++) {
             if(!running[i] || known[i]) continue;
             known[i]=true;
             var ago=now-told[i];
-            if(ago>=TimeSpan.Zero && ago<Again) continue;
+            if(ago>=TimeSpan.Zero && ago<Again) { Skipped=i; continue; }
             told[i]=now;
             return i;
         }
@@ -198,11 +203,21 @@ sealed class Arrivals {
     public void Told(int index,bool[] running,DateTime now) { known=(bool[])running.Clone(); told[index]=now; }
 }
 
-// What was shown and when, for this user only, while the local history is on. The service keeps its
+// What was shown and when, or why nothing was, for this user only, while the local history is on. The service keeps its
 // own record and cannot see reminders. Names of the four applications, nothing about their use.
 static class Notices {
     public static readonly string Folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"AILatch");
-    static string last="";
+    public const int Most=1024*1024;
+    static string last="",full="";
+    // Why there is no reminder although something is wrong. Empty: there is no reason to give.
+    public static string Reason(Alert problem,Incident.Step step,bool cut,bool direct,bool unsure,string again) {
+        if(step==Incident.Step.Show) return "";
+        if(problem==Alert.None) return cut?"held no-app Blocked":direct?"held no-app Direct":"";
+        if(step==Incident.Step.Close) return "held limit "+problem;
+        return again!=null?"held limit "+problem+" "+again+" opened":unsure?"held second-look "+problem:"";
+    }
+    // All is well again after something that was never shown.
+    public static void Settle() { if(last.StartsWith("held",StringComparison.Ordinal)) Write("cleared"); }
     public static void Write(string text) {
         if(text==last) return;
         last=text;
@@ -212,12 +227,17 @@ static class Notices {
             Append(Folder,text,DateTime.UtcNow);
         } catch(Exception) { } // a reminder never depends on its record
     }
-    // Seven files by date, like those of the service, each at most 64 KiB.
+    // Seven files by date, like those of the service, each at most 1 MiB. A full one says so once.
     public static void Append(string folder,string text,DateTime now) {
         Directory.CreateDirectory(folder);
         var file=new FileInfo(Path.Combine(folder,"notices-"+(now.Ticks/TimeSpan.TicksPerDay)%7+".log"));
         if(file.Exists && file.LastWriteTimeUtc.Date!=now.Date) { file.Delete(); file.Refresh(); }
-        if(file.Exists && file.Length>65536-256) return;
+        if(file.Exists && file.Length>Most-512) {
+            string mark=file.FullName+now.Date.Ticks;
+            if(full==mark || file.Length>Most-128) return;
+            full=mark;
+            text="full, nothing more until the next UTC day";
+        }
         File.AppendAllText(file.FullName,now.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",System.Globalization.CultureInfo.InvariantCulture)+" "+text+"\r\n");
     }
 }
@@ -352,6 +372,7 @@ sealed class Watcher : IDisposable {
             all|=route!=null && route.All;
             if(files==null) {
                 if(Seen!=null) Seen(report,Alert.Unconfirmed);
+                Notices.Write("held scan-failed");
                 incident.Next(-1,Alert.None,DateTime.UtcNow);
                 return;
             }
@@ -367,7 +388,7 @@ sealed class Watcher : IDisposable {
             // Direct mode is worth a red icon even before an application is opened.
             if(Seen!=null) Seen(report,problem==Alert.None && all?Alert.Direct:problem);
             var time=DateTime.UtcNow;
-            if(gone && problem<=Alert.Blocked && Early(ready,(time-started).TotalSeconds,State.SinceWake())) return;
+            if(gone && problem<=Alert.Blocked && Early(ready,(time-started).TotalSeconds,State.SinceWake())) { Notices.Write("held early"); return; }
             var step=incident.Next(index,problem,time,problem==Alert.Halted || problem==Alert.Direct && all);
             var running=Array.ConvertAll(files,x=>x.Count>0);
             int opened=arrivals.Next(running,gone,time);
@@ -377,7 +398,11 @@ sealed class Watcher : IDisposable {
             if(step==Incident.Step.Show)
                 Notices.Write("shown "+problem+" "+MainWindow.Called(index)+(single?" opened":"")+(report.RuleBlock?" rule":"")+
                     " state-age="+(int)Math.Max(0,(time-report.Changed.ToUniversalTime()).TotalSeconds)+"s");
-            else if(step==Incident.Step.Close) Notices.Write(problem==Alert.None?"cleared":"quiet "+problem);
+            else {
+                if(step==Incident.Step.Close && problem==Alert.None) Notices.Write("cleared");
+                string held=Notices.Reason(problem,step,gone,all,incident.Unsure,arrivals.Skipped<0?null:MainWindow.Called(arrivals.Skipped));
+                if(held.Length>0) Notices.Write(held); else if(problem==Alert.None) Notices.Settle();
+            }
             int first=windows==null?-1:opening.Next(windows,i=>step==Incident.Step.Keep && problem==Alert.None &&
                 reminder==null && Invite.Fits(report,files[i]));
             if(step==Incident.Step.Keep) {
@@ -579,6 +604,7 @@ sealed class Background : ApplicationContext {
     }
     Background() {
         watcher=new Watcher(State.Read,()=>Open(-1),Open);
+        Notices.Write("reminders on version="+typeof(Background).Assembly.GetName().Version.ToString(3));
         bool zh=MainWindow.Chinese();
         var menu=new ContextMenu();
         menu.MenuItems.Add(zh?"打开 AI Latch":"Open AI Latch",(s,e)=>Open(-1));
@@ -613,7 +639,7 @@ sealed class Background : ApplicationContext {
         bool here=File.Exists(Setup.Window);
         missing=here?0:missing+1;
         if(missing>2) Set(false);
-        if(!Enabled && !leaving) { leaving=true; tray.Visible=false; watcher.Dispose(); }
+        if(!Enabled && !leaving) { leaving=true; tray.Visible=false; watcher.Dispose(); Notices.Write("reminders off"); }
         bool updated=here && File.GetLastWriteTimeUtc(Setup.Window)!=version;
         if(!leaving && !updated) return;
         replaced=Enabled; // updated, or switched on again meanwhile

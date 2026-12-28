@@ -202,10 +202,21 @@ inline std::string request(const std::wstring &name,const std::string &what,ULON
     return all.substr(body+4);
 }
 
-// What the core reports about one new connection, right after it was made.
+// Numbers for the local history, never a reason to block or to open. A core that does not look up
+// programs in Direct mode leaves the name out. Such a connection is counted as what it is: unknown.
+struct Exits {
+    unsigned own=0;     // an AI process to its own service, without a node
+    unsigned other=0;   // an AI process to anything else, which includes the local network
+    unsigned foreign=0; // another program to an AI service: a browser, a script
+    unsigned unnamed=0; // an AI service, program unknown
+    bool any() const { return own || other || foreign || unnamed; }
+    void add(const Exits &o) { own+=o.own; other+=o.other; foreign+=o.foreign; unnamed+=o.unnamed; }
+};
+// What the core reports about new connections, right after they were made.
 struct Hint {
     bool mode=false;   // no rule was used, so the mode has to be asked for
     bool direct=false; // a rule sent an AI process to its own service without a node
+    Exits exits;
 };
 // One line of its log: "[TCP] address(process) --> host:port match Rule(..) using Group[Exit]".
 // Without a rule the mode decided. Nothing of the text is kept.
@@ -220,19 +231,29 @@ inline void hear(const std::string &line,Hint &hint) {
         const auto exit=text.substr(by+7);
         auto host=text.substr(arrow+5,by-arrow-5);
         const size_t space=host.find(L' ');
-        if(space==std::wstring::npos) { hint.mode|=exit==L"DIRECT" || exit==L"GLOBAL"; return; }
+        const bool ruled=space!=std::wstring::npos;
+        if(!ruled) hint.mode|=exit==L"DIRECT" || exit==L"GLOBAL";
         constexpr wchar_t last[]=L"[DIRECT]";
         constexpr size_t size=std::size(last)-1;
         if(exit!=L"DIRECT" && (exit.size()<size || exit.compare(exit.size()-size,size,last))) return;
         const auto from=text.substr(0,arrow);
         const size_t open=from.find(L'('),close=from.rfind(L')');
-        if(open==std::wstring::npos || close==std::wstring::npos || close<open) return;
-        auto process=from.substr(open+1,close-open-1);
+        std::wstring process;
+        if(open!=std::wstring::npos && close!=std::wstring::npos && close>open) process=from.substr(open+1,close-open-1);
         process=process.substr(0,process.rfind(L", uid="));
-        int app=catalog::named(process);
-        if(app<0) app=catalog::named(process+L".exe");
+        int app=process.empty()?-1:catalog::named(process);
+        if(app<0 && !process.empty()) app=catalog::named(process+L".exe");
         host=host.substr(0,space);
-        if(app>=0 && service(app,host.substr(0,host.rfind(L':')))) hint.direct=true;
+        host=host.substr(0,host.rfind(L':'));
+        if(app>=0) {
+            const bool own=service(app,host);
+            ++(own?hint.exits.own:hint.exits.other);
+            hint.direct|=own && ruled;
+            return;
+        }
+        // Everyone signs in to Google there, so without an AI process it says nothing.
+        if(catalog::lower(host)==L"accounts.google.com") return;
+        for(int i=0;i<catalog::AppCount;++i) if(service(i,host)) { ++(process.empty()?hint.exits.unnamed:hint.exits.foreign); break; }
     } catch(const winrt::hresult_error &) { } // the regular checks remain
 }
 // The log as the core sends it, whatever level it writes itself. One open pipe and no thread. It

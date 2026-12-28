@@ -124,8 +124,78 @@ inline int build() {
 
 struct Change { int added=0,removed=0,total=0; DWORD familyError=0; };
 
+// How often Windows refused something, by filter. Only while the local history is on. Windows calls
+// from a thread of its own. Nothing but the number of the filter is taken from its event.
+class Drops {
+    HANDLE session=nullptr,subscription=nullptr;
+    SRWLOCK lock=SRWLOCK_INIT;
+    std::map<UINT64,unsigned> seen;
+    static void CALLBACK dropped(void *context,const FWPM_NET_EVENT1 *event) {
+        if(!context || !event || event->type!=FWPM_NET_EVENT_TYPE_CLASSIFY_DROP || !event->classifyDrop) return;
+        auto &self=*static_cast<Drops*>(context);
+        const UINT64 id=event->classifyDrop->filterId;
+        AcquireSRWLockExclusive(&self.lock);
+        try {
+            const auto known=self.seen.find(id);
+            if(known!=self.seen.end()) ++known->second;
+            else if(self.seen.size()<4096) self.seen.emplace(id,1u);
+        } catch(const std::bad_alloc &) { } // a number is missing, nothing else
+        ReleaseSRWLockExclusive(&self.lock);
+    }
+public:
+    struct Count { unsigned out=0,in=0; };
+    Drops()=default;
+    Drops(const Drops&)=delete;
+    Drops &operator=(const Drops&)=delete;
+    ~Drops() { close(); }
+    bool live() const { return subscription!=nullptr; }
+    // Uses what Windows collects anyway and changes no setting of it.
+    DWORD open() {
+        if(subscription) return ERROR_SUCCESS;
+        DWORD error=session?ERROR_SUCCESS:FwpmEngineOpen0(nullptr,RPC_C_AUTHN_WINNT,nullptr,nullptr,&session);
+        if(error) { session=nullptr; return error; }
+        // Someone may have turned the collection off. Then a zero would be a false statement.
+        FWP_VALUE0 *collected=nullptr;
+        error=FwpmEngineGetOption0(session,FWPM_ENGINE_COLLECT_NET_EVENTS,&collected);
+        const bool off=!error && collected && collected->type==FWP_UINT32 && !collected->uint32;
+        if(collected) FwpmFreeMemory0(reinterpret_cast<void**>(&collected));
+        if(off) error=ERROR_NOT_SUPPORTED;
+        if(error) { close(); return error; }
+        FWPM_NET_EVENT_SUBSCRIPTION0 all={};
+        error=FwpmNetEventSubscribe0(session,&all,dropped,this,&subscription);
+        if(error) { subscription=nullptr; close(); }
+        return error;
+    }
+    void close() {
+        if(subscription) FwpmNetEventUnsubscribe0(session,subscription);
+        if(session) FwpmEngineClose0(session);
+        subscription=session=nullptr;
+        AcquireSRWLockExclusive(&lock);
+        seen.clear();
+        ReleaseSRWLockExclusive(&lock);
+    }
+    // ours: filter number, and whether it is about outgoing connections
+    Count take(const std::map<UINT64,bool> &ours) {
+        std::map<UINT64,unsigned> now;
+        AcquireSRWLockExclusive(&lock);
+        now.swap(seen);
+        ReleaseSRWLockExclusive(&lock);
+        Count sum;
+        for(const auto &item:now) {
+            const auto mine=ours.find(item.first);
+            if(mine!=ours.end()) (mine->second?sum.out:sum.in)+=item.second;
+        }
+        return sum;
+    }
+};
+
 class Engine {
     HANDLE handle=nullptr;
+    std::map<UINT64,bool> numbers; // of our filters, replaced ones included for a while
+    void number(UINT64 id,bool out) {
+        if(numbers.size()>=8192) numbers.clear(); // the next pass finds those in force again
+        numbers[id]=out;
+    }
     // Fence: everything except the tunnel adapter and loopback. Path repeats it for the
     // real next hop, because "local interface" only means the owner of the source
     // address: the core enables forwarding on its adapter, which can then send elsewhere.
@@ -176,6 +246,7 @@ private:
         for(int i=0;i<4;++i) each(layers()[i],[&](const FWPM_FILTER0 &f) {
             if(hasFamilies && !*hasFamilies) for(UINT32 j=0;j<f.numFilterConditions;++j)
                 if(f.filterCondition[j].fieldKey==FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME) { *hasFamilies=true; break; }
+            number(f.filterId,i<2);
             out[f.filterKey]=f.subLayerKey==Sublayer && ((f.flags&FWPM_FILTER_FLAG_PERSISTENT)!=0)==persistent &&
                 !(f.flags&FWPM_FILTER_FLAG_DISABLED);
         });
@@ -225,7 +296,9 @@ private:
         f.weight.uint8=8;
         f.numFilterConditions=n;
         f.filterCondition=c;
-        require(FwpmFilterAdd0(handle,&f,nullptr,nullptr),"add filter");
+        UINT64 id=0;
+        require(FwpmFilterAdd0(handle,&f,nullptr,&id),"add filter");
+        number(id,layer==layers()[0] || layer==layers()[1]);
     }
     void owner() {
         wchar_t name[]=L"AI Latch";
@@ -257,6 +330,7 @@ public:
     Engine(const Engine&)=delete;
     Engine &operator=(const Engine&)=delete;
     HANDLE raw() const { return handle; }
+    const std::map<UINT64,bool> &ours() const { return numbers; }
 
     // The ranges of the rules already in force. Read once after a start, so that folders which
     // cannot be found yet, for example before their user signs in, stay protected.

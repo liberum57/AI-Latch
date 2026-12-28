@@ -230,6 +230,25 @@ static class AppTests {
             Notices.Append(folder,"next week",time.AddDays(7));
             Check(Directory.GetFiles(folder).Length==2 && !File.ReadAllText(Path.Combine(folder,"notices-"+(time.Ticks/TimeSpan.TicksPerDay)%7+".log")).Contains("Blocked"),"a week later the file starts anew");
         } finally { if(Directory.Exists(folder)) Directory.Delete(folder,true); }
+        // Why nothing was shown.
+        Check(Notices.Reason(Alert.None,keep,true,false,false,null)=="held no-app Blocked" && Notices.Reason(Alert.None,keep,false,true,false,null)=="held no-app Direct" &&
+            Notices.Reason(Alert.None,close,false,false,false,null)=="","no application was open");
+        Check(Notices.Reason(Alert.Blocked,close,true,false,false,null)=="held limit Blocked" && Notices.Reason(Alert.Blocked,keep,true,false,false,"Claude")=="held limit Blocked Claude opened","told a moment ago");
+        Check(Notices.Reason(Alert.Unconfirmed,keep,false,false,true,null)=="held second-look Unconfirmed" && Notices.Reason(Alert.Blocked,keep,true,false,false,null)=="" &&
+            Notices.Reason(Alert.Blocked,show,true,false,false,null)=="","uncertain, already on the screen, shown now");
+        incident=new Incident();
+        Check(incident.Next(1,Alert.Unconfirmed,time)==keep && incident.Unsure && incident.Next(1,Alert.Unconfirmed,time.AddSeconds(5))==show && !incident.Unsure,"the second look");
+        arrivals=new Arrivals();
+        Check(look("0000",true,400)==-1 && look("0001",true,401)==3 && arrivals.Skipped==-1 && look("0000",true,402)==-1 && look("0001",true,403)==-1 && arrivals.Skipped==3 && look("0001",true,404)==-1 && arrivals.Skipped==-1,"opened again too soon, said once");
+        folder=Path.Combine(Path.GetTempPath(),"AILatchTest-"+Guid.NewGuid().ToString("N"));
+        try {
+            string file=Path.Combine(folder,"notices-"+(time.Ticks/TimeSpan.TicksPerDay)%7+".log");
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(file,new string('x',Notices.Most-600)+"\r\n"); File.SetLastWriteTimeUtc(file,time);
+            for(int i=0;i<9;i++) { Notices.Append(folder,"cleared cleared cleared",time); File.SetLastWriteTimeUtc(file,time); }
+            string end=File.ReadAllText(file).TrimStart('x');
+            Check(new FileInfo(file).Length<=Notices.Most && end.EndsWith("full, nothing more until the next UTC day\r\n") && end.IndexOf("full")==end.LastIndexOf("full"),"a full day says so once");
+        } finally { if(Directory.Exists(folder)) Directory.Delete(folder,true); }
         // Both kinds look and read differently.
         using(var gone=new Reminder(1,Alert.Blocked,true)) using(var opened=new Reminder(3,Alert.Blocked,true,false,true)) using(var direct=new Reminder(1,Alert.Halted,true)) {
             Check(gone.AccessibleName.Contains("Clash 已断开") && opened.AccessibleName.Contains("没有网络") && direct.AccessibleName.Contains("检测到直连"),"three reminders");

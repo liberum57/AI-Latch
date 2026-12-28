@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import secrets
 import shutil
 import socket
@@ -164,7 +165,7 @@ def rule_trip(wire):
             finally:
                 child.kill()
                 child.wait(timeout=5)
-    time.sleep(1)
+    time.sleep(5)  # the service sums up what was refused every two seconds
     expect(status()["ruleBlock"], True)
     closed(CLIENT, 38650)
     reachable(CONTROL, 38650)
@@ -178,13 +179,17 @@ def rule_trip(wire):
     retry(CLIENT)
     guard("record-off")
     logs = list(INSTALLED.glob("events-*.log"))
-    expect(0 < len(logs) <= 7 and all(p.stat().st_size <= 65536 for p in logs), True)
+    expect(0 < len(logs) <= 7 and all(p.stat().st_size <= 1024 * 1024 for p in logs), True)
     data = "".join(p.read_text("ascii") for p in logs)
     for line in data.splitlines():
-        if " timing block " in line:
+        if any(kind in line for kind in (" timing ", " traffic ", " service ", " health ", " error ", " refusals ")):
             print("TIMING", line, flush=True)
     expect("rule-block" in data and "protected" in data, True)
     expect("(gate)" in data and "(programs)" not in data, True)
+    expect("service version=" in data and "timing release cause=mode usable=1" in data, True)
+    expect("refusals are not counted" in data, False)
+    expect(bool(re.search(r"traffic refused-out=[1-9]", data)), True)  # Windows confirms that the rules work
+    expect(bool(re.search(r" direct-own=[1-9]", data)), True)  # and the core that something went out before
     expect(any(text in data for text in ("gemini", "127.0.0.1", "google.com", "38650", "\\", "://")), False)
 
 

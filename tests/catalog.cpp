@@ -1,6 +1,7 @@
 // Pure path decisions plus temporary directories and a volatile registry key. No WFP handle is opened.
 #include "Catalog.h"
 #include "Clash.h"
+#include "History.h"
 #include <atomic>
 #include <cstdio>
 #include <thread>
@@ -111,9 +112,49 @@ static void lines() {
         const auto none=hear(odd);
         expect(!none.direct && !none.mode,"odd line");
     }
+    // Counted for the local history. A name that the core left out stays unknown.
+    const auto count=[&](const char *from,const char *host,const char *by) {
+        const auto e=hear(std::string("[TCP] ")+from+to+host+" "+by).exits;
+        return e.own*1000+e.other*100+e.foreign*10+e.unnamed;
+    };
+    expect(count("198.18.0.1:5000(claude.exe)","claude.ai:443","using DIRECT")==1000,"own service in Direct mode");
+    expect(!hear("[TCP] 198.18.0.1:5000(claude.exe)"+to+"claude.ai:443 using DIRECT").direct,"the mode is no rule");
+    expect(count("198.18.0.1:5000(claude.exe)","example.com:443","match Match using DIRECT")==100,"something else");
+    expect(count("198.18.0.1:5000(python.exe)","api.openai.com:443","using DIRECT")==10,"a script");
+    expect(count("198.18.0.1:5000","api.openai.com:443","using DIRECT")==1 && count("[fdfe::1]:5000","claude.ai:443","using DIRECT")==1,"no name");
+    expect(count("198.18.0.1:5000(chrome.exe)","accounts.google.com:443","using DIRECT")==0 && count("198.18.0.1:5000","example.com:443","using DIRECT")==0,"says nothing");
+    expect(count("198.18.0.1:5000(claude.exe)","claude.ai:443","match Match using Main[Node]")==0 && count("198.18.0.1:5000(claude.exe)","claude.ai:443","using GLOBAL")==0,"a node, or not known");
     clash::Hint broken;
     clash::hear("{\"payload\":\"DIRECT",broken);
     expect(!broken.direct && !broken.mode,"half a line");
+}
+// A full file ends with one mark and stays below its limit.
+static void fullness() {
+    wchar_t temp[MAX_PATH]={},dir[MAX_PATH]={};
+    GetTempPathW(MAX_PATH,temp);
+    if(!GetTempFileNameW(temp,L"lat",0,dir)) { expect(false,"temporary name"); return; }
+    DeleteFileW(dir);
+    CreateDirectoryW(dir,nullptr);
+    const std::wstring file=std::wstring(dir)+L"\\events-"+std::to_wstring(static_cast<long long>(time(nullptr))/86400%7)+L".log";
+    {
+        const std::string old(static_cast<size_t>(history::Most)-1000,'x');
+        const HANDLE h=CreateFileW(file.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr);
+        DWORD size=0;
+        WriteFile(h,old.data(),static_cast<DWORD>(old.size()),&size,nullptr);
+        CloseHandle(h);
+    }
+    history::Log log(std::wstring(dir)+L"\\");
+    int written=0;
+    for(int i=0;i<60;++i) written+=log.write("health checks=1 unanswered=0");
+    std::string all(static_cast<size_t>(history::Most)+1000,0);
+    DWORD size=0;
+    const HANDLE h=CreateFileW(file.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);
+    if(h!=INVALID_HANDLE_VALUE) { ReadFile(h,all.data(),static_cast<DWORD>(all.size()),&size,nullptr); CloseHandle(h); }
+    all.resize(size);
+    const size_t mark=all.find("full, nothing more");
+    expect(written>5 && written<60 && size<=history::Most && mark!=std::string::npos && all.find("full, nothing more",mark+1)==std::string::npos && all.find("health",mark)==std::string::npos,"a full file says so once, at its end");
+    DeleteFileW(file.c_str());
+    RemoveDirectoryW(dir);
 }
 // The stream over a real pipe, with a name that no core uses. Lines arrive cut into pieces.
 static void stream() {
@@ -168,6 +209,7 @@ static void stream() {
 int wmain() {
     using namespace catalog;
     lines();
+    fullness();
     stream();
     const std::wstring v=L"\\device\\harddiskvolume3\\";
     expect(acceptable(v+L"program files\\windowsapps\\openai.",false),"package prefix");

@@ -80,7 +80,7 @@ START = os.getenv("GUARD_UPGRADE_FROM", "")  # version to start with, empty for 
 def earlier():
     if START == "1.0.0":
         return release_package()
-    if START.startswith(("1.2.", "1.3.")):
+    if START.startswith(("1.2.", "1.3.", "1.4.")):
         return ROOT / "earlier" / "AI-Latch.exe"
     return ROOT / "earlier" / "AI-TUN-Guard.exe" if START else None  # 1.1.0 is built from its own commit
 
@@ -157,7 +157,7 @@ def main():
 
     published, old = bool(START), earlier()
     case("install the package", app, "--install", old)
-    case("registered in Windows", registered, True, published and not START.startswith(("1.2.", "1.3.")))
+    case("registered in Windows", registered, True, published and not START.startswith(("1.2.", "1.3.", "1.4.")))
     case("previous edition untouched", lambda: expect(previous_rules(), before))
     case("no migration without a running proxy", app, "--retire-previous", None, 1)
     case("previous edition still untouched", lambda: expect(previous_rules(), before))
@@ -168,7 +168,7 @@ def main():
         case("proxy adapter noticed", until, lambda: status().get("state") == "protected", "core to protected", 40)
         case("both editions active: proxy works", retry, CLIENT)
         installed = INSTALLED / "AI-Latch.exe"
-        if START.startswith(("1.2.", "1.3.")):
+        if START.startswith(("1.2.", "1.3.", "1.4.")):
             case(f"in-place {START} upgrade with its window open", update_button, window, True)
             case(f"registered after the {START} upgrade", registered, True)
         elif published:

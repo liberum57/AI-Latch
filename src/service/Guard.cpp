@@ -13,7 +13,7 @@ namespace {
 constexpr wchar_t Service[]=L"AILatch";
 constexpr wchar_t Former[]=L"AITunGuard"; // service and folder up to the first builds of 1.2.0
 constexpr wchar_t Title[]=L"AI Latch";
-constexpr char Version[]="1.4.0";
+constexpr char Version[]="1.4.1";
 SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;
@@ -187,15 +187,31 @@ class Worker {
     const char *source="check"; // what led to the last question
     double clear=0,closed=0,gateTime=0; // last answer without a direct exit, and the first block after it
     const char *first=nullptr; // how that first block was made, until the full pass is done
-    struct { unsigned checks=0,missed=0; double slowest=0; unsigned long long heard=0; } tally1h;
-    ULONGLONG nextHealth=0;
+    struct { unsigned checks=0,missed=0,lost=0; double slowest=0,gap=0,cpu=0; unsigned long long heard=0; } tally;
+    double asked=0,held=0; // begin of the last check, and of the last one that named a direct exit
+    bool paced=false,fed=false;
+    clash::Exits exits,recent; // since the last line, and since the last answer without a direct exit
+    filters::Drops drops;
+    filters::Drops::Count refused;
+    DWORD dropError=0,watchError=0;
+    int burst=0;
+    std::string failure; // the last one written down
+    ULONGLONG nextHealth=0,nextTraffic=0,nextDrops=0,nextLine=0,since=0;
     Decision saved;
     history::Log log{folder(self())};
+    template<class... Values> void note(const char *format,Values... values) {
+        char text[320]={};
+        const int size=snprintf(text,sizeof text,format,values...);
+        if(size>0 && size<static_cast<int>(sizeof text)) log.note(text);
+    }
+    void about() { note("service version=%s windows=%d",Version,filters::build()); }
     void record(bool paths=false,bool moved=false) {
+        const LONG happened=InterlockedExchange(&events,0);
+        if(happened&32) about(); // the history was just turned on
         const char *label=report.state=="waiting" && report.way.direct?
             (report.way.rule?"rule-block":"direct-block"):report.state.c_str();
         log.update(label,report.filters,report.repairs,report.way.observed,report.watching,report.incomplete,
-                   paths,moved,InterlockedExchange(&events,0));
+                   paths,moved,happened);
     }
     UINT64 current=0,adapter=0; // the adapter that may be used, and the one that is there
     ULONGLONG nextScan=0,nextInstall=0,nextGlance=0,nextProcess=0,nextSubscribe=0,nextHint=0;
@@ -228,6 +244,7 @@ class Worker {
             if(error) { changes[i]=nullptr; report.watchError=error; }
         }
         report.watching=!report.watchError;
+        if(report.watchError!=watchError) note("watch error=%lu",watchError=report.watchError);
     }
     // Neither timer depends on how many network events fired during the last interval.
     bool glance(bool adapterChanged=false) {
@@ -240,11 +257,18 @@ class Worker {
             changed=core.refresh(adapter!=0,adapterChanged,confirm && adapter!=0,std::exchange(evidence,false));
             const double cost=clockNow()-begin;
             if(core.way.observed) feed.follow(core.name());
-            if(core.way.observed && !core.way.direct) clear=begin; // it was true at some time after this
-            ++tally1h.checks;
-            if(!core.way.observed) ++tally1h.missed;
-            tally1h.slowest=std::max(tally1h.slowest,cost);
-            nextGlance=GetTickCount64()+(adapterChanged?FullCheck:!core.way.observed?ProcessCheck:feed.live() && core.way.rules && !core.way.direct?ModeCheck:FullCheck);
+            // Each was true at some time after this.
+            if(core.way.observed && core.way.direct) held=begin;
+            if(core.way.observed && !core.way.direct) { clear=begin; recent={}; }
+            ++tally.checks;
+            if(!core.way.observed) ++tally.missed;
+            tally.slowest=std::max(tally.slowest,cost);
+            if(paced) tally.gap=std::max(tally.gap,begin-asked);
+            asked=begin;
+            if(fed && !feed.live()) ++tally.lost;
+            fed=feed.live();
+            paced=!adapterChanged && core.way.observed && fed && core.way.rules && !core.way.direct;
+            nextGlance=GetTickCount64()+(adapterChanged?FullCheck:!core.way.observed?ProcessCheck:paced?ModeCheck:FullCheck);
         }
         if(!spans.empty() && now>=nextProcess) {
             nextProcess=now+ProcessCheck;
@@ -267,19 +291,48 @@ class Worker {
         gateTime=closed-begin;
         return true;
     }
-    // One line an hour shows whether the checks keep their pace on this computer.
+    // One line in ten minutes shows whether the checks keep their pace on this computer, and what they
+    // cost. longest-gap: between two checks that should follow within ModeCheck.
     void health(ULONGLONG now) {
         if(now<nextHealth) return;
-        if(nextHealth) {
-            char text[200]={};
-            snprintf(text,sizeof text,"health checks=%u unanswered=%u slowest=%.1fms feed=%d reported=%llu network-changes=%u",
-                     tally1h.checks,tally1h.missed,tally1h.slowest,feed.live(),feed.heard-tally1h.heard,log.quiet());
-            log.note(text);
-        }
-        tally1h={0,0,0,feed.heard};
-        nextHealth=now+3600000;
+        FILETIME made,ended,kernel,user;
+        double cpu=0;
+        if(GetProcessTimes(GetCurrentProcess(),&made,&ended,&kernel,&user))
+            for(const auto &t:{kernel,user}) cpu+=(static_cast<double>(t.dwHighDateTime)*4294967296.0+t.dwLowDateTime)/10000;
+        if(nextHealth) note("health checks=%u unanswered=%u slowest=%.1fms longest-gap=%.0fms feed=%d feed-lost=%u reported=%llu network-changes=%u cpu=%.0fms",
+            tally.checks,tally.missed,tally.slowest,tally.gap,feed.live(),tally.lost,feed.heard-tally.heard,log.quiet(),cpu-tally.cpu);
+        tally={};
+        tally.heard=feed.heard;
+        tally.cpu=cpu;
+        nextHealth=now+600000;
     }
-    void tally() {
+    // What our filters refused, and what the core sent out without a node. A line only when there is
+    // something to tell: soon after a change, otherwise once a minute. within: seconds it took at most.
+    void traffic(ULONGLONG now) {
+        if(now<nextTraffic) return;
+        nextTraffic=now+2000;
+        if(!history::enabled()) { drops.close(); refused={}; exits={}; since=now; dropError=0; nextDrops=0; return; }
+        if(!drops.live() && engine && now>=nextDrops) {
+            nextDrops=now+60000;
+            const DWORD error=drops.open();
+            if(error!=dropError) note(error?"refusals are not counted, error=%lu":"refusals are counted again",error);
+            dropError=error;
+        }
+        if(engine) {
+            const auto more=drops.take(engine->ours());
+            refused.out+=more.out;
+            refused.in+=more.in;
+        }
+        if(!exits.any() && !refused.out && !refused.in) { since=now; return; }
+        if(now<nextLine) return;
+        note("traffic refused-out=%u refused-in=%u direct-own=%u direct-other=%u direct-foreign=%u direct-unnamed=%u within=%llus",
+             refused.out,refused.in,exits.own,exits.other,exits.foreign,exits.unnamed,(now-since+999)/1000);
+        refused={}; exits={};
+        since=now;
+        if(burst) --burst;
+        nextLine=now+(burst?0:60000);
+    }
+    void count() {
         for(int &n:report.spans) n=0;
         report.ranges.clear();
         for(const auto &s:spans) {
@@ -290,13 +343,14 @@ class Worker {
         }
     }
 public:
-    Worker() { saved.load(core.way); }
+    Worker() { saved.load(core.way); about(); }
     ~Worker() { if(network) CancelMibChangeNotify2(network); }
     // Use the existing service thread. Registry bursts have a separate cooldown so
     // a change to the tunnel, a stop request or rule repair can always interrupt it.
     void wait() { while(!due()) {} }
     bool due() {
         const auto now=GetTickCount64();
+        traffic(now);
         auto next=std::min({nextGlance,nextScan,nextProcess});
         if(!report.watching) next=std::min(next,nextSubscribe);
         const DWORD timeout=!healthy()?3000:now>=next?0:static_cast<DWORD>(next-now);
@@ -309,6 +363,8 @@ public:
         if(reason==WAIT_OBJECT_0) Sleep(150); // adapters and rules change in bursts
         else if(news && reason==WAIT_OBJECT_0+1) {
             const auto hint=feed.take();
+            exits.add(hint.exits);
+            recent.add(hint.exits);
             const auto tick=GetTickCount64();
             source="check";
             if(hint.direct && !core.way.rule) { evidence=true; nextGlance=0; source="rule-report"; }
@@ -371,22 +427,28 @@ public:
             request.receive(spans,grown);
             rescanned|=grown;
             grown=false;
-            if(rescanned) tally();
+            if(rescanned) count();
             const UINT64 luid=core.way.direct?0:there;
             const bool keep=automatic(),same=core.way==report.way;
             // Close even if persistence failed. Never report a healthy pass in that case.
             const bool stored=!core.way.direct || saved.remember(core.way);
             const auto change=engine->apply(spans,luid,core.way.ports,keep);
-            if(urgent || moved) {
-                // window: at most this long after the last answer that still named a node. Not a proof
-                // that anything was sent in it.
-                char text[200]={};
+            const bool released=settled && report.way.direct && !core.way.direct;
+            if(urgent || moved || released) {
+                // window: at most this long after the last answer that still said otherwise. Not a proof
+                // that anything was sent in it. heard: direct connections to AI services, or by AI
+                // programs, that the core has reported since that answer.
                 const double done=clockNow();
-                if(urgent) snprintf(text,sizeof text,"timing block cause=%s by=%s window=%.0fms first=%.1fms(%s) complete=%.0fms running=%zu",
-                    core.way.rule?"rule":"mode",source,clear>0?closed-clear:-1.0,gateTime,first,done-begin,active.size());
-                else snprintf(text,sizeof text,"timing adapter=%s complete=%.0fms added=%d removed=%d running=%zu",
+                if(urgent) note("timing block cause=%s by=%s window=%.0fms first=%.1fms(%s) complete=%.0fms running=%zu heard=%u",
+                    core.way.rule?"rule":"mode",source,clear>0?closed-clear:-1.0,gateTime,first,done-begin,active.size(),
+                    recent.own+recent.other+recent.foreign+recent.unnamed);
+                else if(moved) note("timing adapter=%s complete=%.0fms added=%d removed=%d running=%zu",
                     there?"up":"gone",done-begin,change.added,change.removed,active.size());
-                log.note(text);
+                if(released) note("timing release cause=%s usable=%d window=%.0fms complete=%.0fms offline=%llds",
+                    report.way.rule?"rule":"mode",luid!=0,held>0?done-held:-1.0,done-begin,
+                    std::max(0LL,static_cast<long long>(time(nullptr))-report.changed));
+                burst=10;
+                nextLine=0;
             }
             first=nullptr;
             health(GetTickCount64());
@@ -405,15 +467,19 @@ public:
             std::string state=luid?"protected":"waiting";
             if(state!=report.state) { report.state=state; report.changed=static_cast<long long>(time(nullptr)); }
             report.problem.clear();
+            failure.clear();
         } catch(const filters::Failure &e) {
             // Persistent filters stay as they are. Start over with a new connection.
             settled=false;
             first=nullptr;
             engine.reset();
+            drops.close();
+            nextDrops=0;
             for(HANDLE &change:changes) change=nullptr; // they ended with the connection
             report.watching=false;
             report.state="error";
             report.problem=std::string(e.what())+" "+std::to_string(e.code);
+            if(report.problem!=failure) note("error %s",(failure=report.problem).c_str());
         }
         told=publish(report);
         record(paths,adapterMoved);

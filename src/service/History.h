@@ -13,8 +13,11 @@ inline bool enabled() {
     DWORD value=0,size=sizeof value;
     return !RegGetValueW(HKEY_LOCAL_MACHINE,Key,L"LocalHistory",RRF_RT_REG_DWORD,nullptr,&value,&size) && value==1;
 }
+// Enough for a day with many changes. Seven days stay below 7 MiB.
+inline constexpr long long Most=1024*1024;
 class Log {
     std::wstring dir;
+    long long full=-1; // the day whose file ends with the mark
     long long day=-1;
     std::string last;
     std::wstring path(long long date) const {
@@ -60,22 +63,34 @@ public:
         if(enabled()) write(text);
     }
     unsigned quiet() { return std::exchange(network,0u); } // network changes without a line
+    // A full file says so in its last line. Without it, silence would look like a quiet day.
+    bool write(const char *text) {
+        const long long today=static_cast<long long>(time(nullptr))/86400;
+        if(full==today) return false;
+        if(append(today,text,Most-128)) return true;
+        const auto name=path(today);
+        WIN32_FILE_ATTRIBUTE_DATA a={};
+        if(GetFileAttributesExW(name.c_str(),GetFileExInfoStandard,&a) && !a.nFileSizeHigh && a.nFileSizeLow>Most-128-384) {
+            full=today;
+            append(today,"full, nothing more until the next UTC day",Most);
+        }
+        return false;
+    }
 private:
     unsigned network=0;
-    bool write(const char *text) {
+    bool append(long long today,const char *text,long long limit) {
         SYSTEMTIME t={};
         GetSystemTime(&t);
         char line[384]={};
         const int size=snprintf(line,sizeof line,"%04d-%02d-%02dT%02d:%02d:%02d.%03dZ %s\r\n",
             t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,t.wMilliseconds,text);
         if(size<=0 || size>=static_cast<int>(sizeof line)) return false;
-        const long long today=static_cast<long long>(time(nullptr))/86400;
         HANDLE file=CreateFileW(path(today).c_str(),FILE_APPEND_DATA|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_DELETE,
                                  nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
         if(file==INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER length={};
         DWORD bytes=0;
-        const bool ok=GetFileSizeEx(file,&length) && length.QuadPart+size<=65536 &&
+        const bool ok=GetFileSizeEx(file,&length) && length.QuadPart+size<=limit &&
            WriteFile(file,line,static_cast<DWORD>(size),&bytes,nullptr) && bytes==static_cast<DWORD>(size);
         CloseHandle(file);
         return ok;
