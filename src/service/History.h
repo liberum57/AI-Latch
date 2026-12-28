@@ -5,6 +5,7 @@
 #include <string>
 #include <cstdio>
 #include <ctime>
+#include <utility>
 
 namespace history {
 inline constexpr wchar_t Key[]=LR"(SYSTEM\CurrentControlSet\Services\AILatch)";
@@ -40,24 +41,44 @@ public:
         char body[192]={};
         snprintf(body,sizeof body,"%s filters=%d repairs=%d observed=%d watching=%d incomplete=%d",
                  state,filters,repairs,seen,watching,incomplete);
-        if(last==body && !catalogsChanged && !adapterChanged && !events) return;
-        SYSTEMTIME t={};
-        GetSystemTime(&t);
-        char line[384]={};
-        int size=snprintf(line,sizeof line,"%04d-%02d-%02dT%02d:%02d:%02dZ %s%s%s%s%s%s%s%s%s\r\n",
-            t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,body,
+        if(last==body && !catalogsChanged && !adapterChanged && !(events&~8)) {
+            // Windows reports hundreds a day while nothing changes for us. Only their number is of use.
+            if(events) ++network;
+            return;
+        }
+        char line[320]={};
+        const int size=snprintf(line,sizeof line,"%s%s%s%s%s%s%s%s%s",body,
             catalogsChanged?" coverage-change":"",adapterChanged?" adapter-change":"",
             events&1?" sleep":"",events&2?" wake":"",events&4?" session-change":"",
             events&8?" network-change":"",events&16?" clock-change":"",events&32?" history-on":"");
-        if(size<=0 || size>=static_cast<int>(sizeof line)) return;
+        if(size>0 && size<static_cast<int>(sizeof line) && write(line)) last=body;
+    }
+    // Times and counters of the service itself, in words of its own.
+    void note(const char *text) {
+        const long long today=static_cast<long long>(time(nullptr))/86400;
+        if(day!=today) rotate(today);
+        if(enabled()) write(text);
+    }
+    unsigned quiet() { return std::exchange(network,0u); } // network changes without a line
+private:
+    unsigned network=0;
+    bool write(const char *text) {
+        SYSTEMTIME t={};
+        GetSystemTime(&t);
+        char line[384]={};
+        const int size=snprintf(line,sizeof line,"%04d-%02d-%02dT%02d:%02d:%02d.%03dZ %s\r\n",
+            t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,t.wMilliseconds,text);
+        if(size<=0 || size>=static_cast<int>(sizeof line)) return false;
+        const long long today=static_cast<long long>(time(nullptr))/86400;
         HANDLE file=CreateFileW(path(today).c_str(),FILE_APPEND_DATA|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_DELETE,
                                  nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
-        if(file==INVALID_HANDLE_VALUE) return;
+        if(file==INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER length={};
         DWORD bytes=0;
-        if(GetFileSizeEx(file,&length) && length.QuadPart+size<=65536 &&
-           WriteFile(file,line,static_cast<DWORD>(size),&bytes,nullptr) && bytes==static_cast<DWORD>(size)) last=body;
+        const bool ok=GetFileSizeEx(file,&length) && length.QuadPart+size<=65536 &&
+           WriteFile(file,line,static_cast<DWORD>(size),&bytes,nullptr) && bytes==static_cast<DWORD>(size);
         CloseHandle(file);
+        return ok;
     }
 };
 }

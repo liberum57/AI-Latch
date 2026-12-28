@@ -8,6 +8,7 @@
 #include <iphlpapi.h>
 #include <fwpmu.h>
 #include <cstdlib>
+#include <deque>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -203,15 +204,16 @@ private:
             c[n].conditionValue.type=FWP_UINT64;
             c[n++].conditionValue.uint64=&luid;
         }
+        put(key,rule.layer,rule.family?rule.family:rule.span->app!=catalog::Unassigned?catalog::Names[rule.span->app]:nullptr,c,n,persistent);
+    }
+    void put(const GUID &key,const GUID &layer,const wchar_t *about,FWPM_FILTER_CONDITION0 *c,UINT32 n,bool persistent) {
         wchar_t name[]=L"AI Latch";
         FWPM_FILTER0 f={};
         f.filterKey=key;
         f.displayData.name=name;
-        if(rule.family) f.displayData.description=const_cast<wchar_t*>(rule.family);
-        else if(rule.span->app!=catalog::Unassigned)
-            f.displayData.description=const_cast<wchar_t*>(catalog::Names[rule.span->app]);
+        f.displayData.description=const_cast<wchar_t*>(about);
         f.providerKey=const_cast<GUID*>(&Provider);
-        f.layerKey=rule.layer;
+        f.layerKey=layer;
         f.subLayerKey=Sublayer;
         // A hard block: no permit from another product can override it.
         // Manual startup uses static (not dynamic) rules. They survive a service
@@ -343,7 +345,43 @@ private:
         return change;
     }
 public:
-    // When switching from an open tunnel to a block, protect live programs
+    // The first step from an open tunnel to a block: at most four filters for all folders at once,
+    // for new outgoing connections. Windows joins conditions on the same field with OR. They only
+    // add a block and are not persistent, which spares the disk. The full pass that always follows
+    // replaces them within its own transaction. False: nothing was added.
+    bool gate(const std::vector<catalog::Span> &spans,const std::vector<UINT16> &ports) {
+        if(spans.empty()) return false;
+        try {
+            std::deque<Image> images;
+            std::vector<FWPM_FILTER_CONDITION0> programs;
+            for(const auto &span:spans) { programs.emplace_back(); images.emplace_back(span).set(programs.back()); }
+            Transaction transaction(handle);
+            for(int layer=0;layer<2;++layer) for(int local=0;local<(ports.empty()?1:2);++local) {
+                auto c=programs;
+                FWPM_FILTER_CONDITION0 one={};
+                one.fieldKey=FWPM_CONDITION_FLAGS;
+                one.matchType=local?FWP_MATCH_FLAGS_ANY_SET:FWP_MATCH_FLAGS_NONE_SET;
+                one.conditionValue.type=FWP_UINT32;
+                one.conditionValue.uint32=FWP_CONDITION_FLAG_IS_LOOPBACK;
+                c.push_back(one);
+                if(local) for(const UINT16 port:ports) {
+                    one={};
+                    one.fieldKey=FWPM_CONDITION_IP_REMOTE_PORT;
+                    one.matchType=FWP_MATCH_EQUAL;
+                    one.conditionValue.type=FWP_UINT16;
+                    one.conditionValue.uint16=port;
+                    c.push_back(one);
+                }
+                const GUID key=identity(L"gate|"+std::to_wstring(layer)+L"|"+std::to_wstring(local));
+                const DWORD status=FwpmFilterDeleteByKey0(handle,&key); // of a pass that did not finish
+                if(status!=static_cast<DWORD>(FWP_E_FILTER_NOT_FOUND)) require(status,"remove gate");
+                put(key,layers()[layer],nullptr,c.data(),static_cast<UINT32>(c.size()),false);
+            }
+            transaction.commit();
+            return true;
+        } catch(const Failure &) { return false; }
+    }
+    // Without that gate, protect live programs
     // first. Add only the final block rules, without withdrawing a single old
     // filter. The full transaction below reuses their keys and always follows,
     // including after a process exit, a duplicate key or an aborted early pass.

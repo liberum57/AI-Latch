@@ -83,7 +83,7 @@ class State {
     [DllImport("powrprof.dll")] static extern int CallNtPowerInformation(int level,IntPtr input,int inputSize,out ulong output,int outputSize);
     // The service sleeps with the computer, so after waking up its time to confirm starts anew.
     public static double Age(double age,double sinceWake) { return sinceWake>=0 && sinceWake<age?sinceWake:age; }
-    static double SinceWake() { // seconds, or -1 when it has not slept since the start of Windows
+    public static double SinceWake() { // seconds, or -1 when it has not slept since the start of Windows
         ulong woke; // level 14: last wake time, in units of 100 ns since the start
         if(CallNtPowerInformation(14,IntPtr.Zero,0,out woke,8)!=0 || woke==0) return -1;
         return GetTickCount64()/1000.0-woke/1e7;

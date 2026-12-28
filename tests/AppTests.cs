@@ -160,9 +160,9 @@ static class AppTests {
         Func<int,Alert,double,Incident.Step> look=(index,problem,seconds)=>incident.Next(index,problem,now.AddSeconds(seconds));
         const Incident.Step keep=Incident.Step.Keep,close=Incident.Step.Close,show=Incident.Step.Show;
         Check(look(1,Alert.Unconfirmed,0)==keep && look(-1,Alert.None,5)==keep,"a moment after waking up stays quiet");
-        Check(look(1,Alert.Blocked,10)==keep && look(1,Alert.Blocked,15)==show && look(1,Alert.Blocked,20)==keep,"once per incident");
+        Check(look(1,Alert.Blocked,10)==show && look(1,Alert.Blocked,15)==keep && look(1,Alert.Blocked,20)==keep,"at once, and once per incident");
         Check(look(-1,Alert.None,25)==close,"recovery closes the reminder");
-        Check(look(1,Alert.Blocked,30)==keep && look(1,Alert.Blocked,35)==close && look(1,Alert.Blocked,40)==close,"Clash off and on again");
+        Check(look(1,Alert.Blocked,30)==close && look(1,Alert.Blocked,35)==close,"Clash off and on again");
         Check(look(1,Alert.Outside,45)==keep && look(1,Alert.Outside,50)==show,"a possible direct connection is never held back");
         Check(look(-1,Alert.None,55)==close && look(1,Alert.Outside,60)==keep && look(1,Alert.Outside,65)==show,"not even repeatedly");
         var files=new HashSet<RunningFile>();
@@ -187,7 +187,61 @@ static class AppTests {
         Check(Invite.Due,"first time");
         Invite.Done();
         Check(!Invite.Due,"once");
-        Check(look(1,Alert.Blocked,600)==keep && look(1,Alert.Blocked,610)==close && look(1,Alert.Blocked,616)==show,"a lasting problem is reported again");
+        Check(look(1,Alert.Blocked,600)==show && look(1,Alert.Unconfirmed,610)==keep && look(1,Alert.Unconfirmed,615)==show,"a later problem is reported again");
+        Outage();
+    }
+    // Clash is off. Order of the applications: ChatGPT and Codex, Claude, Gemini, Antigravity.
+    static void Outage() {
+        var time=new DateTime(2030,1,1,0,0,0,DateTimeKind.Utc);
+        Func<string,bool[]> run=apps=>Array.ConvertAll(apps.ToCharArray(),c=>c=='1');
+        const Incident.Step keep=Incident.Step.Keep,show=Incident.Step.Show,close=Incident.Step.Close;
+        var arrivals=new Arrivals();
+        Func<string,bool,double,int> look=(apps,cut,seconds)=>arrivals.Next(run(apps),cut,time.AddSeconds(seconds));
+        Check(look("1000",false,0)==-1 && look("1000",true,5)==-1,"open before the outage");
+        Check(look("1001",true,6)==3 && look("1001",true,7)==-1,"opened during the outage, told at once and once");
+        Check(look("1000",true,8)==-1 && look("1001",true,30)==-1 && look("1001",true,90)==-1,"opened again within a minute");
+        Check(look("1000",true,92)==-1 && look("1001",true,94)==3,"opened again later");
+        Check(look("1111",true,96)==1 && look("1111",true,97)==2 && look("1111",true,98)==-1,"two at once, one after the other");
+        Check(look("1111",false,105)==-1 && look("1111",true,300)==-1,"off and on again is no new application");
+        arrivals=new Arrivals();
+        Check(look("0001",true,0)==-1 && look("0001",true,20)==-1,"open before the first look");
+        arrivals=new Arrivals();
+        look("0000",false,0); arrivals.Told(3,run("0001"),time.AddSeconds(4));
+        Check(look("0001",true,5)==-1,"already told by the ordinary reminder");
+        // Both parts together: one reminder for the outage, one for the application opened later.
+        var incident=new Incident();
+        Func<int,double,Incident.Step> next=(index,seconds)=>incident.Next(index,Alert.Blocked,time.AddSeconds(seconds));
+        Check(next(0,0)==show && next(0,1)==keep && next(1,2)==keep,"told at first sight, and another first application is the same outage");
+        incident.Told(3,time.AddSeconds(20));
+        Check(next(0,22)==keep && next(3,24)==keep,"the reminder about the new application stays");
+        Check(incident.Next(-1,Alert.None,time.AddSeconds(30))==close && next(0,35)==close && next(0,79)==close && next(0,81)==show,"on and off within a minute stays quiet, unless it lasts");
+        incident=new Incident();
+        int shown=0;
+        for(int t=0;t<600;t++) if(incident.Next(t/5%2==1?0:-1,t/5%2==1?Alert.Blocked:Alert.None,time.AddSeconds(t))==show) shown++;
+        Check(shown>=9 && shown<=10,"switched every five seconds, once a minute");
+        // Sign-in and waking up.
+        Check(Watcher.Early(false,5,-1) && !Watcher.Early(false,31,-1) && !Watcher.Early(true,5,-1),"Clash may start after us");
+        Check(Watcher.Early(true,9999,3) && !Watcher.Early(true,9999,16),"a moment after waking up");
+        // The record of what was shown.
+        string folder=Path.Combine(Path.GetTempPath(),"AILatchTest-"+Guid.NewGuid().ToString("N"));
+        try {
+            Notices.Append(folder,"shown Blocked",time); Notices.Append(folder,"cleared",time.AddDays(1));
+            Check(Directory.GetFiles(folder).Length==2 && File.ReadAllText(Path.Combine(folder,"notices-"+(time.Ticks/TimeSpan.TicksPerDay)%7+".log"))=="2030-01-01T00:00:00.000Z shown Blocked\r\n","one file a day");
+            Notices.Append(folder,"next week",time.AddDays(7));
+            Check(Directory.GetFiles(folder).Length==2 && !File.ReadAllText(Path.Combine(folder,"notices-"+(time.Ticks/TimeSpan.TicksPerDay)%7+".log")).Contains("Blocked"),"a week later the file starts anew");
+        } finally { if(Directory.Exists(folder)) Directory.Delete(folder,true); }
+        // Both kinds look and read differently.
+        using(var gone=new Reminder(1,Alert.Blocked,true)) using(var opened=new Reminder(3,Alert.Blocked,true,false,true)) using(var direct=new Reminder(1,Alert.Halted,true)) {
+            Check(gone.AccessibleName.Contains("Clash 已断开") && opened.AccessibleName.Contains("没有网络") && direct.AccessibleName.Contains("检测到直连"),"three reminders");
+            string save=Environment.GetEnvironmentVariable("LATCH_REMINDERS");
+            var tones=new List<int>();
+            foreach(var card in new[]{gone,opened,direct}) using(var image=new Bitmap(card.Width,card.Height)) {
+                card.DrawToBitmap(image,new Rectangle(Point.Empty,card.Size));
+                tones.Add(image.GetPixel(card.Width/2,1).ToArgb());
+                if(!String.IsNullOrEmpty(save)) image.Save(Path.Combine(save,"reminder"+tones.Count+".png"),ImageFormat.Png);
+            }
+            Check(tones[0]==Look.Amber.ToArgb() && tones[1]==tones[0] && tones[2]==Look.Red.ToArgb(),"amber for offline, red for direct");
+        }
     }
     static void Icons() {
         var good=Sample("protected");

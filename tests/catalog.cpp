@@ -84,8 +84,91 @@ static void silence() {
     { const Pipe pipe(L"mihomo-lab",rule); expect(core.refresh(true) && core.way.observed && !core.way.direct,"only an answer lifts it"); }
     expect(core.refresh(true,true) && !core.way.observed,"no patience after the adapter changed");
 }
+// A log line as the core writes it. The arrow is escaped there.
+static clash::Hint hear(const std::string &payload,const char *type="info") {
+    clash::Hint hint;
+    clash::hear(std::string(R"({"type":")")+type+R"(","payload":")"+payload+"\"}",hint);
+    return hint;
+}
+static void lines() {
+    const std::string to=R"( --\u003e )";
+    const auto rule=hear("[TCP] 198.18.0.1:5000(claude.exe)"+to+"api.anthropic.com:443 match DomainSuffix(anthropic.com) using DIRECT");
+    expect(rule.direct && !rule.mode,"a rule without a node");
+    expect(hear("[UDP] 198.18.0.1:5000(Codex.exe)"+to+"chatgpt.com:443 match Match using Main[DIRECT]").direct,"a group that ends without a node");
+    expect(hear("[TCP] 198.18.0.1:5000(claude)"+to+"claude.ai:443 doesn't match any rule using DIRECT").direct,"no rule at all");
+    expect(hear("[TCP] 198.18.0.1:5000(claude.exe, uid=1000)"+to+"claude.ai:443 match Match using DIRECT").direct,"with a user number");
+    expect(!hear("[TCP] 198.18.0.1:5000(claude.exe)"+to+"claude.ai:443 match Match using Main[Node]").direct,"a node");
+    expect(!hear("[TCP] 198.18.0.1:5000(claude.exe)"+to+"claude.ai:443 match Match using DIRECT[Node]").direct,"a group with that name");
+    expect(!hear("[TCP] 198.18.0.1:5000(chrome.exe)"+to+"claude.ai:443 match Match using DIRECT").direct,"another program");
+    expect(!hear("[TCP] 198.18.0.1:5000(claude.exe)"+to+"claude.ai.example.cn:443 match Match using DIRECT").direct,"another host");
+    expect(!hear("[TCP] 198.18.0.1:5000"+to+"claude.ai:443 match Match using DIRECT").direct,"no program named");
+    for(const char *exit:{"DIRECT","GLOBAL"}) {
+        const auto whole=hear("[TCP] 198.18.0.1:5000(chrome.exe)"+to+"example.com:443 using "+exit);
+        expect(whole.mode && !whole.direct,"the mode decided");
+    }
+    expect(!hear("[TCP] 198.18.0.1:5000(chrome.exe)"+to+"example.com:443 using Node").mode,"an entry with a node of its own");
+    for(const char *odd:{"","DIRECT","[TCP] using DIRECT","[TCP]  using DIRECT","[TCP] ( --> :  using DIRECT","[TCP] a)( --> b:1 match x using DIRECT"}) {
+        const auto none=hear(odd);
+        expect(!none.direct && !none.mode,"odd line");
+    }
+    clash::Hint broken;
+    clash::hear("{\"payload\":\"DIRECT",broken);
+    expect(!broken.direct && !broken.mode,"half a line");
+}
+// The stream over a real pipe, with a name that no core uses. Lines arrive cut into pieces.
+static void stream() {
+    const std::wstring name=L"latch-feed-"+std::to_wstring(GetCurrentProcessId());
+    const auto serve=[&](std::vector<std::string> pieces) {
+        const HANDLE h=CreateNamedPipeW((L"\\\\.\\pipe\\"+name).c_str(),PIPE_ACCESS_DUPLEX,PIPE_TYPE_BYTE|PIPE_WAIT,1,4096,4096,0,nullptr);
+        return std::thread([h,pieces] {
+            char ask[512];
+            DWORD size=0;
+            if(ConnectNamedPipe(h,nullptr) || GetLastError()==ERROR_PIPE_CONNECTED) {
+                ReadFile(h,ask,sizeof ask,&size,nullptr);
+                for(const auto &piece:pieces) { WriteFile(h,piece.data(),static_cast<DWORD>(piece.size()),&size,nullptr); Sleep(20); }
+                FlushFileBuffers(h);
+            }
+            CloseHandle(h);
+        });
+    };
+    const auto run=[](clash::Feed &feed) { // until the other side ends it
+        clash::Hint all;
+        while(feed.signal() && WaitForSingleObject(feed.signal(),3000)==WAIT_OBJECT_0) {
+            const auto one=feed.take();
+            all.mode|=one.mode; all.direct|=one.direct;
+        }
+        return all;
+    };
+    const std::string line=R"({"type":"info","payload":"[TCP] 198.18.0.1:1(claude.exe) --\u003e claude.ai:443 match Match using DIRECT"})""\n";
+    {
+        auto server=serve({"HTTP/1.0 200 OK\r\nA: b\r\n","\r\n"+line.substr(0,40),line.substr(40)+"{}\n"});
+        clash::Feed feed;
+        feed.follow(L"");
+        expect(!feed.signal(),"nobody to follow");
+        feed.follow(name);
+        expect(feed.signal() && !feed.live(),"not in use before its first answer");
+        const auto hint=run(feed);
+        expect(hint.direct && !hint.mode && feed.heard==2,"a line in pieces");
+        expect(!feed.live() && !feed.signal(),"the end is noticed");
+        server.join();
+    }
+    {
+        auto server=serve({"HTTP/1.0 401 Unauthorized\r\n\r\n"+line});
+        clash::Feed feed;
+        feed.follow(name);
+        expect(!run(feed).direct && !feed.live(),"a refusal is no report");
+        server.join();
+    }
+    {
+        clash::Feed feed;
+        feed.follow(name);
+        expect(!feed.signal(),"no such pipe");
+    }
+}
 int wmain() {
     using namespace catalog;
+    lines();
+    stream();
     const std::wstring v=L"\\device\\harddiskvolume3\\";
     expect(acceptable(v+L"program files\\windowsapps\\openai.",false),"package prefix");
     expect(acceptable(v+L"windowsapps\\claude_",false),"package on another volume");

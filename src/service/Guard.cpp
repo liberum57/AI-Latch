@@ -106,7 +106,16 @@ struct Report {
     std::string ranges; // stamps of the active ranges, 16 digits each
 };
 constexpr int Interval=60; // seconds between two confirmations
-constexpr DWORD ModeCheck=250,ProcessCheck=2000;
+// The mode is asked for often only while an AI application runs. The core reports new connections
+// by itself, and with that the long list of connections is needed rarely. Without it, in Global mode
+// and while already blocked the slower pace remains.
+constexpr DWORD ModeCheck=100,FullCheck=250,IdleCheck=1000,ProcessCheck=2000,HintGap=25;
+double clockNow() { // milliseconds
+    static const double rate=[] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 1000.0/static_cast<double>(f.QuadPart); }();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return static_cast<double>(now.QuadPart)*rate;
+}
 void WINAPI networkChanged(void*,MIB_IPINTERFACE_ROW*,MIB_NOTIFICATION_TYPE) { InterlockedOr(&events,8); SetEvent(wake); }
 bool touch(const std::wstring &file) {
     HANDLE h=CreateFileW(file.c_str(),FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
@@ -171,6 +180,14 @@ class Worker {
     catalog::InstallWatch installs;
     std::vector<catalog::Span> spans;
     clash::Core core;
+    clash::Feed feed;
+    std::set<catalog::Span> active; // folders of the AI programs that run, at most two seconds old
+    bool evidence=false;
+    const char *source="check"; // what led to the last question
+    double clear=0,closed=0,gateTime=0; // last answer without a direct exit, and the first block after it
+    const char *first=nullptr; // how that first block was made, until the full pass is done
+    struct { unsigned checks=0,missed=0; double slowest=0; unsigned long long heard=0; } tally1h;
+    ULONGLONG nextHealth=0;
     Decision saved;
     history::Log log{folder(self())};
     void record(bool paths=false,bool moved=false) {
@@ -180,7 +197,7 @@ class Worker {
                    paths,moved,InterlockedExchange(&events,0));
     }
     UINT64 current=0,adapter=0; // the adapter that may be used, and the one that is there
-    ULONGLONG nextScan=0,nextInstall=0,nextGlance=0,nextProcess=0,nextSubscribe=0;
+    ULONGLONG nextScan=0,nextInstall=0,nextGlance=0,nextProcess=0,nextSubscribe=0,nextHint=0;
     bool settled=false,told=false,grown=false;
     HANDLE changes[filters::Engine::Layers]={},network=nullptr;
     Report report;
@@ -217,16 +234,52 @@ class Worker {
         bool changed=false;
         const bool confirm=InterlockedExchange(&acknowledge,0)!=0;
         if(adapterChanged || confirm || now>=nextGlance) {
-            changed=core.refresh(adapter!=0,adapterChanged,confirm && adapter!=0);
-            nextGlance=GetTickCount64()+(adapterChanged || core.way.observed?ModeCheck:ProcessCheck);
+            core.pushed=feed.live();
+            const double begin=clockNow();
+            changed=core.refresh(adapter!=0,adapterChanged,confirm && adapter!=0,std::exchange(evidence,false));
+            const double cost=clockNow()-begin;
+            if(core.way.observed) feed.follow(core.name());
+            if(core.way.observed && !core.way.direct) clear=begin; // it was true at some time after this
+            ++tally1h.checks;
+            if(!core.way.observed) ++tally1h.missed;
+            tally1h.slowest=std::max(tally1h.slowest,cost);
+            nextGlance=GetTickCount64()+(adapterChanged?FullCheck:!core.way.observed?ProcessCheck:
+                active.empty()?IdleCheck:feed.live() && core.way.rules && !core.way.direct?ModeCheck:FullCheck);
         }
         if(!spans.empty() && now>=nextProcess) {
             nextProcess=now+ProcessCheck;
             const bool previous=report.incomplete;
-            if(catalog::running(spans,report.incomplete)) changed=grown=true;
+            std::set<catalog::Span> live;
+            if(catalog::running(spans,report.incomplete,&live)) changed=grown=true;
+            // The first one was just opened. Know the mode now, not at the slow pace.
+            if(active.empty() && !live.empty()) nextGlance=std::min(nextGlance,now);
+            active.swap(live);
             if(previous!=report.incomplete) changed=true;
         }
         return changed;
+    }
+    // Only a block that is not in force yet is urgent. Close first, everything else can wait.
+    bool rush() {
+        if(!settled || !current || report.way.direct || !core.way.direct) return false;
+        if(first) return true;
+        const double begin=clockNow();
+        first=engine->gate(spans,core.way.ports)?"gate":"programs";
+        if(*first!='g') engine->closeLive(active,core.way.ports,automatic());
+        closed=clockNow();
+        gateTime=closed-begin;
+        return true;
+    }
+    // One line an hour shows whether the checks keep their pace on this computer.
+    void health(ULONGLONG now) {
+        if(now<nextHealth) return;
+        if(nextHealth) {
+            char text[200]={};
+            snprintf(text,sizeof text,"health checks=%u unanswered=%u slowest=%.1fms feed=%d reported=%llu network-changes=%u",
+                     tally1h.checks,tally1h.missed,tally1h.slowest,feed.live(),feed.heard-tally1h.heard,log.quiet());
+            log.note(text);
+        }
+        tally1h={0,0,0,feed.heard};
+        nextHealth=now+3600000;
     }
     void tally() {
         for(int &n:report.spans) n=0;
@@ -250,16 +303,29 @@ public:
         if(!report.watching) next=std::min(next,nextSubscribe);
         const DWORD timeout=!healthy()?3000:now>=next?0:static_cast<DWORD>(next-now);
         std::vector<HANDLE> signals{wake};
+        const HANDLE news=healthy()?feed.signal():nullptr;
+        if(news) signals.push_back(news);
         if(healthy()) installs.events(signals);
         const DWORD count=static_cast<DWORD>(signals.size());
         const DWORD reason=WaitForMultipleObjects(count,signals.data(),FALSE,timeout);
         if(reason==WAIT_OBJECT_0) Sleep(150); // adapters and rules change in bursts
+        else if(news && reason==WAIT_OBJECT_0+1) {
+            const auto hint=feed.take();
+            const auto tick=GetTickCount64();
+            source="check";
+            if(hint.direct && !core.way.rule) { evidence=true; nextGlance=0; source="rule-report"; }
+            // A connection without a rule while we believe in rules: the mode has changed.
+            else if(hint.mode && core.way.rules && !core.way.direct && tick>=nextHint) { nextHint=tick+HintGap; nextGlance=0; source="mode-report"; }
+            // Many reports must not hold up what is due anyway.
+            if(tick>=nextScan || (!report.watching && tick>=nextSubscribe) || (tick>=nextInstall && installs.pending())) return true;
+            return tick>=std::min(nextGlance,nextProcess) && glance();
+        }
         else if(reason>WAIT_OBJECT_0 && reason<WAIT_OBJECT_0+count) {
             const auto tick=GetTickCount64();
             if(nextInstall>tick) WaitForSingleObject(wake,static_cast<DWORD>(nextInstall-tick));
         } else if(reason==WAIT_FAILED) WaitForSingleObject(wake,3000);
         else if(reason==WAIT_TIMEOUT && healthy() && GetTickCount64()<nextScan &&
-                (report.watching || GetTickCount64()<nextSubscribe)) return glance(); // nothing else is due
+                (report.watching || GetTickCount64()<nextSubscribe)) { source="check"; return glance(); } // nothing else is due
         return true;
     }
     // One idempotent pass. Rules that are already right stay, so open connections survive.
@@ -268,6 +334,8 @@ public:
         bool paths=false,adapterMoved=false;
         try {
             if(!engine) { engine.reset(new filters::Engine); nextSubscribe=0; }
+            const double begin=clockNow();
+            rush();
             subscribe(GetTickCount64());
             bool rescanned=false;
             const auto now=GetTickCount64();
@@ -300,9 +368,8 @@ public:
             const bool moved=there!=adapter;
             adapter=there;
             glance(moved);
-            const bool urgent=settled && current!=0 && !report.way.direct && core.way.direct;
-            std::set<catalog::Span> live;
-            if(urgent && catalog::running(spans,report.incomplete,&live)) grown=true;
+            const bool urgent=rush();
+            if(urgent && catalog::running(spans,report.incomplete)) grown=true;
             request.receive(spans,grown);
             rescanned|=grown;
             grown=false;
@@ -311,8 +378,20 @@ public:
             const bool keep=automatic(),same=core.way==report.way;
             // Close even if persistence failed. Never report a healthy pass in that case.
             const bool stored=!core.way.direct || saved.remember(core.way);
-            if(urgent) engine->closeLive(live,core.way.ports,keep);
             const auto change=engine->apply(spans,luid,core.way.ports,keep);
+            if(urgent || moved) {
+                // window: at most this long after the last answer that still named a node. Not a proof
+                // that anything was sent in it.
+                char text[200]={};
+                const double done=clockNow();
+                if(urgent) snprintf(text,sizeof text,"timing block cause=%s by=%s window=%.0fms first=%.1fms(%s) complete=%.0fms running=%zu",
+                    core.way.rule?"rule":"mode",source,clear>0?closed-clear:-1.0,gateTime,first,done-begin,active.size());
+                else snprintf(text,sizeof text,"timing adapter=%s complete=%.0fms added=%d removed=%d running=%zu",
+                    there?"up":"gone",done-begin,change.added,change.removed,active.size());
+                log.note(text);
+            }
+            first=nullptr;
+            health(GetTickCount64());
             if(!stored || !saved.remember(core.way)) throw filters::Failure("save block state",ERROR_WRITE_FAULT);
             paths=rescanned;
             adapterMoved=moved;
@@ -331,6 +410,7 @@ public:
         } catch(const filters::Failure &e) {
             // Persistent filters stay as they are. Start over with a new connection.
             settled=false;
+            first=nullptr;
             engine.reset();
             for(HANDLE &change:changes) change=nullptr; // they ended with the connection
             report.watching=false;

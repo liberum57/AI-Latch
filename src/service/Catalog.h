@@ -242,7 +242,7 @@ public:
     }
     void reset() { close(); }
     void listen(HKEY hive,const std::wstring &path,REGSAM view) {
-        if(lists.size()>=MAXIMUM_WAIT_OBJECTS-1) return; // one place belongs to the service itself
+        if(lists.size()>=MAXIMUM_WAIT_OBJECTS-2) return; // two places belong to the service itself
         HKEY key;
         const LONG result=RegOpenKeyExW(hive,path.c_str(),0,KEY_NOTIFY|view,&key);
         const bool subtree=result==ERROR_SUCCESS;

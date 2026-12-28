@@ -20,6 +20,7 @@ struct Way {
     bool direct=false;         // the protected applications must be offline
     bool rule=false;           // a matching direct connection needs explicit acknowledgement
     bool inspected=false;      // a readable connections snapshot or a whole-core decision
+    bool rules=false;          // answered in Rule mode. Not a change by itself
     std::vector<UINT16> ports; // the local proxy ports, which lead the same way. Only while direct
     bool operator==(const Way &o) const { return observed==o.observed && direct==o.direct && rule==o.rule && inspected==o.inspected && ports==o.ports; }
 };
@@ -105,6 +106,7 @@ template<class Ask> bool read(Ask ask,Way &way,bool &adapter,bool inspect=false,
         Way now;
         now.observed=true;
         now.direct=mode==L"direct";
+        now.rules=mode==L"rule";
         if(mode==L"global") {
             std::vector<std::string> visited;
             std::string name="GLOBAL";
@@ -147,12 +149,22 @@ template<class Ask> bool read(Ask ask,Way &way,bool &adapter,bool inspect=false,
     } catch(const winrt::hresult_error &) { return false; }
 }
 
+// Whoever made the pipe learns who asks, but cannot act as this service. Between two clients
+// the pipe is busy for a moment. That is no missing answer.
+inline HANDLE open(const std::wstring &name,ULONGLONG end) {
+    const auto path=L"\\\\.\\pipe\\"+name;
+    for(;;) {
+        const HANDLE pipe=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr);
+        if(pipe!=INVALID_HANDLE_VALUE || GetLastError()!=ERROR_PIPE_BUSY) return pipe;
+        const ULONGLONG now=GetTickCount64();
+        if(now>=end || !WaitNamedPipeW(path.c_str(),static_cast<DWORD>(end-now))) return INVALID_HANDLE_VALUE;
+    }
+}
 // One request. Everything together ends at the given time, also when the other side hangs.
 inline std::string request(const std::wstring &name,const std::string &what,ULONGLONG end) {
     if(GetTickCount64()>=end) return "";
-    // Whoever made the pipe learns who asks, but cannot act as this service.
-    const HANDLE pipe=CreateFileW((L"\\\\.\\pipe\\"+name).c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,
-        FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr);
+    const HANDLE pipe=open(name,end);
     if(pipe==INVALID_HANDLE_VALUE) return "";
     std::string all;
     bool whole=false;
@@ -190,13 +202,135 @@ inline std::string request(const std::wstring &name,const std::string &what,ULON
     return all.substr(body+4);
 }
 
+// What the core reports about one new connection, right after it was made.
+struct Hint {
+    bool mode=false;   // no rule was used, so the mode has to be asked for
+    bool direct=false; // a rule sent an AI process to its own service without a node
+};
+// One line of its log: "[TCP] address(process) --> host:port match Rule(..) using Group[Exit]".
+// Without a rule the mode decided. Nothing of the text is kept.
+inline void hear(const std::string &line,Hint &hint) {
+    if(line.find("DIRECT")==std::string::npos && line.find("GLOBAL")==std::string::npos) return; // nearly all of them
+    using namespace winrt::Windows::Data::Json;
+    try {
+        const std::wstring text(JsonObject::Parse(winrt::to_hstring(line)).GetNamedString(L"payload").c_str());
+        if(!catalog::starts(text,L"[TCP] ") && !catalog::starts(text,L"[UDP] ")) return;
+        const size_t arrow=text.find(L" --> "),by=text.rfind(L" using ");
+        if(arrow==std::wstring::npos || by==std::wstring::npos || by<arrow+5) return;
+        const auto exit=text.substr(by+7);
+        auto host=text.substr(arrow+5,by-arrow-5);
+        const size_t space=host.find(L' ');
+        if(space==std::wstring::npos) { hint.mode|=exit==L"DIRECT" || exit==L"GLOBAL"; return; }
+        constexpr wchar_t last[]=L"[DIRECT]";
+        constexpr size_t size=std::size(last)-1;
+        if(exit!=L"DIRECT" && (exit.size()<size || exit.compare(exit.size()-size,size,last))) return;
+        const auto from=text.substr(0,arrow);
+        const size_t open=from.find(L'('),close=from.rfind(L')');
+        if(open==std::wstring::npos || close==std::wstring::npos || close<open) return;
+        auto process=from.substr(open+1,close-open-1);
+        process=process.substr(0,process.rfind(L", uid="));
+        int app=catalog::named(process);
+        if(app<0) app=catalog::named(process+L".exe");
+        host=host.substr(0,space);
+        if(app>=0 && service(app,host.substr(0,host.rfind(L':')))) hint.direct=true;
+    } catch(const winrt::hresult_error &) { } // the regular checks remain
+}
+// The log as the core sends it, whatever level it writes itself. One open pipe and no thread. It
+// makes a check come earlier and replaces none: a lost line or a silent core changes nothing.
+class Feed {
+    std::wstring name;
+    HANDLE pipe=INVALID_HANDLE_VALUE,ready=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    OVERLAPPED work={};
+    std::vector<char> part;
+    std::string rest;
+    bool headed=false;
+    ULONGLONG retry=0;
+    bool listen() {
+        work={};
+        work.hEvent=ready;
+        ResetEvent(ready);
+        return ReadFile(pipe,part.data(),static_cast<DWORD>(part.size()),nullptr,&work) || GetLastError()==ERROR_IO_PENDING;
+    }
+    void shut() { CloseHandle(pipe); pipe=INVALID_HANDLE_VALUE; headed=false; rest.clear(); }
+public:
+    unsigned long long heard=0;
+    Feed()=default;
+    Feed(const Feed&)=delete;
+    Feed &operator=(const Feed&)=delete;
+    ~Feed() { close(); if(ready) CloseHandle(ready); }
+    void close() {
+        if(pipe==INVALID_HANDLE_VALUE) return;
+        DWORD size=0;
+        CancelIoEx(pipe,&work);
+        GetOverlappedResult(pipe,&work,&size,TRUE); // the buffer is free again
+        shut();
+    }
+    bool live() const { return pipe!=INVALID_HANDLE_VALUE && headed; }
+    HANDLE signal() const { return pipe==INVALID_HANDLE_VALUE?nullptr:ready; }
+    // Follow the core that owns the adapter. An empty name is a moment without an answer.
+    void follow(const std::wstring &core) {
+        const ULONGLONG now=GetTickCount64();
+        if(core.empty() || !ready || (pipe!=INVALID_HANDLE_VALUE && core==name) || now<retry) return;
+        close();
+        retry=now+5000;
+        name=core;
+        part.resize(16384);
+        pipe=open(name,now+100);
+        if(pipe==INVALID_HANDLE_VALUE) return;
+        const std::string ask="GET /logs?level=info HTTP/1.0\r\nHost: localhost\r\n\r\n";
+        work={};
+        work.hEvent=ready;
+        ResetEvent(ready);
+        DWORD size=0;
+        const BOOL started=WriteFile(pipe,ask.data(),static_cast<DWORD>(ask.size()),nullptr,&work);
+        if(!started && GetLastError()!=ERROR_IO_PENDING) { shut(); return; }
+        if(WaitForSingleObject(ready,100)!=WAIT_OBJECT_0) CancelIoEx(pipe,&work);
+        if(!GetOverlappedResult(pipe,&work,&size,TRUE) || size!=ask.size() || !listen()) shut();
+    }
+    // Only after the signal. An ended or strange stream is closed and tried again later.
+    Hint take() {
+        Hint hint;
+        DWORD size=0;
+        const bool ok=GetOverlappedResult(pipe,&work,&size,FALSE)!=0;
+        if(!ok && GetLastError()==ERROR_IO_INCOMPLETE) return hint;
+        if(!ok || !size) { shut(); return hint; }
+        rest.append(part.data(),size);
+        if(!headed) {
+            const size_t body=rest.find("\r\n\r\n");
+            if(body!=std::string::npos) {
+                if(rest.compare(0,12,"HTTP/1.0 200") && rest.compare(0,12,"HTTP/1.1 200")) { shut(); retry=GetTickCount64()+60000; return hint; }
+                rest.erase(0,body+4);
+                headed=true;
+            }
+        }
+        if(headed) {
+            size_t from=0;
+            for(size_t end;(end=rest.find('\n',from))!=std::string::npos;from=end+1) { ++heard; hear(rest.substr(from,end-from),hint); }
+            rest.erase(0,from);
+        }
+        if(rest.size()>(1u<<20) || !listen()) shut();
+        return hint;
+    }
+};
+
 class Core {
     std::wstring known; // the pipe that answered last
     bool missed=false;   // one silent moment, not reported yet
-    bool ask(const std::wstring &name,Way &answer,bool &adapter,ULONGLONG end,bool confirm) {
-        return read([&](const std::string &what) { return request(name,what,end); },answer,adapter,true,way.rule,confirm);
+    ULONGLONG nextInspect=0;
+    // The list of connections is by far the largest answer. While the core reports every new
+    // connection by itself, the list only confirms that nothing was missed.
+    bool ask(const std::wstring &name,Way &answer,bool &adapter,ULONGLONG end,bool confirm,bool evidence) {
+        const bool inspect=!pushed || confirm || evidence || !way.observed || !way.inspected || !way.rules || GetTickCount64()>=nextInspect;
+        if(!read([&](const std::string &what) { return request(name,what,end); },answer,adapter,inspect,way.rule || evidence,confirm && !evidence)) return false;
+        if(!answer.rules) return true;
+        if(inspect) nextInspect=GetTickCount64()+Inspect;
+        else if(adapter) answer.inspected=true; // by the last list, and by every line since
+        return true;
     }
 public:
+    static constexpr ULONGLONG Inspect=2000;
+    bool pushed=false; // a feed of new connections is open
+    const std::wstring &name() const { return known; }
     static std::vector<std::wstring> pipes() {
         std::vector<std::wstring> out;
         WIN32_FIND_DATAW item;
@@ -215,13 +349,15 @@ public:
     // Only a fresh answer from the TUN owner can lift a previous Direct decision.
     // Every pipe has its own share of the time, so one that hangs cannot hide the others.
     // present: a tunnel is up. Then a core without one has no say, however it is set itself.
-    bool refresh(bool present,bool adapterChanged=false,bool confirm=false) {
+    // evidence: the core reported a direct connection of an AI application. It counts even when
+    // that connection is over or the core does not answer now.
+    bool refresh(bool present,bool adapterChanged=false,bool confirm=false,bool evidence=false) {
         const ULONGLONG begin=GetTickCount64(),end=begin+800;
         Way now=way,other;
         now.observed=false;
         bool adapter=false;
         const std::wstring previous=known;
-        const bool answered=!known.empty() && ask(known,other,adapter,begin+500,confirm);
+        const bool answered=!known.empty() && ask(known,other,adapter,begin+500,confirm,evidence);
         bool heard=answered;
         if(answered && adapter) now=other;
         else {
@@ -231,7 +367,7 @@ public:
             if(answered && other.direct && !way.rule) { now=other; now.observed=false; }
             for(const auto &name:pipes()) {
                 if(name==previous || GetTickCount64()>=end) continue;
-                if(!ask(name,other,adapter,std::min(end,GetTickCount64()+250),confirm)) continue;
+                if(!ask(name,other,adapter,std::min(end,GetTickCount64()+250),confirm,evidence)) continue;
                 heard|=adapter || !present;
                 if(!adapter) {
                     if(!present && other.direct && !now.direct) { now=other; now.observed=false; }
@@ -247,6 +383,7 @@ public:
         if(!now.observed) now.inspected=false;
         if(heard || adapterChanged) missed=false;
         else if(way.observed && !missed) { missed=true; now.observed=true; now.inspected=way.inspected; }
+        if(evidence) now.direct=now.rule=true;
         const bool changed=!(now==way);
         way=now;
         return changed;

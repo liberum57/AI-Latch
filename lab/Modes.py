@@ -121,6 +121,25 @@ def copies(count):
             proc.wait(timeout=5)
 
 
+def paced(token):
+    """Five switches to Direct while an application is open. The service writes down how long each took."""
+    image = CLIENT.with_name("gemini.exe")
+    shutil.copyfile(CLIENT, image)
+    app = subprocess.Popen([str(image), "hold"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    try:
+        time.sleep(3)
+        for _ in range(5):
+            retry(CLIENT)  # also a line in the log that the service follows
+            time.sleep(random.uniform(0.3, 1.2))
+            switch(token, "direct")
+            state("waiting", "timed direct to offline", 10, direct=True)
+            switch(token, "rule")
+            state("protected", "timed direct to online", 10, direct=False)
+    finally:
+        app.kill()
+        app.wait(timeout=5)
+
+
 def rule_trip(wire):
     """A live, named connection through the real core, terminated on the same VM."""
     image = CLIENT.with_name("gemini.exe")
@@ -161,7 +180,11 @@ def rule_trip(wire):
     logs = list(INSTALLED.glob("events-*.log"))
     expect(0 < len(logs) <= 7 and all(p.stat().st_size <= 65536 for p in logs), True)
     data = "".join(p.read_text("ascii") for p in logs)
+    for line in data.splitlines():
+        if " timing block " in line:
+            print("TIMING", line, flush=True)
     expect("rule-block" in data and "protected" in data, True)
+    expect("(gate)" in data and "(programs)" not in data, True)
     expect(any(text in data for text in ("gemini", "127.0.0.1", "google.com", "38650", "\\", "://")), False)
 
 
@@ -172,6 +195,7 @@ def main():
     CLIENT.parent.mkdir(parents=True)
     shutil.copyfile("GuardTestClient.exe", CLIENT)
     guard("install")
+    guard("record-on")
     stuck("a-mihomo-stuck")
     aside, core = beside(), None
     try:
@@ -263,6 +287,7 @@ def main():
         case("15 quick changes of mode, then rule", state, "protected", "flips to protected", observed=True, direct=False)
         case("after the changes: proxy", retry, CLIENT)
         case("after the changes: physical address refused", denied, wire, CLIENT, "tcp-bound")
+        case("five timed switches to Direct", paced, token)
         case("20 programs from unknown places", copies, 20)
         case("every rule is in place", until, lambda: rules() == status().get("filters"), "all rules")
         case("notifications still active", lambda: expect((status().get("watching"), status().get("watchError")), (True, 0)))
