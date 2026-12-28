@@ -19,7 +19,7 @@ Formerly AI-TUN-Guard. Open the new version and install it over the old name. Pr
 
 **Requirements**: 64-bit Windows 11 24H2 or later (Windows 10 22H2 and earlier Windows 11 can install it and get folder rules only. They are untested themselves. Windows Server 2022, which has no package rules either, passes the tests), and the Clash client described above. Nothing else to configure or install.
 
-Version 1.3.1 blocks all protected apps when it detects Direct mode, a direct Global exit, or a matching AI connection routed directly in Rule mode. **Detection takes time and an initial request can escape.** See the [validation record](docs/VALIDATION.md).
+Version 1.4.0 blocks all protected apps when it detects Direct mode, a direct Global exit, or a matching AI connection routed directly in Rule mode. **Detection takes time and an initial request can escape.** See the [validation record](docs/VALIDATION.md).
 
 **Use**. Download `AI-Latch.exe` from [Releases](https://github.com/liberum57/AI-Latch/releases/latest), open it, choose Install. If no Clash adapter is found, it asks before installing. Once the window shows Protected, close it. If it shows Needs attention, read the reason before using AI apps. If it shows AI apps are offline, open Clash Verge and turn on Tun Mode. To upgrade, choose Check now and then Update now in Settings, or open the newer file and choose Update. Do not uninstall first. If the new service fails to start, the installer attempts to restore the previous service and window. Check protection before using AI apps again.
 
