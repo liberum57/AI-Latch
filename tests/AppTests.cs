@@ -344,6 +344,16 @@ static class AppTests {
         door.Look(none,true,at(822),at(823),true,()=> { rechecks++; return true; });
         step=door.Look(list(new[]{desk(3,824),desk(1,824)}),true,at(822),at(824.1),true,()=> { rechecks++; return false; });
         Check(rechecks==1 && step.Count==2 && step.TrueForAll(s=>!s.Closing && !s.Notify),"a fresh report prevents closing a manual launch after recovery");
+        // Right after sign-in Clash may still be starting. That exception ends, and never returns for the same program.
+        var early=new Door(at(0),at(0));
+        early.Look(none,true,at(1),at(2),true);
+        step=early.Look(list(new[]{desk(3,89)}),true,at(1),at(89.1),true);
+        Check(step.Count==1 && !step[0].Closing,"started within 90 seconds of signing in: stays open");
+        Check(!early.Look(list(new[]{desk(3,89)}),true,at(1),at(200),true).Exists(s=>s.Closing),"and still does later in the same outage");
+        step=early.Look(list(new[]{desk(3,89),desk(1,91)}),true,at(1),at(201),true);
+        Check(step.Count==1 && step[0].App==1 && step[0].Closing && step[0].Notify,"started after that: closed as usual");
+        var signedIn=Door.SignedIn();
+        Check(!signedIn.HasValue || signedIn.Value<DateTime.UtcNow && signedIn.Value>DateTime.UtcNow.AddYears(-1),"a plausible time of signing in");
         var replacement=new Door();
         replacement.Look(list(new[]{desk(3,-1)}),false,time,time,true);
         step=replacement.Look(list(new[]{desk(3,24)}),true,at(20),at(24.1),true);

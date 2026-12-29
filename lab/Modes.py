@@ -148,6 +148,34 @@ def running(image):
     return [int(line) for line in found.split()]
 
 
+def cards(number):
+    """Visible windows of one process."""
+    user, found = ctypes.WinDLL("user32"), []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    def look(window, _):
+        owner = ctypes.c_ulong()
+        user.GetWindowThreadProcessId(ctypes.c_void_p(window), ctypes.byref(owner))
+        if owner.value == number and user.IsWindowVisible(ctypes.c_void_p(window)):
+            found.append(window)
+        return 1
+    user.EnumWindows(look, None)
+    return found
+
+
+def patient(number):
+    """A warning about a direct route waits for someone to be there, then leaves by itself."""
+    until(lambda: cards(number), "warning is back after the outage", 5)
+    time.sleep(35)  # longer than it stays once somebody is there
+    expect(len(cards(number)), 1)
+    ctypes.WinDLL("user32").mouse_event(1, 7, 7, 0, 0)
+    begun = time.monotonic()
+    time.sleep(15)
+    expect(len(cards(number)), 1)
+    until(lambda: not cards(number), "warning gone after someone came", 30)
+    print(f"TIMING warning stayed {time.monotonic()-begun:.0f} s after the first movement", flush=True)
+
+
 def kept_closed(token):
     """A blocked launch stays closed across recovery until the user launches the app again."""
     window, image, other = INSTALLED / "AI-Latch.exe", APP / "Gemini.exe", ROOT / "Gemini.exe"
@@ -195,10 +223,11 @@ def kept_closed(token):
             manual.wait(timeout=5)
             same_name.kill()
             time.sleep(6)  # the regular look notices that it is closed
+        case("a warning waits for someone at the computer", patient, helper.pid)
         notes = "".join(p.read_text("utf8") for p in folder.glob("notices-*.log"))
         print("\n".join("TIMING " + line for line in notes.splitlines()), flush=True)
         expect([notes.count(word) for word in (" kept-closed Gemini ", " reopened Gemini ", " offered Gemini ", "failed")], [2, 0, 0, 0])
-        expect(notes.count("shown Blocked Gemini closed"), 1)
+        expect((notes.count("shown Blocked Gemini closed"), notes.count("shown-again Halted")), (1, 1))
         expect("shown Halted" in notes and "seen-after=" in notes, True)
     finally:
         subprocess.run(["reg", "delete", key[2], "/v", "AI Latch", "/f"], capture_output=True, timeout=10)
