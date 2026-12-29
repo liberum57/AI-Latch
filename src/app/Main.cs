@@ -14,8 +14,10 @@ using Timer=System.Windows.Forms.Timer;
 
 [assembly: AssemblyTitle(MainWindow.Product)]
 [assembly: AssemblyProduct(MainWindow.Product)]
-[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.6.1.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
+
+enum Destination { Current, Protection, LocalCheck }
 
 // The frame shared by all pages: navigation, state, theme and administrator actions.
 // Pages are in HomeView.cs, CheckView.cs and SettingsView.cs.
@@ -182,14 +184,15 @@ sealed partial class MainWindow : Form, IZoom {
         SetWindowThemeAttribute(Handle,1,ref hide,8);
     }
     protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Frame(); }
-    // The helper beside the clock asks an open window to run the check the user just accepted.
+    // The tray can navigate to a local page in an existing window. Only --check requests a network test.
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int RegisterWindowMessageW(string name);
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("user32.dll",ExactSpelling=true)] static extern bool PostMessageW(IntPtr window,int message,IntPtr a,IntPtr b);
-    static readonly int Asked=RegisterWindowMessageW("AILatch.Check");
+    static readonly int Asked=RegisterWindowMessageW("AILatch.Check"),Navigate=RegisterWindowMessageW("AILatch.Navigate");
     protected override void WndProc(ref Message m) {
         base.WndProc(ref m);
+        if(m.Msg==Navigate && Navigate!=0) GoTo((Destination)m.WParam.ToInt64());
         if(m.Msg==Asked && Asked!=0) { long index=m.WParam.ToInt64(); if(index>=0 && index<Target.All.Length) OpenCheck((int)index); }
         if(m.Msg==0x1A && look==0 && !IsDisposed && Look.Now.Dark!=SystemDark()) { ApplyTheme(); Draw(); }
         if(m.Msg==0x1A && badge!=null) Badge(); // also while minimized: the line has to stay visible
@@ -319,7 +322,8 @@ sealed partial class MainWindow : Form, IZoom {
         Badge();
     }
     // The one colour for the state, wherever the page shows it. Grey says nothing yet.
-    Color Tone { get { return busy || Checking || !Installed?Look.Gray:Fine?Look.Green:Look.Red; } }
+    bool PlainOffline { get { return Cut && !state.Held && !Uncertain && Exposed<0; } }
+    Color Tone { get { return busy || Checking || !Installed || PlainOffline?Look.Gray:Fine?Look.Green:Look.Red; } }
     // The taskbar shows the state too. A minimized window no longer looks, so it makes no claim.
     Icon badge;
     string worn="";
@@ -349,7 +353,7 @@ sealed partial class MainWindow : Form, IZoom {
         if(busy) word=T("正在处理…","Working…");
         else if(Checking) word=T("正在检查…","Checking…");
         else if(Fine) { word=T("保护中","Protected"); ink=t.Green; }
-        else if(Cut && Exposed<0 && !Uncertain) { word=T("AI 已断网","AI offline"); ink=t.Red; }
+        else if(Cut && Exposed<0 && !Uncertain) { word=T("AI 已断网","AI offline"); ink=PlainOffline?t.Muted:t.Red; }
         else {
             word=!Installed?T("尚未安装","Not installed"):Off?T("保护未开启","Protection is off"):T("需要处理","Needs attention");
             if(Installed) ink=t.Red;
@@ -430,13 +434,31 @@ sealed partial class MainWindow : Form, IZoom {
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window,int how);
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
-    internal static bool ShowOther(int check=-1) {
+    internal static string Argument(Destination where) {
+        return where==Destination.LocalCheck?"--local-check":where==Destination.Protection?"--protection":"";
+    }
+    internal static Destination Requested(string arg) {
+        return arg=="--local-check"?Destination.LocalCheck:arg=="--protection"?Destination.Protection:Destination.Current;
+    }
+    internal void GoTo(Destination where) {
+        if(where==Destination.Protection) {
+            if(Visible) { Reload(false); Scan(true); }
+            ShowPage(0);
+        }
+        if(where==Destination.LocalCheck) {
+            part=1;
+            if(page==2) Draw(); else ShowPage(2);
+            if(Visible && !scanning) { Reload(false); Scan(true); } // even if this window was already active
+        }
+    }
+    internal static bool ShowOther(Destination where,int check=-1) {
         using(var me=Process.GetCurrentProcess())
             foreach(var other in Process.GetProcessesByName(me.ProcessName)) using(other) try {
                 if(other.Id==me.Id || other.SessionId!=me.SessionId || other.MainWindowHandle==IntPtr.Zero ||
                    other.MainWindowTitle!=Product+" "+Package.ToString(3) || // not one left open by an update
                    !String.Equals(other.MainModule.FileName,me.MainModule.FileName,StringComparison.OrdinalIgnoreCase)) continue;
                 if(IsIconic(other.MainWindowHandle)) ShowWindow(other.MainWindowHandle,9);
+                if(where!=Destination.Current) PostMessageW(other.MainWindowHandle,Navigate,new IntPtr((int)where),IntPtr.Zero);
                 if(check>=0) PostMessageW(other.MainWindowHandle,Asked,new IntPtr(check),IntPtr.Zero);
                 SetForegroundWindow(other.MainWindowHandle);
                 return true;
@@ -446,17 +468,19 @@ sealed partial class MainWindow : Form, IZoom {
     [STAThread]
     static int Main(string[] args) {
         bool watch=args.Length>0 && args[0]=="--watch";
-        int check=-1; // from the reminder: open this check and run it
-        if(args.Length==2 && args[0]=="--check" && (!int.TryParse(args[1],out check) || check<0 || check>=Target.All.Length)) return 2;
-        if(!watch && check<0 && args.Length>0 && args[0].StartsWith("--")) return Setup.Run(args[0]);
+        var where=args.Length>0?Requested(args[0]):Destination.Current;
+        int check=-1;
+        if(args.Length>0 && args[0]=="--check" && (args.Length!=2 || !int.TryParse(args[1],out check) || check<0 || check>=Target.All.Length)) return 2;
+        if(!watch && where==Destination.Current && check<0 && args.Length>0 && args[0].StartsWith("--")) return Setup.Run(args[0]);
         Moved.Settings();
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         if(watch) { Background.Run(); return 0; }
         if(String.Equals(Assembly.GetExecutingAssembly().Location,Setup.Window,StringComparison.OrdinalIgnoreCase)) Background.Default();
-        if(ShowOther(check)) return 0;
+        if(ShowOther(where,check)) return 0;
         AppIcons.Start();
         var window=new MainWindow();
+        window.GoTo(where);
         if(check>=0) window.Shown+=(s,e)=>window.OpenCheck(check);
         Application.Run(window);
         return 0;

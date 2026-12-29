@@ -20,7 +20,7 @@ import Common
 from Common import ADAPTER, ADDRESS, Wire, case, shell, watched
 from Core import ROOT, prepare
 import Plain
-from Product import APP, CLIENT, CONTROL, INSTALLED, guard, pid, status, until
+from Product import APP, CLIENT, CONTROL, INSTALLED, closed, guard, pid, reachable, status, until
 
 NAME = "app.guard-test.example"
 AI, ORDINARY = 38700, 38701  # the target port tells protected and ordinary flows apart
@@ -230,11 +230,14 @@ def main():
         breaking("Tun Mode switched off", wire, lambda: tun(False))
         case("Tun Mode off noticed", until, lambda: status().get("state") == "waiting", "Tun Mode off to waiting")
         case("Tun Mode off: application offline", offline)
+        case("Tun Mode off: local proxy closed to protected apps", closed, CLIENT, 38650)
+        case("Tun Mode off: ordinary local proxy access", reachable, CONTROL, 38650)
         case("no TUN: exit probe refuses to start", exit_check, False)
         case("Tun Mode off: ordinary direct access", online)
         breaking("Tun Mode switched on", wire, lambda: tun(True))
         case("Tun Mode on noticed", protected, "Tun Mode on to protected")
         case("Tun Mode on: proxy", once, CLIENT, NAME, AI, node, NAME)
+        case("Tun Mode on: local proxy available again", reachable, CLIENT, 38650)
 
         breaking("proxy adapter disabled", wire, lambda: shell(f"Disable-NetAdapter -Name {ADAPTER} -Confirm:$false"))
         case("disabled adapter noticed", until, lambda: status().get("state") == "waiting", "adapter disabled to waiting")

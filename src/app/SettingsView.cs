@@ -133,7 +133,7 @@ sealed partial class MainWindow {
         Item(s,General,Tall,0,T("开机自动保护","Protect when Windows starts"),
             T("只影响下次开机，不改变当前状态","Applies from the next start. The current state stays."));
         Item(s,General,Tall,1,remind.AccessibleName,
-            T("绿色正常，红色需要查看。每次开机后首次打开 ChatGPT 或 Claude 时询问是否检测","Green is fine, red needs a look. Offers a check when you first open ChatGPT or Claude"));
+            T("断网时提醒并默认关闭新启动的 AI 应用，保留原窗口。右键托盘图标可调整","Offline alerts and protection warnings. New apps close by default. Right-click the tray icon to change this."));
         Item(s,General,Tall,2,T("语言","Language"),"");
         Item(s,General,Tall,3,T("外观","Appearance"),"");
         Item(s,General,Tall,4,record.AccessibleName,T("仅本机保存状态变化，最多 7 天，文件名 events-*.log","Status changes only, up to 7 days on this PC (events-*.log)"));
@@ -258,9 +258,8 @@ sealed partial class MainWindow {
                 Background.Choose(!Background.Enabled);
                 outcome="";
             } else if(watcher==null) {
-                Invite.Again();
-                watcher=new Watcher(()=>state,OpenHome,OpenCheck);
-                outcome=T("现在打开 ChatGPT 或 Claude，右下角会询问是否检测。","Open ChatGPT or Claude now, and a prompt offers a check.");
+                watcher=new Watcher(()=>state,where=> { Front(); GoTo(where); });
+                outcome=T("已开启提醒。演示版不会关闭应用。","Reminders are on. The preview leaves apps open.");
             } else {
                 watcher.Dispose(); watcher=null;
                 outcome="";

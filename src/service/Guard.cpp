@@ -13,7 +13,7 @@ namespace {
 constexpr wchar_t Service[]=L"AILatch";
 constexpr wchar_t Former[]=L"AITunGuard"; // service and folder up to the first builds of 1.2.0
 constexpr wchar_t Title[]=L"AI Latch";
-constexpr char Version[]="1.5.0";
+constexpr char Version[]="1.6.1";
 SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;
@@ -102,9 +102,15 @@ struct Report {
     DWORD familyError=0,watchError=0;
     clash::Way way; // of the core itself
     long long changed=0;
+    UINT64 blockedSince=0; // UTC FILETIME, same time base as process creation
     bool persistent=true;
     std::string ranges; // stamps of the active ranges, 16 digits each
 };
+UINT64 wallTime() {
+    FILETIME now;
+    GetSystemTimePreciseAsFileTime(&now);
+    return (static_cast<UINT64>(now.dwHighDateTime)<<32) | now.dwLowDateTime;
+}
 constexpr int Interval=60; // seconds between two confirmations
 // The core reports new connections by itself, and with that the long list of connections is needed
 // rarely, so the mode can be asked for more often at less cost. Without it, in Global mode and while
@@ -148,11 +154,11 @@ bool publish(const Report &r,const std::wstring &dir=folder(self())) {
     char head[768]; // readReport needs the state within the first 640 bytes
     int n=snprintf(head,sizeof head,
         "{\"version\":\"%s\",\"state\":\"%s\",\"filters\":%d,\"repairs\":%d,"
-        "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"problem\":\"%s\",\"persistent\":%s,"
+        "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"blockedSince\":%llu,\"problem\":\"%s\",\"persistent\":%s,"
         "\"interval\":%d,\"unassigned\":%d,\"limited\":%s,\"families\":%s,\"familyError\":%lu,\"direct\":%s,\"ports\":%d,\"ruleBlock\":%s,\"inspected\":%s,"
         "\"observed\":%s,\"incomplete\":%s,\"watching\":%s,\"watchError\":%lu,\"ranges\":\"",
         Version,r.state.c_str(),r.filters,r.repairs,r.spans[0],r.spans[1],r.spans[2],r.spans[3],
-        r.changed,r.problem.c_str(),r.persistent?"true":"false",Interval,
+        r.changed,r.state=="waiting"?r.blockedSince:0,r.problem.c_str(),r.persistent?"true":"false",Interval,
         r.spans[catalog::Unassigned],r.limited?"true":"false",
         active && !r.familyError?families.c_str():"[]",r.familyError,
         active && r.way.direct?"true":"false",active?static_cast<int>(r.way.ports.size()):0,
@@ -185,7 +191,7 @@ class Worker {
     std::set<catalog::Span> active; // folders of the AI programs that run, at most two seconds old
     bool evidence=false;
     const char *source="check"; // what led to the last question
-    double clear=0,closed=0,gateTime=0; // last answer without a direct exit, and the first block after it
+    double clear=0,rushBegin=0,closed=0; // last answer without a direct exit, and the first block after it
     const char *first=nullptr; // how that first block was made, until the full pass is done
     struct { unsigned checks=0,missed=0,lost=0; double slowest=0,gap=0,cpu=0; unsigned long long heard=0; } tally;
     double asked=0,held=0; // begin of the last check, and of the last one that named a direct exit
@@ -214,7 +220,7 @@ class Worker {
                    paths,moved,happened);
     }
     UINT64 current=0,adapter=0; // the adapter that may be used, and the one that is there
-    ULONGLONG nextScan=0,nextInstall=0,nextGlance=0,nextProcess=0,nextSubscribe=0,nextHint=0;
+    ULONGLONG nextScan=0,nextInstall=0,nextNetwork=0,nextGlance=0,nextProcess=0,nextSubscribe=0,nextHint=0;
     bool settled=false,told=false,grown=false;
     HANDLE changes[filters::Engine::Layers]={},network=nullptr;
     Report report;
@@ -256,6 +262,8 @@ class Worker {
             const double begin=clockNow();
             changed=core.refresh(adapter!=0,adapterChanged,confirm && adapter!=0,std::exchange(evidence,false));
             const double cost=clockNow()-begin;
+            // Close before following a new feed or walking the process list.
+            if(core.way.direct) rush();
             if(core.way.observed) feed.follow(core.name());
             // Each was true at some time after this.
             if(core.way.observed && core.way.direct) held=begin;
@@ -284,11 +292,15 @@ class Worker {
     bool rush() {
         if(!settled || !current || report.way.direct || !core.way.direct) return false;
         if(first) return true;
-        const double begin=clockNow();
-        first=engine->gate(spans,core.way.ports)?"gate":"programs";
-        if(*first!='g') engine->closeLive(active,core.way.ports,automatic());
+        rushBegin=clockNow();
+        if(engine->gate(spans,core.way.ports)) first="gate";
+        else if(engine->closeLive(active,core.way.ports,automatic())) first="programs";
+        else {
+            first="full";
+            closed=0; // timestamp the full transaction only after it commits
+            return true;
+        }
         closed=clockNow();
-        gateTime=closed-begin;
         return true;
     }
     // One line in ten minutes shows whether the checks keep their pace on this computer, and what they
@@ -353,33 +365,51 @@ public:
         traffic(now);
         auto next=std::min({nextGlance,nextScan,nextProcess});
         if(!report.watching) next=std::min(next,nextSubscribe);
+        if(nextNetwork) next=std::min(next,nextNetwork);
+        // Leave installation events signalled during cooldown. They must never
+        // hold up a mode deadline, a connection report or a service command.
+        const bool cooling=now<nextInstall;
+        if(cooling) next=std::min(next,nextInstall);
         const DWORD timeout=!healthy()?3000:now>=next?0:static_cast<DWORD>(next-now);
         std::vector<HANDLE> signals{wake};
         const HANDLE news=healthy()?feed.signal():nullptr;
         if(news) signals.push_back(news);
-        if(healthy()) installs.events(signals);
+        if(healthy() && !cooling) installs.events(signals);
         const DWORD count=static_cast<DWORD>(signals.size());
         const DWORD reason=WaitForMultipleObjects(count,signals.data(),FALSE,timeout);
-        if(reason==WAIT_OBJECT_0) Sleep(150); // adapters and rules change in bursts
-        else if(news && reason==WAIT_OBJECT_0+1) {
+        if(reason==WAIT_OBJECT_0) {
+            // Check now, then once more after the interface table has settled.
+            if(InterlockedCompareExchange(&events,0,0)&8) nextNetwork=GetTickCount64()+150;
+            return true;
+        }
+        if(news && reason==WAIT_OBJECT_0+1) {
             const auto hint=feed.take();
             exits.add(hint.exits);
             recent.add(hint.exits);
             const auto tick=GetTickCount64();
             source="check";
-            if(hint.direct && !core.way.rule) { evidence=true; nextGlance=0; source="rule-report"; }
+            if(hint.direct && !core.way.rule) {
+                core.latch();
+                evidence=true;
+                nextGlance=0;
+                source="rule-report";
+                return true; // pass() begins with rush(), before the next pipe query
+            }
             // A connection without a rule while we believe in rules: the mode has changed.
             else if(hint.mode && core.way.rules && !core.way.direct && tick>=nextHint) { nextHint=tick+HintGap; nextGlance=0; source="mode-report"; }
             // Many reports must not hold up what is due anyway.
-            if(tick>=nextScan || (!report.watching && tick>=nextSubscribe) || (tick>=nextInstall && installs.pending())) return true;
+            if(tick>=nextScan || (nextNetwork && tick>=nextNetwork) || (!report.watching && tick>=nextSubscribe) || (tick>=nextInstall && installs.pending())) return true;
             return tick>=std::min(nextGlance,nextProcess) && glance();
         }
-        else if(reason>WAIT_OBJECT_0 && reason<WAIT_OBJECT_0+count) {
+        if(reason==WAIT_FAILED) WaitForSingleObject(wake,3000);
+        else if(reason==WAIT_TIMEOUT && healthy()) {
             const auto tick=GetTickCount64();
-            if(nextInstall>tick) WaitForSingleObject(wake,static_cast<DWORD>(nextInstall-tick));
-        } else if(reason==WAIT_FAILED) WaitForSingleObject(wake,3000);
-        else if(reason==WAIT_TIMEOUT && healthy() && GetTickCount64()<nextScan &&
-                (report.watching || GetTickCount64()<nextSubscribe)) { source="check"; return glance(); } // nothing else is due
+            if(tick<nextScan && (!nextNetwork || tick<nextNetwork) && (report.watching || tick<nextSubscribe) &&
+               !(cooling && tick>=nextInstall && installs.pending())) {
+                source="check";
+                return glance();
+            }
+        }
         return true;
     }
     // One idempotent pass. Rules that are already right stay, so open connections survive.
@@ -394,6 +424,7 @@ public:
             bool rescanned=false;
             const auto now=GetTickCount64();
             const LONG session=InterlockedExchange(&rescan,0);
+            if(now>=nextNetwork) nextNetwork=0;
             const bool update=installs.pending();
             const bool periodic=now>=nextScan;
             if(session || spans.empty() || periodic || (update && now>=nextInstall)) {
@@ -419,16 +450,25 @@ public:
             }
             // Ask a core that just started at once, and again after a moment: its pipe may come later.
             const UINT64 there=tunnel::find();
+            // Record the observation before a slow pipe query or filter commit.
+            // Do not publish it until the rules have actually been applied.
+            const bool entering=report.state!="waiting";
+            UINT64 blockedAt=entering && (!there || core.way.withdrawn || core.way.direct)?wallTime():0;
             const bool moved=there!=adapter;
             adapter=there;
+            // The existing adapter restriction already covers other interfaces. Cover
+            // the known local proxy before a disappearing core can stall the query.
+            if(moved && !there && settled && current && !core.way.direct && !core.way.listeners.empty())
+                engine->gate(spans,core.way.listeners);
             glance(moved);
+            const UINT64 luid=core.way.direct || core.way.withdrawn?0:there;
+            if(!luid && entering && !blockedAt) blockedAt=wallTime();
             const bool urgent=rush();
             if(urgent && catalog::running(spans,report.incomplete)) grown=true;
             request.receive(spans,grown);
             rescanned|=grown;
             grown=false;
             if(rescanned) count();
-            const UINT64 luid=core.way.direct?0:there;
             const bool keep=automatic(),same=core.way==report.way;
             // Close even if persistence failed. Never report a healthy pass in that case.
             const bool stored=!core.way.direct || saved.remember(core.way);
@@ -439,8 +479,9 @@ public:
                 // that anything was sent in it. heard: direct connections to AI services, or by AI
                 // programs, that the core has reported since that answer.
                 const double done=clockNow();
+                if(urgent && !closed) closed=done;
                 if(urgent) note("timing block cause=%s by=%s window=%.0fms first=%.1fms(%s) complete=%.0fms running=%zu heard=%u",
-                    core.way.rule?"rule":"mode",source,clear>0?closed-clear:-1.0,gateTime,first,done-begin,active.size(),
+                    core.way.rule?"rule":"mode",source,clear>0?closed-clear:-1.0,closed-rushBegin,first,done-rushBegin,active.size(),
                     recent.own+recent.other+recent.foreign+recent.unnamed);
                 else if(moved) note("timing adapter=%s complete=%.0fms added=%d removed=%d running=%zu",
                     there?"up":"gone",done-begin,change.added,change.removed,active.size());
@@ -465,7 +506,11 @@ public:
             report.filters=change.total;
             report.familyError=change.familyError;
             std::string state=luid?"protected":"waiting";
-            if(state!=report.state) { report.state=state; report.changed=static_cast<long long>(time(nullptr)); }
+            if(state!=report.state) {
+                report.state=state;
+                report.changed=static_cast<long long>(time(nullptr));
+                report.blockedSince=luid?0:blockedAt;
+            }
             report.problem.clear();
             failure.clear();
         } catch(const filters::Failure &e) {

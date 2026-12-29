@@ -1,6 +1,8 @@
 # Static runtime: the installed program needs no redistributable package.
-param([Parameter(Mandatory)][string]$OutDir, [string]$Source = "$PSScriptRoot\Guard.cpp", [string]$Name = 'AILatch.exe')
+param([Parameter(Mandatory)][string]$OutDir, [string]$Source, [string]$Name = 'AILatch.exe')
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 can evaluate parameter defaults before PSScriptRoot is set.
+if (!$Source) { $Source = Join-Path $PSScriptRoot 'Guard.cpp' }
 $out = [IO.Directory]::CreateDirectory($OutDir).FullName
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) { throw 'Visual Studio C++ build tools are required' }

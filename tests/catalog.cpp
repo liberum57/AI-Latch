@@ -50,7 +50,7 @@ public:
 
 // The search for the core among real pipes. Only where no real core is running.
 static void search() {
-    const std::string rule=R"({"mode":"rule","mixed-port":7890,"tun":{"enable":true}})";
+    const std::string rule=R"({"mode":"rule","mixed-port":7890,"tun":{"enable":true},"connections":[]})";
     const std::string direct=R"({"mode":"direct","mixed-port":7890,"tun":{"enable":true}})";
     const std::string aside=R"({"mode":"direct","mixed-port":7999,"tun":{"enable":false}})";
     clash::Core core;
@@ -73,7 +73,7 @@ static void search() {
     expect(!core.way.observed && !core.way.direct,"the other core does not take over from a silent one");
 }
 static void silence() {
-    const std::string rule=R"({"mode":"rule","tun":{"enable":true}})",direct=R"({"mode":"direct","mixed-port":7890,"tun":{"enable":true}})";
+    const std::string rule=R"({"mode":"rule","tun":{"enable":true},"connections":[]})",direct=R"({"mode":"direct","mixed-port":7890,"tun":{"enable":true}})";
     clash::Core core;
     { const Pipe pipe(L"mihomo-lab",rule); core.refresh(true); }
     expect(core.way.observed,"observed");
@@ -206,43 +206,70 @@ static void stream() {
         expect(!feed.signal(),"no such pipe");
     }
 }
-int wmain() {
+// Run the real controller selection and recovery logic with no machine pipes.
+static void transitions() {
+    const std::string enabled=R"({"mode":"rule","mixed-port":7890,"tun":{"enable":true}})";
+    const std::string disabled=R"({"mode":"rule","mixed-port":7890,"tun":{"enable":false}})";
+    const std::string direct=R"({"mode":"direct","mixed-port":7890,"tun":{"enable":true}})";
+    const std::string idle=R"({"mode":"direct","mixed-port":7999,"tun":{"enable":false}})";
+    const std::string clean=R"({"connections":[]})";
+    const std::vector<UINT16> proxy{7890};
+    std::string mode=enabled,rows=clean;
+    const auto query=[&](const std::wstring &name,const std::string &path,ULONGLONG) {
+        if(name==L"idle") return idle;
+        return path=="/configs"?mode:rows;
+    };
+    const auto list=[] { return std::vector<std::wstring>{L"idle",L"active"}; };
+    clash::Core core;
+    const auto poll=[&](bool up,bool moved=false,bool confirm=false,bool evidence=false) {
+        core.refreshFrom(query,list,up,moved,confirm,evidence);
+        return core.way;
+    };
+    const auto online=poll(true,true);
+    expect(online.observed && !online.direct && online.ports.empty() && online.listeners==proxy,"skip disabled neighbour");
+    core.pushed=true;
+    mode=disabled;
+    const auto withdrawn=poll(true);
+    expect(withdrawn.withdrawn && !withdrawn.direct && withdrawn.ports==proxy,"owner disables TUN first");
+    expect(poll(false,true).ports==proxy && !core.way.withdrawn,"Windows catches up");
+    mode=enabled;
+    expect(poll(true,true).ports.empty() && core.way.observed && !core.way.direct,"first recovery");
+    mode="";
+    expect(poll(false,true).ports==proxy && !core.way.direct,"OS loses TUN first and owner is silent");
+    expect(poll(false).ports==proxy && !core.way.direct,"disabled neighbour cannot displace a silent owner");
+    mode=enabled;
+    expect(poll(true,true).ports.empty() && core.way.observed,"second recovery");
+    mode=direct;
+    expect(poll(true).direct && core.way.ports==proxy,"whole mode trip");
+    mode=enabled;
+    rows="";
+    expect(poll(true).direct && !core.way.inspected,"no connection list while feed is live");
+    rows=clean;
+    expect(!poll(true).direct && core.way.ports.empty(),"fresh clean list releases whole mode trip");
+    core.latch();
+    expect(poll(true,false,true,true).rule,"report wins over simultaneous user retry");
+    expect(poll(true).rule,"blocking does not release itself");
+    rows="{";
+    expect(poll(true,false,true).rule,"malformed retry does not clear");
+    rows=clean;
+    expect(!poll(true,false,true).direct && core.way.ports.empty(),"user retry with fresh evidence");
+
+    // An unavailable node can leave the same mode and an empty connection
+    // list as a healthy idle node. We cannot infer a direct exit from either.
+    core.pushed=false;
+    expect(!poll(true).direct && core.way.inspected,"no route evidence is not a node health test");
+    rows=R"({"connections":[{"metadata":{"host":"antigravity.google"},"chains":["DIRECT"]}]})";
+    expect(!poll(true).direct,"a domain without an identified AI process is not enough");
+    rows=R"({"connections":[{"metadata":{"process":"Antigravity.exe","host":"unlisted.example"},"chains":["DIRECT"]}]})";
+    expect(!poll(true).direct,"unlisted service is outside the domain match");
+    rows=R"({"connections":[{"metadata":{"process":"Antigravity.exe","host":"antigravity.google"},"chains":["DIRECT"]}]})";
+    expect(poll(true).rule && core.way.direct && core.way.ports==proxy,"a missed rule with a matching direct flow blocks all apps");
+    rows=clean;
+    expect(poll(true).rule && poll(true,false,true).ports.empty(),"disappearing flow still requires user retry");
+}
+static void routing() {
+    transitions();
     using namespace catalog;
-    lines();
-    fullness();
-    stream();
-    const std::wstring v=L"\\device\\harddiskvolume3\\";
-    expect(acceptable(v+L"program files\\windowsapps\\openai.",false),"package prefix");
-    expect(acceptable(v+L"windowsapps\\claude_",false),"package on another volume");
-    expect(acceptable(v+L"users\\a\\appdata\\local\\google\\gemini\\",true),"user application");
-    expect(acceptable(v+L"apps\\antigravity\\",false),"custom location");
-    expect(acceptable(v+L"users\\a\\appdata\\local\\microsoft\\winget\\packages\\openai.",true),"winget package");
-    expect(acceptable(v+L"users\\a\\.local\\bin\\claude.exe",true),"single program");
-    for(const wchar_t *bad:{L"windows\\system32\\",L"windows\\",L"program files\\",L"program files\\windowsapps\\",
-            L"windowsapps\\",L"apps\\",L"x",L"",L"users\\a\\",L"users\\a\\appdata\\local\\",L"users\\a\\appdata\\local\\programs\\",
-            L"users\\a\\.local\\bin\\",L"users\\a\\documents\\",L"apps\\..\\windows\\"})
-        expect(!acceptable(v+bad,false),"shared location rejected");
-    expect(!acceptable(v+L"program files\\google\\chrome\\",true),"user entry cannot name a machine program");
-    expect(!acceptable(L"c:\\apps\\claude\\",false),"native path required");
-    auto s=span(Claude,v+L"Apps\\Claude\\");
-    expect(s.low==v+L"apps\\claude\\" && s.high==v+L"apps\\claude]","half open range");
-    std::set<Span> all{span(Claude,v+L"a\\claude"),span(Claude,v+L"a\\claude\\x\\"),span(Gemini,v+L"a\\gemini\\")};
-    auto small=reduce(all);
-    expect(small.size()==2,"nested range removed");
-    expect(find(small,v+L"A\\Claude-2\\New Helper.exe")==Claude,"unseen version");
-    expect(find(small,v+L"a\\claud\\x.exe")<0 && find(small,v+L"b\\gemini\\x.exe")<0,"other programs");
-    expect(owner(L"Claude")==Claude && owner(L"ChatGPT 1.2")==ChatGPT && owner(L"Google Gemini")==Gemini &&
-           owner(L"Antigravity (User)")==Antigravity && owner(L"Claudette")<0 && owner(L"Visual Studio Code")<0,"names");
-
-    expect(named(L"Codex.exe")==ChatGPT && named(L"CLAUDE.EXE")==Claude && named(L"Antigravity IDE.exe")==Antigravity &&
-           named(L"claude.dll")<0 && named(L"claude-helper.exe")<0 && named(L"antigravity")<0,"program names");
-
-    const auto binary=v+L"tools\\claude.exe";
-    const auto exact=image(Claude,binary);
-    expect(exact.exact() && find({exact},binary)==Claude && find({exact},binary+L".helper.exe")==-1,
-           "a discovered executable never matches a longer name");
-    expect(reduce({exact,span(Claude,v+L"tools\\")}).size()==1,"directory supersedes exact file");
-
     // What the core says, without a core.
     const std::string rule=R"({"port":0,"socks-port":7891,"mixed-port":7890,"tun":{"enable":true,"device":"x"},"mode":"rule","find-process-mode":"strict"})";
     std::string mode=rule,first=R"({"all":["DIRECT"],"name":"GLOBAL","now":"Group A","type":"Selector"})",second=R"({"name":"Group A","type":"Direct"})";
@@ -290,6 +317,91 @@ int wmain() {
     expect(!clash::read(answer,way,adapter) && way.direct,"group loop cannot clear Direct");
     second=R"({"type":"Selector"})";
     expect(!clash::read(answer,way,adapter) && way.direct,"incomplete group cannot clear Direct");
+    way={};
+    mode=R"({"mode":"rule","tun":{"enable":false},"mixed-port":7890})";
+    expect(clash::read(snapshot,way,adapter,true) && !adapter && !way.direct && way.ports==std::vector<UINT16>{7890},"TUN off closes the reported proxy without claiming Direct");
+    now("direct");
+    expect(clash::read(snapshot,way,adapter,true) && way.direct,"start in Direct");
+    now("rule");
+    rows="";
+    expect(clash::read(snapshot,way,adapter,true) && way.direct && !way.rule && !way.inspected && way.ports.size()==2,"a missing list must not release a Direct block");
+    rows="{";
+    expect(clash::read(snapshot,way,adapter,true) && way.direct && !way.inspected,"a bad list must not release it either");
+    rows=R"({"connections":[{"chains":[]}]})";
+    expect(clash::read(snapshot,way,adapter,true) && way.direct && !way.inspected,"a partial route is not a clean list");
+    rows=R"({"connections":[]})";
+    expect(clash::read(snapshot,way,adapter,true) && !way.direct && way.inspected && way.ports.empty(),"a fresh list allows recovery");
+    const auto expected=way.listeners;
+    auto gone=way;
+    gone.settle(way,false,false);
+    expect(gone.ports==expected && !gone.direct,"interface lost before the controller notices");
+    auto quiet=clash::Way{};
+    quiet.settle(way,false,false);
+    expect(quiet.ports==expected,"last proxy ports when the core stops answering");
+    auto disabled=way;
+    disabled.observed=false;
+    disabled.withdrawn=true;
+    disabled.settle(way,true,false);
+    expect(disabled.withdrawn && disabled.ports==expected && !disabled.direct,"owner withdrew TUN before Windows noticed");
+    auto back=way;
+    back.settle(disabled,true,false);
+    expect(!back.withdrawn && back.ports.empty() && !back.direct,"the owner is back");
+    clash::Core core;
+    core.way=way;
+    core.latch();
+    expect(core.way.rule && core.way.direct && core.way.ports==std::vector<UINT16>{7890,7891},"immediate block uses known proxy ports");
+    auto absent=way;
+    absent.settle(core.way,false,false);
+    expect(absent.rule && absent.direct && absent.ports==expected,"an inactive adapter cannot release a rule block");
+    clash::Way partial;
+    partial.observed=partial.direct=true;
+    partial.settle(core.way,true,true);
+    expect(partial.rule && partial.ports==expected,"an incomplete response cannot drop the proxy block");
+    rows="";
+    expect(clash::read(snapshot,core.way,adapter,true,true,true) && core.way.rule && core.way.direct,"manual retry also needs a valid list");
+}
+int wmain(int argc,wchar_t **argv) {
+    routing();
+    if(argc==2 && !wcscmp(argv[1],L"--routing-only")) {
+        lines();
+        printf("Offline routing checks: %d failures\n",failures);
+        return failures?1:0;
+    }
+    using namespace catalog;
+    lines();
+    fullness();
+    stream();
+    const std::wstring v=L"\\device\\harddiskvolume3\\";
+    expect(acceptable(v+L"program files\\windowsapps\\openai.",false),"package prefix");
+    expect(acceptable(v+L"windowsapps\\claude_",false),"package on another volume");
+    expect(acceptable(v+L"users\\a\\appdata\\local\\google\\gemini\\",true),"user application");
+    expect(acceptable(v+L"apps\\antigravity\\",false),"custom location");
+    expect(acceptable(v+L"users\\a\\appdata\\local\\microsoft\\winget\\packages\\openai.",true),"winget package");
+    expect(acceptable(v+L"users\\a\\.local\\bin\\claude.exe",true),"single program");
+    for(const wchar_t *bad:{L"windows\\system32\\",L"windows\\",L"program files\\",L"program files\\windowsapps\\",
+            L"windowsapps\\",L"apps\\",L"x",L"",L"users\\a\\",L"users\\a\\appdata\\local\\",L"users\\a\\appdata\\local\\programs\\",
+            L"users\\a\\.local\\bin\\",L"users\\a\\documents\\",L"apps\\..\\windows\\"})
+        expect(!acceptable(v+bad,false),"shared location rejected");
+    expect(!acceptable(v+L"program files\\google\\chrome\\",true),"user entry cannot name a machine program");
+    expect(!acceptable(L"c:\\apps\\claude\\",false),"native path required");
+    auto s=span(Claude,v+L"Apps\\Claude\\");
+    expect(s.low==v+L"apps\\claude\\" && s.high==v+L"apps\\claude]","half open range");
+    std::set<Span> all{span(Claude,v+L"a\\claude"),span(Claude,v+L"a\\claude\\x\\"),span(Gemini,v+L"a\\gemini\\")};
+    auto small=reduce(all);
+    expect(small.size()==2,"nested range removed");
+    expect(find(small,v+L"A\\Claude-2\\New Helper.exe")==Claude,"unseen version");
+    expect(find(small,v+L"a\\claud\\x.exe")<0 && find(small,v+L"b\\gemini\\x.exe")<0,"other programs");
+    expect(owner(L"Claude")==Claude && owner(L"ChatGPT 1.2")==ChatGPT && owner(L"Google Gemini")==Gemini &&
+           owner(L"Antigravity (User)")==Antigravity && owner(L"Claudette")<0 && owner(L"Visual Studio Code")<0,"names");
+
+    expect(named(L"Codex.exe")==ChatGPT && named(L"CLAUDE.EXE")==Claude && named(L"Antigravity IDE.exe")==Antigravity &&
+           named(L"claude.dll")<0 && named(L"claude-helper.exe")<0 && named(L"antigravity")<0,"program names");
+
+    const auto binary=v+L"tools\\claude.exe";
+    const auto exact=image(Claude,binary);
+    expect(exact.exact() && find({exact},binary)==Claude && find({exact},binary+L".helper.exe")==-1,
+           "a discovered executable never matches a longer name");
+    expect(reduce({exact,span(Claude,v+L"tools\\")}).size()==1,"directory supersedes exact file");
 
     if(clash::Core::pipes().empty()) { search(); silence(); }
     else puts("A real core is running, pipe checks skipped");

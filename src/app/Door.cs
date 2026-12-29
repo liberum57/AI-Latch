@@ -1,10 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
 // The main program of a desktop application, not its helpers and not a command line version.
@@ -12,9 +10,24 @@ struct Desk {
     public int App,Id;
     public DateTime Start; // UTC
     public long Raw;       // the same as Windows gives it, to recognise this very process again
-    public string Entry;   // how to open it again: its Start menu identity, or its file
 }
-static class Desktops {
+sealed class Desktops {
+    readonly Dictionary<int,Desk> cache=new Dictionary<int,Desk>();
+    static readonly string[] names={"ChatGPT.exe","Claude.exe","Gemini.exe","Antigravity.exe"};
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll")] static extern int GetCurrentProcessId();
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window,out int process);
+
+    // Only a PID is needed, never the title or content of the active window.
+    public static int Foreground(List<Desk> now) {
+        int id;
+        if(GetWindowThreadProcessId(GetForegroundWindow(),out id)!=0)
+            foreach(var d in now) if(d.Id==id) return d.App;
+        return -1;
+    }
     [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
     struct Entry32 {
         public int Size,Usage,Id; public IntPtr Heap; public int Module,Threads,Parent,Priority,Flags;
@@ -42,11 +55,7 @@ static class Desktops {
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
     static extern bool QueryFullProcessImageNameW(IntPtr process,int form,StringBuilder path,ref int size);
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
-    static extern int GetApplicationUserModelId(IntPtr process,ref int size,StringBuilder name);
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int kind,IntPtr data,int size,out int needed);
-    static readonly Regex Identity=new Regex(@"^[A-Za-z0-9.\-]+_[a-z0-9]{13}![A-Za-z0-9._\-]+$",RegexOptions.CultureInvariant);
 
     // By name and place. The command line version of Claude has the same file name, runs the work
     // of the desktop version and must never be touched. In doubt it is none of these.
@@ -59,30 +68,33 @@ static class Desktops {
         return name=="antigravity.exe" && p.Contains(@"\antigravity\")?3:-1;
     }
     // Of this Windows session. Null: the list could not be read.
-    public static List<Desk> Find() {
+    public List<Desk> Find() {
         var ids=Brief() ?? Full();
         if(ids==null) return null;
         int mine,session;
-        using(var me=Process.GetCurrentProcess()) mine=me.SessionId;
+        if(!ProcessIdToSessionId(GetCurrentProcessId(),out mine)) return null;
         var found=new List<Desk>();
         foreach(int id in ids) {
             if(!ProcessIdToSessionId(id,out session) || session!=mine) continue;
             var process=OpenProcess(0x1000,false,id); // limited information only
             if(process==IntPtr.Zero) continue;
             try {
+                long made,x,y,z;
+                if(!GetProcessTimes(process,out made,out x,out y,out z)) continue;
+                // Paths need another query only for a new instance. Before closing, check
+                // the creation time again on the handle that will actually be used.
+                Desk prior;
+                if(cache.TryGetValue(id,out prior) && prior.Raw==made) { found.Add(prior); continue; }
                 var text=new StringBuilder(1024);
                 int size=text.Capacity;
-                long made,x,y,z;
-                if(!QueryFullProcessImageNameW(process,0,text,ref size) || !GetProcessTimes(process,out made,out x,out y,out z)) continue;
-                string path=text.ToString();
-                int app=Which(path);
+                if(!QueryFullProcessImageNameW(process,0,text,ref size)) continue;
+                int app=Which(text.ToString());
                 if(app<0) continue;
-                text.Clear();
-                size=text.Capacity;
-                string identity=GetApplicationUserModelId(process,ref size,text)==0?text.ToString():"";
-                found.Add(new Desk { App=app,Id=id,Raw=made,Start=DateTime.FromFileTimeUtc(made),Entry=Identity.IsMatch(identity)?identity:path });
+                found.Add(new Desk { App=app,Id=id,Raw=made,Start=DateTime.FromFileTimeUtc(made) });
             } finally { CloseHandle(process); }
         }
+        cache.Clear();
+        foreach(var d in found) cache[d.Id]=d;
         found.Sort((a,b)=>a.Raw.CompareTo(b.Raw)); // the first one started the others
         return found;
     }
@@ -116,7 +128,7 @@ static class Desktops {
         } finally { CloseHandle(list); }
     }
     static bool Named(string file) {
-        foreach(string name in new[]{"ChatGPT.exe","Claude.exe","Gemini.exe","Antigravity.exe"})
+        foreach(string name in names)
             if(String.Equals(file,name,StringComparison.OrdinalIgnoreCase)) return true;
         return false;
     }
@@ -128,82 +140,65 @@ static class Desktops {
             long made,x,y,z;
             if(!GetProcessTimes(process,out made,out x,out y,out z)) return false;
             // A helper may already be on its way out with the first process. Windows refuses to end it then.
-            return made!=desk.Raw || TerminateProcess(process,0) || WaitForSingleObject(process,500)==0;
+            if(made!=desk.Raw) return true;
+            TerminateProcess(process,0);
+            return WaitForSingleObject(process,250)==0;
         } finally { CloseHandle(process); }
     }
     static bool Exists(int id) {
         try { using(Process.GetProcessById(id)) return true; } catch(ArgumentException) { return false; }
     }
-    // As the user would from the Start menu, without rights of its own.
-    public static bool Open(string entry) {
-        try {
-            var start=Identity.IsMatch(entry)?
-                new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe"),@"shell:AppsFolder\"+entry) { UseShellExecute=false }:
-                new ProcessStartInfo(entry) { UseShellExecute=true,WorkingDirectory=Path.GetDirectoryName(entry) };
-            if(Which(entry)<0 && !Identity.IsMatch(entry)) return false;
-            using(Process.Start(start)) return true;
-        } catch(Exception) { return false; } // moved by an update meanwhile
-    }
 }
 
-// While Clash is gone or direct, an AI application that is opened now is closed again before it is
-// of any use, and opened once the connection is confirmed. What ran before the outage is never
-// touched: it may hold unfinished work. This is comfort only. The service blocks in any case.
+// The service blocks network access. The tray helper only handles new desktop launches.
+// No executable or launch request is retained for when the connection returns.
 sealed class Door {
-    public sealed class Step { public int App; public bool Closing,Again; public List<Desk> All; }
-    public struct Entry { public int App; public string Name; public double Age; public bool Late; }
-    static readonly TimeSpan Same=TimeSpan.FromSeconds(3),Soon=TimeSpan.FromMinutes(10);
-    readonly object gate=new object();
-    readonly bool[] had=new bool[Programs.Count],allowed=new bool[Programs.Count];
-    readonly DateTime[] held=new DateTime[Programs.Count],last=new DateTime[Programs.Count];
-    readonly string[] entry=new string[Programs.Count];
+    public sealed class Step { public int App; public bool Closing,Notify,Again; public List<Desk> All; }
+    static readonly TimeSpan Same=TimeSpan.FromSeconds(3);
+    readonly bool[] had=new bool[Programs.Count];
+    readonly DateTime[] last=new DateTime[Programs.Count];
+    readonly List<Desk>[] prior=new List<Desk>[Programs.Count];
+    readonly DateTime? watchingSince;
     bool first=true;
 
+    public Door(DateTime? watchingSince=null) { this.watchingSince=watchingSince; }
+
+    internal static bool Strict(object choice) { return choice==null || Equals(choice,1); }
     public static bool Enabled {
-        get { return !Setup.Preview && !Equals(Registry.GetValue(MainWindow.Choice,"Hold",1),0); }
+        get { return !Setup.Preview && Strict(Registry.GetValue(MainWindow.Choice,"Hold",null)); }
         set { Registry.SetValue(MainWindow.Choice,"Hold",value?1:0); }
     }
     // since: when the outage was certain. A step for each application that was opened, closing or not.
-    public List<Step> Look(List<Desk> now,bool cut,DateTime since,DateTime time,bool on) {
+    public List<Step> Look(List<Desk> now,bool cut,DateTime since,DateTime time,bool on,Func<bool> confirm=null) {
         var steps=new List<Step>();
-        lock(gate) {
-            for(int i=0;i<had.Length;i++) {
-                var all=now.FindAll(d=>d.App==i);
-                if(!cut) allowed[i]=false;
-                if(all.Count==0) { had[i]=false; continue; }
-                if(had[i]) continue;
-                bool closing=cut && on && !first && !allowed[i] && all[0].Start>since;
-                if(!closing) {
-                    had[i]=true;
-                    held[i]=default(DateTime); // opened in some other way
-                    if(!first) steps.Add(new Step { App=i,All=all });
-                    continue;
-                }
-                // Helpers that the first process left behind are the same attempt.
-                bool again=time-last[i]<Same && time>=last[i];
-                last[i]=time;
-                if(!again) { held[i]=time; entry[i]=all[0].Entry; }
-                steps.Add(new Step { App=i,All=all,Closing=true,Again=again });
+        for(int i=0;i<had.Length;i++) {
+            var all=now.FindAll(d=>d.App==i);
+            if(!cut) last[i]=default(DateTime);
+            var before=prior[i];
+            prior[i]=all;
+            if(all.Count==0) { had[i]=false; continue; }
+            // There may be no empty sample between exit and relaunch. A surviving
+            // instance, including any of its helpers, still protects unfinished work.
+            if(had[i] && before!=null && all.Exists(d=>before.Exists(p=>p.Id==d.Id && p.Start==d.Start))) continue;
+            // On startup leave every pre-existing instance alone, including one
+            // opened during an earlier part of this outage while the tray was off.
+            bool during=cut && all[0].Start>since &&
+                (watchingSince.HasValue?all[0].Start>watchingSince.Value:!first);
+            if(during && confirm!=null) {
+                cut=during=confirm();
+                confirm=null; // one fresh report for this batch
             }
-            first=false;
+            bool closing=during && on;
+            had[i]=!closing;
+            if(first && !during) continue;
+            // Helpers left behind by the first process belong to the same attempt.
+            bool again=during && last[i]>=since && time>=last[i] && time-last[i]<Same;
+            if(during && !again) last[i]=time;
+            steps.Add(new Step { App=i,All=all,Closing=closing,Notify=during && !again,Again=again });
         }
+        first=false;
         return steps;
     }
-    // Its reminder comes from here, not from the ordinary one about an application without network.
-    public bool Handles(int app) { lock(gate) return !had[app] && !allowed[app]; }
-    public bool Waiting { get { lock(gate) return Array.Exists(held,t=>t!=default(DateTime)); } }
-    // Opened all the same. Until the outage is over it is left alone.
-    public string Allow(int app) { lock(gate) { allowed[app]=true; held[app]=default(DateTime); return entry[app]; } }
-    public void Drop(int app) { lock(gate) held[app]=default(DateTime); }
-    // The connection is confirmed. After a long time nobody expects a window: then it is only offered.
-    public List<Entry> Release(DateTime time) {
-        var list=new List<Entry>();
-        lock(gate) for(int i=0;i<held.Length;i++) {
-            if(held[i]==default(DateTime)) continue;
-            var age=time-held[i];
-            list.Add(new Entry { App=i,Name=entry[i],Age=age.TotalSeconds,Late=age<TimeSpan.Zero || age>Soon });
-            held[i]=default(DateTime);
-        }
-        return list;
-    }
+    // A failed close leaves this instance alone until it exits.
+    public void LeftOpen(int app) { had[app]=true; }
 }

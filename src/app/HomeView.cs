@@ -16,12 +16,13 @@ sealed partial class MainWindow {
                     "Fix the rule and return to Rule mode first. Only active connections can be checked. Allow all protected apps to retry?")))
                     Do("--recheck");
             }
+            else if(Cut) GoTo(Destination.LocalCheck);
             else if(state.Active) Pause();
             else if(Off) Enable();
             else Do("--repair");
         };
         retire.Click+=(s,e)=> {
-            if(state.RuleBlock && state.Held) { Pause(); return; }
+            if(Cut) { Pause(); return; }
             if(Ask(T("将移除旧版的防火墙规则、计划任务和程序，由新版继续保护。",
                      "Remove the previous edition with its firewall rules and scheduled tasks? The new edition keeps protecting.")))
                 Do("--retire-previous");
@@ -29,8 +30,9 @@ sealed partial class MainWindow {
     }
     void LayoutHome() {
         bool held=state.Held && state.RuleBlock && !Newer;
-        bool pause=state.Active && !Newer && !held;
-        string action=Newer?T("更新到 ","Update to ")+Package.ToString(3):held?T("复核并重试","Recheck rules"):pause?T("暂停保护","Pause protection"):
+        bool check=Cut && !Newer && !held;
+        bool pause=state.Active && !Newer && !Cut;
+        string action=Newer?T("更新到 ","Update to ")+Package.ToString(3):held?T("复核并重试","Recheck rules"):check?T("本机自检","Local check"):pause?T("暂停保护","Pause protection"):
             Off?Installed?T("开启保护","Turn on protection"):T("安装","Install"):
             state.Kind==Kind.Starting?"":T("修复","Repair");
         Set(primary,action);
@@ -38,9 +40,9 @@ sealed partial class MainWindow {
         primary.Pause=pause;
         primary.Enabled=!busy && (Installed || Supported);
         Put(primary,page==0 && action!="",X+Wide-184,92,158,36);
-        Set(retire,held?T("暂停保护","Pause protection"):T("停用旧版","Retire the previous edition"));
+        Set(retire,Cut?T("暂停保护","Pause protection"):T("停用旧版","Retire the previous edition"));
         retire.Enabled=!busy;
-        Put(retire,page==0 && (held || legacy && state.Kind==Kind.Protected && !Uncertain && Exposed<0),X+Wide-190,340,190,26);
+        Put(retire,page==0 && (held || check || legacy && !Cut && state.Kind==Kind.Protected && !Uncertain && Exposed<0),X+Wide-190,340,190,26);
         primary.Invalidate();
     }
     void PaintHome(Sketch s) {
@@ -60,7 +62,7 @@ sealed partial class MainWindow {
             title=T("AI 已断网","AI apps are offline");
             about=state.RuleBlock?T("发现 AI 分流直连，已阻断。修正规则并切回 Rule 模式后，选择复核并重试。",
                 "Direct AI traffic was blocked. Fix the rule, return to Rule mode and choose Recheck rules."):
-                state.Observed==false?T("上次确认直连，等待 Clash 恢复应答。","Last seen in Direct. Waiting for Clash to confirm a safe mode."):
+                state.Observed==false || state.Inspected==false?T("上次检测到直连，尚未核实新的出口。请保持代理开启，确认后自动恢复。","Direct traffic was blocked. Keep the proxy on while AI Latch verifies the new route."):
                 T("Clash 正在直连，已阻断。切回代理节点后自动恢复。","Clash is direct. Switch back to a proxy node to reconnect.");
         } else if(straight>=0) {
             title=T("需要处理","Needs attention");
@@ -90,7 +92,7 @@ sealed partial class MainWindow {
                 T("已核对运行中的应用。Clash 断开时，受保护应用将停止联网。","Running apps checked. Protected apps go offline if Clash stops.");
         } else if(cut) {
             title=T("AI 已断网","AI apps are offline");
-            about=T("没有可用的 Clash 虚拟网卡，AI 应用不会改走直连。\n","No usable Clash adapter, so nothing connects directly. ")+AdapterHint(true);
+            about=AdapterHint(true)+T("\n虚拟网卡就绪后自动恢复连接，无需暂停保护。"," Connectivity resumes when the adapter is ready. Leave protection on.");
         } else if(fault) {
             title=T("需要处理","Needs attention");
             about=T("暂时无法确认保护是否有效，请先不要使用 AI 应用。\n点击修复即可重新检查，不需要联网。",
@@ -122,7 +124,7 @@ sealed partial class MainWindow {
         bool clash=adapterCount==1;
         float y=242,a=X+Wide*.12f,b=X+Wide*.373f,c=X+Wide*.627f,d=X+Wide*.88f;
         bool warned=(state.Held || straight>=0) && exposed<0;
-        Color line=busy || Checking || exposed>=0 || Uncertain && !warned?t.Line:on?Look.Green:cut?Look.Red:t.Line;
+        Color line=busy || Checking || exposed>=0 || Uncertain && !warned?t.Line:on?Look.Green:warned?Look.Red:cut?Look.Gray:t.Line;
         s.Link(a+38,b-34,y,line,false);
         s.Link(b+34,c-34,y,line,cut);
         s.Link(c+34,d-34,y,warned?Look.Red:on?line:t.Line,false);
@@ -137,7 +139,7 @@ sealed partial class MainWindow {
             settled?t.Muted:t.Red,!settled,1,160);
         bool quiet=clash && !warned || !scanComplete;
         s.Text(warned && state.Held?T("已阻断直连","Direct blocked"):warned?T("Clash 正在直连","Clash is direct"):quiet?"Clash":!adapterCount.HasValue?T("网卡状态未知","Adapter unknown"):adapterCount>1?T("多块虚拟网卡","Multiple adapters"):
-            T("Clash 未连接","Clash not connected"),c,y+42,12.5f,quiet?t.Muted:t.Red,!quiet,1,160);
+            T("Clash 未连接","Clash not connected"),c,y+42,12.5f,quiet || PlainOffline?t.Muted:t.Red,!quiet,1,160);
         s.Text(T("互联网","Internet"),d,y+42,12.5f,t.Muted,false,1,140);
 
         s.Text(T("应用保护状态","App protection"),X+6,353,15,t.Ink,true,0,300);
@@ -166,7 +168,7 @@ sealed partial class MainWindow {
                 closed && !ready?T("没有可用的保护规则","No rules for this app"):
                 on && adapterCount!=1?T("虚拟网卡状态未知","Adapter state unknown"):
                 closed?T("规则已就绪，打开后自动保护","Rules ready for when it opens"):T("正在运行","Running");
-            bool calm=busy || Checking || Off || !wrong && closed;
+            bool calm=busy || Checking || Off || !wrong && (closed || PlainOffline);
             var ink=calm?t.Muted:wrong || cut?t.Red:t.Muted;
             s.App(i,X+24,top+half-21,42);
             s.Text(i==0?T("ChatGPT 与 Codex","ChatGPT and Codex"):Names[i],X+84,why==""?top+half:top+half-10,15,t.Ink,true,0,330);

@@ -62,9 +62,7 @@ sealed partial class MainWindow {
         if(WindowState==FormWindowState.Minimized) WindowState=FormWindowState.Normal;
         Show(); Activate();
     }
-    // An alert opens the status page and starts nothing.
-    internal void OpenHome() { Front(); ShowPage(0); }
-    // The user chose to run a check in the reminder. That was the click.
+    // Explicit command-line request for an online check.
     internal void OpenCheck(int index) {
         Front();
         if(request==null) target=index;
@@ -77,7 +75,6 @@ sealed partial class MainWindow {
         adapterCount=ExitCheck.AdapterCount();
         if(adapterCount!=1) { ClearChecks(); Draw(); return; }
         int index=target;
-        Invite.Done(); // no need to offer it any more
         results[index]=null; failures[index]=false;
         ReadLocal();
         int before=network;

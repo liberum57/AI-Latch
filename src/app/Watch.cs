@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -68,19 +67,16 @@ static class Programs {
     }
     // The program files behind these names, written like the rules of the service. A name
     // proves nothing: the same program may run from a folder that is not protected.
-    // With open given, also which of them show a window. Several stay in the background when closed.
-    public static HashSet<RunningFile>[] Files(bool[] open=null) {
+    public static HashSet<RunningFile>[] Files() {
         var now=new HashSet<RunningFile>[Count];
         for(int i=0;i<Count;i++) now[i]=new HashSet<RunningFile>();
         try {
-            var owners=open==null?null:Owners();
             var processes=Process.GetProcesses();
             try {
                 foreach(var p in processes) {
                     int index=Which(p.ProcessName);
                     if(index<0) continue;
                     now[index].Add(FileOf(p.Id));
-                    if(owners!=null && owners.Contains(p.Id)) open[index]=true;
                 }
             } finally { foreach(var p in processes) p.Dispose(); }
             return now;
@@ -136,73 +132,47 @@ static class Programs {
     static bool Is(string a,string b) { return String.Equals(a,b,StringComparison.OrdinalIgnoreCase); }
 }
 
-// Is a problem worth an interruption? What the service has settled is told at first sight: Clash is
-// gone, or Clash is direct. Anything uncertain has to last for two looks, so a short change stays
-// quiet. An outage concerns all applications, so one reminder stands for it, once a minute at most
-// when Clash goes on and off. Arrivals tells about those opened later. Protection that cannot be
-// confirmed is told once in ten minutes, and so are single connections that a rule sends out. When
-// Clash sends out everything, it is every time, or once a minute at most while no application is open
-// (index -1). A program outside the protected folders is always reported.
+// Direct routes are urgent. Uncertain readings must survive a second look.
 sealed class Incident {
     public enum Step { Keep, Close, Show }
-    static TimeSpan Quiet(Alert problem) { return TimeSpan.FromMinutes(problem==Alert.Blocked || problem==Alert.Halted?1:10); }
-    readonly DateTime[] until=new DateTime[(int)Alert.Outside+1]; // by Alert
+    readonly DateTime[] until=new DateTime[Programs.Count];
     int shown=-1,seen=-1;
     Alert last,next;
-    bool whole; // the reminder shown was about all connections or the whole outage
+    bool whole,wasRule; // a global warning includes every app
     public bool Unsure { get; private set; } // it has to last for another look
-    public Step Next(int index,Alert problem,DateTime now,bool all=false) {
+    public Step Next(int index,Alert problem,DateTime now,bool all=false,bool rule=false) {
         Unsure=false;
-        if(problem==Alert.None) {
+        if(problem==Alert.None || problem==Alert.Blocked) {
             bool open=last!=Alert.None;
             shown=seen=-1; last=next=Alert.None;
             return open?Step.Close:Step.Keep;
         }
-        all|=problem==Alert.Blocked;
-        if(problem==last && (all?whole:index==shown)) { seen=-1; next=Alert.None; return Step.Keep; }
-        bool sure=problem==Alert.Blocked || problem==Alert.Direct || problem==Alert.Halted;
+        if(problem==last && wasRule==rule && (all?whole:index==shown)) { seen=-1; next=Alert.None; return Step.Keep; }
+        bool sure=problem==Alert.Direct || problem==Alert.Halted;
         if(!sure && (index!=seen || problem!=next)) { seen=index; next=problem; Unsure=true; return Step.Keep; }
-        if(problem==Alert.Blocked || problem==Alert.Unconfirmed || problem==Alert.Direct && !all || problem==Alert.Halted && index<0) {
-            var left=until[(int)problem]-now;
-            // Not marked as shown: if it lasts longer than the quiet time, it is reported then.
-            if(left>TimeSpan.Zero && left<=Quiet(problem)) { shown=-1; last=Alert.None; return Step.Close; }
-            until[(int)problem]=now+Quiet(problem);
+        // Only a noisy, unverified app reading gets a cooldown. A fresh direct
+        // incident or a service failure must never be silenced by an earlier one.
+        if(problem==Alert.Unconfirmed && index>=0) {
+            var left=until[index]-now;
+            if(left>TimeSpan.Zero && left<=TimeSpan.FromMinutes(10)) { shown=-1; last=Alert.None; return Step.Close; }
+            until[index]=now.AddMinutes(10);
         }
-        shown=index; last=problem; whole=all;
+        shown=index; last=problem; whole=all; wasRule=rule;
         return Step.Show;
-    }
-    // An application opened during the outage was reported. That counts as the reminder for it.
-    public void Told(int index,DateTime now,Alert problem=Alert.Blocked) {
-        until[(int)problem]=now+Quiet(problem);
-        shown=index; last=problem; whole=true;
-        seen=-1; next=Alert.None;
     }
 }
 
-// Which application was opened while the traffic was already cut? Its user has not seen why it is
-// offline, so it gets a reminder of its own. The same application once a minute at most.
-sealed class Arrivals {
-    static readonly TimeSpan Again=TimeSpan.FromMinutes(1);
-    readonly DateTime[] told=new DateTime[Programs.Count];
-    bool[] known;
-    public int Skipped { get; private set; } // opened, but told less than a minute ago, or -1
-    public Arrivals() { Skipped=-1; }
-    public int Next(bool[] running,bool cut,DateTime now) {
-        Skipped=-1;
-        if(!cut || known==null) known=(bool[])running.Clone();
-        for(int i=0;i<known.Length;i++) known[i]&=running[i]; // closed, so it can be opened again
-        for(int i=0;i<known.Length;i++) {
-            if(!running[i] || known[i]) continue;
-            known[i]=true;
-            var ago=now-told[i];
-            if(ago>=TimeSpan.Zero && ago<Again) { Skipped=i; continue; }
-            told[i]=now;
-            return i;
-        }
-        return -1;
+// Explain an existing app's outage on the first foreground sample. The tray
+// separately explains any new launch it closed, even without a visible window.
+sealed class OfflineFocus {
+    readonly bool[] told=new bool[Programs.Count];
+    public void Reset() { Array.Clear(told,0,told.Length); }
+    public void Opened(int app,bool alreadyTold=false) { told[app]=alreadyTold; }
+    public bool Due(int app) {
+        if(app<0 || told[app]) return false;
+        told[app]=true;
+        return true;
     }
-    // A reminder is on the screen. What runs now needs no other one.
-    public void Told(int index,bool[] running,DateTime now) { known=(bool[])running.Clone(); if(index>=0) told[index]=now; }
 }
 
 // What was shown and when, or why nothing was, for this user only, while the local history is on. The service keeps its
@@ -217,10 +187,10 @@ static class Notices {
         return MainWindow.Called(step.App)+" start="+Clock(step.All[0].Start)+" seen-after="+(long)(seen-step.All[0].Start).TotalMilliseconds+"ms";
     }
     // Why there is no reminder although something is wrong. Empty: there is no reason to give.
-    public static string Reason(Alert problem,Incident.Step step,bool unsure,string again) {
-        if(step==Incident.Step.Show || problem==Alert.None) return "";
+    public static string Reason(Alert problem,Incident.Step step,bool unsure) {
+        if(step==Incident.Step.Show || problem==Alert.None || problem==Alert.Blocked) return "";
         if(step==Incident.Step.Close) return "held limit "+problem;
-        return again!=null?"held limit "+problem+" "+again+" opened":unsure?"held second-look "+problem:"";
+        return unsure?"held second-look "+problem:"";
     }
     // All is well again after something that was never shown.
     public static void Settle() { if(last.StartsWith("held",StringComparison.Ordinal)) Write("cleared"); }
@@ -248,61 +218,21 @@ static class Notices {
     }
 }
 
-// Which application was just opened? What is open at the first look was not opened now, so an
-// installation or an update stays quiet. If protection is not confirmed at that moment, the
-// answer waits for a minute at most.
-sealed class Opening {
-    bool[] before;
-    int waiting=-1,left;
-    public int Next(bool[] now,Func<int,bool> ready) {
-        if(before!=null) for(int i=0;i<Target.All.Length;i++)
-            if(now[i] && !before[i]) { waiting=i; left=12; break; }
-        before=(bool[])now.Clone();
-        if(waiting>=0 && (!now[waiting] || left--<=0)) waiting=-1;
-        if(waiting<0 || !ready(waiting)) return -1;
-        int index=waiting;
-        waiting=-1;
-        return index;
-    }
-}
-// Offers the online check once per sign-in, when the user opens the first application it can check.
-// Windows drops the note by itself at sign-out. It holds no time, application or result.
-static class Invite {
-    const string Key=@"Software\AILatch";
-    static bool done;
-    public static bool Due { get {
-        if(done || Setup.Preview) return !done;
-        try { using(var note=Registry.CurrentUser.OpenSubKey(Key+@"\Session")) done=note!=null; }
-        catch(Exception) { done=true; }
-        return !done;
-    } }
-    public static void Done() {
-        done=true; // even if the note cannot be written, never ask again and again
-        if(Setup.Preview) return;
-        try {
-            using(Registry.CurrentUser.CreateSubKey(Key)) { } // the settings themselves have to last
-            using(Registry.CurrentUser.CreateSubKey(Key+@"\Session",RegistryKeyPermissionCheck.Default,RegistryOptions.Volatile)) { }
-        } catch(Exception) { }
-    }
-    public static void Again() { if(Setup.Preview) done=false; }
-    // Only behind confirmed protection. A problem is reported instead, and comes first.
-    public static bool Fits(State state,HashSet<RunningFile> files) {
-        return state.Kind==Kind.Protected && Programs.Coverage(state,files)==Cover.Inside && !state.Limited && !state.Degraded;
-    }
-}
-
 // The mark beside the clock. A green dot is fine, a red one is worth a look, and the text says why.
 enum Mood { Wait, Good, Bad }
 static class Tray {
     public static Mood Of(State state,Alert problem) {
-        if(state.Kind==Kind.Starting) return Mood.Wait;
+        if(state.Kind==Kind.Starting || state.Kind==Kind.Waiting && !state.Held &&
+            problem<=Alert.Blocked && !state.Limited && !state.Degraded && !state.FamilyProblem && !state.Gap) return Mood.Wait;
         return state.Kind==Kind.Protected && problem==Alert.None && !state.Degraded && !state.Limited && !state.FamilyProblem && !state.Gap?Mood.Good:Mood.Bad;
     }
     public static string Word(State state,Alert problem,bool zh) {
         var mood=Of(state,problem);
         if(mood==Mood.Good) return zh?"保护中":"Protected";
-        if(mood==Mood.Wait) return zh?"正在检查":"Checking";
+        if(state.Kind==Kind.Starting) return zh?"正在检查":"Checking";
         if(state.Active && problem==Alert.Outside) return zh?"需要处理，有应用不在保护范围":"Needs attention, app not covered";
+        if(state.Held && !state.RuleBlock && (state.Inspected==false || state.Observed==false))
+            return zh?"已断网，等待核实代理":"Offline, verifying proxy";
         if(state.Held) return state.RuleBlock?(zh?"已断网，请修正分流规则":"Offline, check routing rules"):(zh?"已断网，Clash 直连":"Offline, Clash direct");
         if(state.Active && problem==Alert.Direct) return zh?"需要处理，Clash 正在直连":"Needs attention, Clash is direct";
         if(state.Kind==Kind.Protected && state.Observed==false) return zh?"规则已就绪，出口未核实":"Rules ready, routing unverified";
@@ -335,87 +265,88 @@ static class Tray {
 sealed class Watcher : IDisposable {
     readonly Timer timer=new Timer { Interval=500 },fast=new Timer { Interval=200 }; // fast: only during an outage
     readonly Func<State> state;
-    readonly Action open;
-    readonly Action<int> check;
+    readonly Action<Destination> open;
     public event Action<State,Alert> Seen;
-    bool scanning,disposed,direct,cut,ready;
-    readonly DateTime started=DateTime.UtcNow;
-    int turn;
+    bool scanning,disposed,direct,cut;
+    int turn=10; // take the first sample at the first tick
     readonly Incident incident=new Incident();
-    readonly Opening opening=new Opening();
-    readonly Arrivals arrivals=new Arrivals();
-    readonly Door door=new Door();
-    bool looking,hold,rule,parked,trouble; // parked: the reminder is about an application that was not opened
-    int steady;
+    readonly Door door=new Door(DateTime.UtcNow);
+    readonly Desktops desktops=new Desktops();
+    readonly OfflineFocus focus=new OfflineFocus();
+    bool looking,hold,rule;
     DateTime since;
     Reminder reminder;
 
-    public Watcher(Func<State> readState,Action openWindow,Action<int> startCheck) {
-        state=readState; open=openWindow; check=startCheck;
+    public Watcher(Func<State> readState,Action<Destination> openWindow) {
+        state=readState; open=openWindow;
         timer.Tick+=(s,e)=>Tick();
         fast.Tick+=(s,e)=>Look(true);
         timer.Start();
     }
-    // Which main programs were opened? During an outage they are closed at once, see Door.
+    // Closing is only for new desktop launches. Network restrictions are independent.
     async void Look(bool cut) {
         if(looking || disposed) return;
         looking=true;
         try {
             bool on=hold;
+            int front=-1;
             var from=since;
             var seen=DateTime.UtcNow;
             HashSet<int> windows=null;
             var stayed=new HashSet<int>();
             var steps=await Task.Run(()=> {
-                var now=Desktops.Find();
+                var now=desktops.Find();
                 if(now==null) return null;
                 seen=DateTime.UtcNow;
-                var list=door.Look(now,cut,from,seen,on);
+                // A launch can arrive between two service reports. Recheck before closing it.
+                var list=door.Look(now,cut,from,seen,on,()=>SameOutage(state(),from) && (!on || Door.Enabled));
                 foreach(var step in list) if(step.Closing) {
                     if(windows==null && !step.Again) windows=Programs.Owners();
                     foreach(var one in step.All) if(!Desktops.Close(one)) stayed.Add(step.App);
                 }
+                if(cut) front=Desktops.Foreground(now);
                 return list;
             });
             if(disposed || steps==null) return;
+            bool explainedClose=false;
             foreach(var step in steps) {
-                if(!step.Closing) { Notices.Write("opened "+Notices.Opened(step,seen)); continue; }
-                if(stayed.Contains(step.App)) { door.Allow(step.App); Notices.Write("not-closed "+Notices.Opened(step,seen)); continue; }
-                if(step.Again) continue;
-                Notices.Write("kept-closed "+Notices.Opened(step,seen)+" closed-after="+(long)(DateTime.UtcNow-step.All[0].Start).TotalMilliseconds+
+                bool closed=step.Closing && !stayed.Contains(step.App);
+                if(!step.Closing) Notices.Write("opened "+Notices.Opened(step,seen));
+                else if(!closed) { door.LeftOpen(step.App); Notices.Write("not-closed "+Notices.Opened(step,seen)); }
+                else if(!step.Again) Notices.Write("kept-closed "+Notices.Opened(step,seen)+" closed-after="+(long)(DateTime.UtcNow-step.All[0].Start).TotalMilliseconds+
                     "ms processes="+step.All.Count+" window="+(step.All.Exists(d=>windows.Contains(d.Id))?1:0));
-                Park(step.App,direct?Alert.Halted:Alert.Blocked);
+
+                if(!step.Notify || !fast.Enabled || from!=since) continue;
+                if(step.Closing) {
+                    if(!direct) {
+                        explainedClose=true;
+                        if(!closed) focus.Opened(step.App,true);
+                        Offline(step.App,closed);
+                    }
+                    else if(reminder==null) Show(step.App,Alert.Halted,rule,closed);
+                } else focus.Opened(step.App);
             }
+            if(cut && fast.Enabled && from==since && !direct && !explainedClose &&
+                (reminder==null || reminder.Offline && !reminder.ClosedLaunch) && focus.Due(front)) Offline(front,false);
         } finally { looking=false; }
     }
-    void Park(int app,Alert problem) {
-        incident.Told(-1,DateTime.UtcNow,problem);
-        if(reminder!=null) reminder.Close();
-        Show(app,problem,()=> {},rule,false,Reminder.Kept.Closed);
-        parked=true;
-        reminder.Declined+=()=> { // open it all the same. It stays without network
-            string entry=door.Allow(app);
-            Notices.Write("opened-anyway "+MainWindow.Called(app)+(Desktops.Open(entry)?"":" failed"));
-        };
-        reminder.Dropped+=()=> { door.Drop(app); Notices.Write("not-wanted "+MainWindow.Called(app)); };
-    }
-    // Twice in a row the service has confirmed the node, so Clash is not merely passing by.
-    void Release(State report) {
-        bool good=report.Kind==Kind.Protected && !report.Direct && report.Observed==true && report.Inspected==true;
-        steady=good?steady+1:0;
-        if(steady<2 || !door.Waiting) return;
-        if(parked && reminder!=null) reminder.Close();
-        foreach(var one in door.Release(DateTime.UtcNow)) {
-            var item=one;
-            if(!item.Late) { Notices.Write("reopened "+MainWindow.Called(item.App)+" after="+(int)item.Age+"s"+(Desktops.Open(item.Name)?"":" failed")); continue; }
-            Notices.Write("offered "+MainWindow.Called(item.App)+" after="+(int)item.Age+"s");
-            if(reminder!=null) reminder.Close();
-            Show(item.App,Alert.None,()=>Desktops.Open(item.Name),false,false,Reminder.Kept.Late);
+    void Offline(int app,bool closed) {
+        if(reminder!=null) {
+            if(!reminder.Offline) return;
+            if(reminder.Repeat(app,closed)) return;
         }
+        Notices.Write("shown Blocked "+MainWindow.Called(app)+(closed?" closed":" foreground"));
+        Show(app,Alert.Blocked,false,closed);
     }
-    // At sign-in and after waking up, Clash needs a moment. That is no outage unless it lasts.
-    // up: seconds since this program started, wake: since the computer woke up, or -1
-    public static bool Early(bool ready,double up,double wake) { return !ready && up>=0 && up<30 || wake>=0 && wake<15; }
+    internal static bool Fault(State report) {
+        return report.Kind==Kind.Stopped || report.Kind==Kind.Fault || report.Kind==Kind.Missing;
+    }
+    internal static bool Outage(State report) {
+        return report.Kind==Kind.Waiting || report.Active && report.Direct;
+    }
+    internal static bool SameOutage(State report,DateTime since) {
+        return Outage(report) && report.OutageStart==since;
+    }
     async void Tick() {
         if(scanning || disposed) return;
         // The report of the service is read twice a second, the applications every five seconds. Once
@@ -423,87 +354,65 @@ sealed class Watcher : IDisposable {
         var report=state();
         bool all=report.Active && report.Direct;
         bool gone=report.Kind==Kind.Waiting && !report.Held;
+        bool reasonChanged=rule!=report.RuleBlock;
         rule=report.RuleBlock;
-        bool closing=(gone || all) && !Early(ready,(DateTime.UtcNow-started).TotalSeconds,State.SinceWake());
-        if(closing!=fast.Enabled) {
-            // The report counts in whole seconds. What may have been open before is left alone, and
-            // so is what was opened while sign-in or waking up was still given time.
-            if(closing) { since=trouble?DateTime.UtcNow:report.Changed.ToUniversalTime().AddSeconds(1); fast.Start(); } else fast.Stop();
-        }
-        trouble=gone || all;
-        if(closing) hold=Door.Enabled; // turned off in the menu: at once
-        Release(report);
-        if(all==direct && gone==cut && ++turn<(gone?2:all?4:10)) return;
+        bool closing=Outage(report);
+        bool newOutage=closing && (!fast.Enabled || since!=report.OutageStart);
+        if(newOutage || !gone && cut) focus.Reset();
+        if(closing) {
+            since=report.OutageStart;
+            hold=Door.Enabled;
+            fast.Interval=hold?200:500;
+            if(!fast.Enabled) fast.Start();
+        } else fast.Stop();
+        if((!gone || newOutage) && reminder!=null && reminder.Offline) reminder.Close();
+        if(!newOutage && !reasonChanged && all==direct && gone==cut && ++turn<(gone?2:all?4:10)) return;
+        bool justOffline=gone && !cut;
         turn=0; direct=all; cut=gone;
-        ready|=report.Kind==Kind.Protected;
-        if(!closing) Look(false);
+        if(!closing || newOutage || justOffline) Look(closing);
         scanning=true;
         try {
-            bool[] windows=null;
             Route route=null;
             var files=await Task.Run(()=> {
-                if(Invite.Due) windows=new bool[Programs.Count];
-                var now=Programs.Files(windows);
+                var now=Programs.Files();
                 if(!all && !report.Inspected.HasValue && report.Kind==Kind.Protected && now!=null && Array.Exists(now,x=>x.Count>0)) route=Route.Read();
                 return now;
             });
             if(disposed) return;
             all|=route!=null && route.All;
-            if(files==null) {
-                if(Seen!=null) Seen(report,Alert.Unconfirmed);
-                Notices.Write("held scan-failed");
-                incident.Next(-1,Alert.None,DateTime.UtcNow);
-                return;
-            }
+            if(files==null) Notices.Write("held scan-failed");
             int index=-1;
-            Alert problem=Alert.None;
-            for(int i=0;i<files.Length;i++) {
+            Alert problem=files==null || Fault(report)?Alert.Unconfirmed:Alert.None;
+            if(files!=null && !Fault(report)) for(int i=0;i<files.Length;i++) {
                 if(files[i].Count==0) continue;
                 var next=Programs.Problem(report,Programs.Coverage(report,files[i]),all || route!=null && route.Direct(i));
                 if(next==Alert.None && report.Kind==Kind.Protected && report.Observed.HasValue && !report.Inspected.HasValue && route==null)
                     next=Alert.Unconfirmed;
                 if((int)next>(int)problem) { index=i; problem=next; }
             }
-            // Direct mode is worth a red icon even before an application is opened.
+            if(report.Held && problem<Alert.Halted) { index=-1; problem=Alert.Halted; }
             if(Seen!=null) Seen(report,problem==Alert.None && all?Alert.Direct:problem);
             var time=DateTime.UtcNow;
-            if(gone && problem<=Alert.Blocked && Early(ready,(time-started).TotalSeconds,State.SinceWake())) { Notices.Write("held early"); return; }
-            // Nothing is open. The outage is told all the same, so nobody has to find out by trying.
-            if(problem==Alert.None && (gone || report.Held)) problem=report.Held?Alert.Halted:Alert.Blocked;
-            var step=incident.Next(index,problem,time,problem==Alert.Halted || problem==Alert.Direct && all);
-            var running=Array.ConvertAll(files,x=>x.Count>0);
-            int opened=arrivals.Next(running,gone,time);
-            if(opened>=0 && hold && fast.Enabled && door.Handles(opened) && files[opened].Any(f=>Desktops.Which(f.Path)>=0)) opened=-1;
-            bool single=step!=Incident.Step.Show && opened>=0 && problem==Alert.Blocked;
-            if(single) { index=opened; step=Incident.Step.Show; incident.Told(index,time); }
-            else if(step==Incident.Step.Show && problem==Alert.Blocked) arrivals.Told(index,running,time);
-            if(step==Incident.Step.Show)
-                Notices.Write("shown "+problem+" "+(index<0?"no-app":MainWindow.Called(index))+(single?" opened":"")+(report.RuleBlock?" rule":"")+
+            var step=incident.Next(index,problem,time,problem==Alert.Halted || problem==Alert.Direct && all,report.RuleBlock);
+            if(step==Incident.Step.Show) {
+                Notices.Write("shown "+problem+" "+(index<0?"no-app":MainWindow.Called(index))+(report.RuleBlock?" rule":"")+
                     " state-age="+(int)Math.Max(0,(time-report.Changed.ToUniversalTime()).TotalSeconds)+"s");
-            else {
-                if(step==Incident.Step.Close && problem==Alert.None) Notices.Write("cleared");
-                string held=Notices.Reason(problem,step,incident.Unsure,arrivals.Skipped<0?null:MainWindow.Called(arrivals.Skipped));
-                if(held.Length>0) Notices.Write(held); else if(problem==Alert.None) Notices.Settle();
+                Show(index,problem,report.RuleBlock);
+            } else {
+                if(step==Incident.Step.Close && reminder!=null && !reminder.Offline) reminder.Close();
+                string held=Notices.Reason(problem,step,incident.Unsure);
+                if(held.Length>0) Notices.Write(held);
+                else if(step==Incident.Step.Close) Notices.Write("cleared");
+                else if(problem==Alert.None || problem==Alert.Blocked) Notices.Settle();
             }
-            int first=windows==null?-1:opening.Next(windows,i=>step==Incident.Step.Keep && problem==Alert.None &&
-                reminder==null && Invite.Fits(report,files[i]));
-            if(step==Incident.Step.Keep) {
-                if(first<0) return;
-                Invite.Done();
-                Show(first,Alert.None,()=>check(first));
-                return;
-            }
-            if(parked && step==Incident.Step.Close && problem!=Alert.None) return; // says the same and more
-            if(reminder!=null) reminder.Close();
-            if(step==Incident.Step.Show) Show(index,problem,open,report.RuleBlock,single);
         } finally { scanning=false; }
     }
-    void Show(int index,Alert problem,Action accepted,bool rule=false,bool single=false,Reminder.Kept kept=Reminder.Kept.No) {
-        var next=new Reminder(index,problem,MainWindow.Chinese(),rule,single,kept);
-        next.Accepted+=accepted;
+    void Show(int index,Alert problem,bool rule,bool closed=false) {
+        if(reminder!=null) reminder.Close();
+        var next=new Reminder(index,problem,MainWindow.Chinese(),rule,closed);
+        next.Accepted+=open;
         next.FormClosed+=(s,e)=> { if(reminder==next) reminder=null; };
         reminder=next;
-        parked=false;
         next.Show();
     }
     public void Dispose() {
@@ -516,15 +425,22 @@ sealed class Watcher : IDisposable {
 
 // Never takes the keyboard away from the application that was just opened.
 sealed class Reminder : Form, IZoom {
-    const float W=372,H=164;
+    const float W=372;
+    readonly float height;
     readonly int index;
     readonly string title,about;
-    readonly bool calm,outage; // an offer, or only offline. Everything else is a warning
-    public enum Kept { No, Closed, Late } // not opened because of an outage, and offered after a long one
-    readonly bool three;
-    readonly Pill yes=new Pill { Style=Style.Main },no=new Pill(),drop=new Pill();
-    readonly Timer life=new Timer { Interval=25000 };
-    public event Action Accepted,Declined,Dropped;
+    readonly Pill action=new Pill { Style=Style.Main };
+    readonly Timer life=new Timer();
+    readonly bool stopped;
+    public bool Offline { get; private set; }
+    public bool ClosedLaunch { get { return stopped; } }
+    public bool Repeat(int app,bool closed) {
+        if(!Offline || app!=index || closed!=stopped) return false;
+        life.Stop();
+        life.Start();
+        return true;
+    }
+    public event Action<Destination> Accepted;
     public float Zoom { get; private set; }
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams { get {
@@ -536,56 +452,45 @@ sealed class Reminder : Form, IZoom {
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window,int attribute,ref int value,int size);
 
     // target: an application, or -1 for all of them
-    // single: one application was opened while Clash was already gone
-    public Reminder(int target,Alert problem,bool zh,bool rule=false,bool single=false,Kept kept=Kept.No) {
-        index=target; calm=problem==Alert.None; outage=problem==Alert.Blocked;
+    public Reminder(int target,Alert problem,bool zh,bool rule=false,bool closed=false) {
+        index=target;
+        stopped=closed;
+        Offline=problem==Alert.Blocked;
+        height=Offline?138:164;
+        life.Interval=Offline?12000:25000;
         string name=target<0?"":MainWindow.Called(target);
-        three=kept==Kept.Closed;
-        if(kept==Kept.Late) {
-            title=zh?"现在可以打开 "+name+" 了":name+" can be opened now";
-            about=zh?"Clash 已恢复，保护已确认。断网时没有打开它，隔了较久，所以先问一下。":
-                "Clash is back and protection is confirmed. It was kept closed while offline. Asked because that was a while ago.";
-        } else if(three) {
-            title=zh?"已断网，"+name+" 没有打开":name+" was not opened";
-            about=problem==Alert.Halted?
-                rule?(zh?"检测到分流直连。修正规则并在保护页复核后，10 分钟内会自动打开。":"A rule sends traffic out directly. Fix it and choose Recheck rules. It then opens by itself within 10 minutes."):
-                    (zh?"Clash 正在直连。切回代理并确认正常后，10 分钟内会自动打开。":"Clash is direct. Once a proxy node is confirmed, it opens by itself, for up to 10 minutes."):
-                (zh?"Clash 已断开。恢复并确认正常后，10 分钟内会自动打开。现在打开也没有网络。":"Clash is off. Once it is back and confirmed, it opens by itself, for up to 10 minutes.");
-        } else if(problem==Alert.None) {
-            title=zh?"要检测一下 "+name+" 吗？":"Check "+name+"?";
-            about=zh?"保护已开启。点击后才会联网，查看出口地区和 DNS 等。本次开机只问一次。":
-                "Protection is on. A check goes online only after your click. Asked once per sign-in.";
+        if(Offline) {
+            title=closed?(zh?"已关闭 "+name:name+" was closed"):(zh?name+" 暂时无法联网":name+" is offline");
+            about=closed?(zh?"Clash 虚拟网卡未就绪。\n开启 TUN 模式后，请重新打开应用。":
+                "Turn on TUN mode in Clash.\nThen open the app again."):
+                (zh?"Clash 虚拟网卡未就绪。\n请检查 TUN 模式，恢复后可继续使用。":"Check TUN mode in Clash.\nKeep the app open while it reconnects.");
         } else if(problem==Alert.Outside) {
             title=zh?name+" 需要处理":name+" needs attention";
             about=zh?"程序从保护范围外启动，可能直接联网。请先退出该应用，再检查安装位置。":
                 "This copy may connect directly. Close it and check its installation folder.";
         } else if(problem==Alert.Halted) {
-            title=zh?"检测到直连，AI 已断网":"Direct route found, AI apps cut off";
+            title=closed?(zh?"直连已阻断，已关闭 "+name:name+" closed, direct route blocked"):
+                (zh?"检测到直连，AI 已断网":"Direct route found, AI apps cut off");
             about=rule?(zh?"请修正 Clash 分流规则，切回 Rule 模式，然后在保护页复核并重试。":
                 "Fix the routing rule, switch to Rule mode and choose Recheck rules in Protection."):
-                (zh?"Clash 正在直连，切换瞬间的请求可能已经发出。切回代理节点后自动恢复。":"Clash is direct. A request made at that moment may have left. Select a proxy node to reconnect.");
+                (zh?"检测到直连，切换瞬间的请求可能已经发出。请切回代理节点，核实后自动恢复。":"A request may have left before the block. Select a proxy node and wait for verification.");
         } else if(problem==Alert.Direct) {
             title=zh?name+" 正在直连":name+" connects directly";
             about=zh?"发现直连，尚未确认阻断。请先暂停使用，切回 Rule（规则）模式或检查分流规则。":
                 "Direct route detected. Block not yet confirmed. Pause use, switch back to Rule mode or check its rules.";
         } else if(problem==Alert.Unconfirmed) {
-            title=zh?name+" 需要处理":name+" needs attention";
-            about=zh?"暂时无法核实保护，请先暂停使用该应用，在 AI Latch 中查看状态。":
+            title=target<0?(zh?"无法确认 AI 保护状态":"Protection unconfirmed"):(zh?name+" 需要处理":name+" needs attention");
+            about=target<0?(zh?"暂时无法核实保护。请先暂停使用 AI 应用，在 AI Latch 中查看状态。":
+                "Pause use of AI apps until you have checked protection in AI Latch."):
+                zh?"暂时无法核实保护，请先暂停使用该应用，在 AI Latch 中查看状态。":
                 "Protection could not be confirmed. Pause use of this app and check AI Latch.";
-        } else if(problem==Alert.Blocked) {
-            title=single?zh?name+" 现在没有网络":name+" is offline":zh?"Clash 已断开，AI 已断网":"Clash is off, AI apps are offline";
-            about=zh?"没有直连。开启 Clash 的虚拟网卡模式后自动恢复，只能有一个 Clash 在运行。":
-                "Nothing connects directly. Turn on Tun Mode in Clash to reconnect, with only one Clash running.";
         } else {
             title=zh?name+" 的保护未开启":name+" has no protection";
             about=zh?"应用可能直接联网。请先退出它，开启保护后再使用。":"It may connect directly. Close the app until protection is on.";
         }
-        yes.Text=problem==Alert.None?zh?"开始检测":"Run check":zh?"查看状态":"See why";
-        no.Text=problem==Alert.None?zh?"暂不检测":"Not now":zh?"忽略":"Ignore";
-        if(kept==Kept.Late) { yes.Text=zh?"打开":"Open"; no.Text=zh?"不用了":"No"; }
-        if(three) { yes.Text=zh?"知道了":"OK"; no.Text=zh?"仍然打开":"Open anyway"; drop.Text=zh?"不用打开":"Don't open"; }
+        action.Text=zh?"查看原因":"See why";
         Text=MainWindow.Product;
-        AccessibleName=title+". "+about;
+        AccessibleName=title+(zh?"。":". ")+about;
         AutoScaleMode=AutoScaleMode.None;
         FormBorderStyle=FormBorderStyle.None;
         StartPosition=FormStartPosition.Manual;
@@ -593,20 +498,16 @@ sealed class Reminder : Form, IZoom {
         DoubleBuffered=true;
         using(var g=CreateGraphics()) Look.Scale=Zoom=g.DpiX/96f;
         Look.Now=MainWindow.Pick(MainWindow.SavedLook());
-        BackColor=yes.BackColor=no.BackColor=drop.BackColor=Look.Now.Card;
+        BackColor=action.BackColor=Look.Now.Card;
         var area=Screen.PrimaryScreen.WorkingArea;
-        Size=new Size(Px(W),Px(H));
+        Size=new Size(Px(W),Px(height));
         Location=new Point(area.Right-Width-Px(16),area.Bottom-Height-Px(16));
-        no.SetBounds(Px(W-214),Px(H-48),Px(94),Px(32));
-        yes.SetBounds(Px(W-112),Px(H-48),Px(96),Px(32));
-        Controls.Add(yes); Controls.Add(no);
-        if(three) {
-            drop.SetBounds(Px(W-316),Px(H-48),Px(94),Px(32));
-            Controls.Add(drop);
-            drop.Click+=(s,e)=> { Close(); if(Dropped!=null) Dropped(); };
-        }
-        yes.Click+=(s,e)=> { Close(); if(Accepted!=null) Accepted(); };
-        no.Click+=(s,e)=> { Close(); if(Declined!=null) Declined(); };
+        action.SetBounds(Px(W-118),Px(height-48),Px(102),Px(32));
+        Controls.Add(action);
+        action.Click+=(s,e)=> {
+            Close();
+            if(Accepted!=null) Accepted(Destination.Protection);
+        };
         if(index>=0 && AppIcons.Apps[index]==null) {
             var icons=new Thread(()=> {
                 AppIcons.Load();
@@ -618,8 +519,6 @@ sealed class Reminder : Form, IZoom {
         life.Tick+=(s,e)=> { if(!Bounds.Contains(Cursor.Position)) Close(); };
         life.Start();
     }
-    // Offline is safe and amber. Red is for traffic that left or may leave directly.
-    Color Tone { get { return calm?Look.Green:outage?Look.Amber:Look.Red; } }
     static int Px(float size) { return (int)Math.Round(size*Look.Scale); }
     protected override void OnHandleCreated(EventArgs e) {
         base.OnHandleCreated(e);
@@ -630,13 +529,13 @@ sealed class Reminder : Form, IZoom {
         Look.Of(this);
         var t=Look.Now;
         e.Graphics.Clear(t.Card);
-        if(!calm) using(var edge=new SolidBrush(Tone)) e.Graphics.FillRectangle(edge,0,0,Width,Px(4)); // tells both kinds apart at a glance
+        if(!Offline) using(var edge=new SolidBrush(Look.Red)) e.Graphics.FillRectangle(edge,0,0,Width,Px(4));
         var s=new Sketch(e.Graphics);
-        if(index<0) s.Emblem(18,18,40,Tone); else s.App(index,18,18,40);
+        if(index<0) s.Emblem(18,18,40,Look.Red); else s.App(index,18,18,40);
         s.Text(title,70,30,14.5f,t.Ink,true,0,W-84);
-        s.Wrap(about,70,46,W-88,58,12.5f,t.Muted);
-        if(index>=0) s.Emblem(18,H-42,20,Tone);
-        if(!three) s.Text(MainWindow.Product,44,H-32,12,t.Faint,false,0,80);
+        s.Wrap(about,70,46,W-88,height-100,12.5f,t.Muted);
+        if(index>=0) s.Emblem(18,height-42,20,Offline?Look.Gray:Look.Red);
+        s.Text(MainWindow.Product,index<0?18:44,height-32,12,t.Faint,false,0,100);
     }
     protected override void Dispose(bool disposing) { if(disposing) life.Dispose(); base.Dispose(disposing); }
 }
@@ -709,20 +608,20 @@ sealed class Background : ApplicationContext {
         if(replaced) using(Process.Start(new ProcessStartInfo(Setup.Window,"--watch") { UseShellExecute=false })) { }
     }
     Background() {
-        watcher=new Watcher(State.Read,()=>Open(-1),Open);
+        watcher=new Watcher(State.Read,Open);
         Notices.Write("reminders on version="+typeof(Background).Assembly.GetName().Version.ToString(3));
         bool zh=MainWindow.Chinese();
         var menu=new ContextMenu();
-        menu.MenuItems.Add(zh?"打开 AI Latch":"Open AI Latch",(s,e)=>Open(-1));
+        menu.MenuItems.Add(zh?"打开 AI Latch":"Open AI Latch",(s,e)=>Open(Destination.Current));
         menu.MenuItems.Add(zh?"关闭图标和提醒":"Turn off icon and reminders",(s,e)=> { Choose(false); Tick(); });
-        var keep=new MenuItem(zh?"断网时不打开 AI 应用":"Keep AI apps closed while offline");
+        var keep=new MenuItem(zh?"断网时关闭新启动的 AI 应用":"Close new AI apps while offline");
         keep.Click+=(s,e)=> { try { Door.Enabled=!Door.Enabled; } catch(Exception) { } };
         menu.MenuItems.Add(1,keep);
         menu.Popup+=(s,e)=>keep.Checked=Door.Enabled;
         watcher.Seen+=Paint;
         Paint(State.Read(),Alert.Unconfirmed);
         tray.ContextMenu=menu;
-        tray.MouseClick+=(s,e)=> { if(e.Button==MouseButtons.Left) Open(-1); };
+        tray.MouseClick+=(s,e)=> { if(e.Button==MouseButtons.Left) Open(Destination.Current); };
         timer.Tick+=(s,e)=>Tick();
         timer.Start();
     }
@@ -731,8 +630,8 @@ sealed class Background : ApplicationContext {
     void Paint(State state,Alert problem) {
         var mood=Tray.Of(state,problem);
         // The service needs a moment after sign-in. Say nothing yet, but not for longer than a minute.
-        starting=mood==Mood.Wait?starting+1:0;
-        if(mood==Mood.Wait && starting<12) return;
+        starting=state.Kind==Kind.Starting?starting+1:0;
+        if(starting>0 && starting<12) return;
         string text=MainWindow.Product+": "+Tray.Word(state,problem,MainWindow.Chinese());
         bool now=Tray.Bright;
         if(text==shown && now==bright) { next=""; return; }
@@ -756,10 +655,10 @@ sealed class Background : ApplicationContext {
         ExitThread();
     }
     // The window is a process of its own. Closing it gives everything back and leaves this small helper.
-    static void Open(int check) {
+    static void Open(Destination where) {
         try {
-            if(!MainWindow.ShowOther(check))
-                using(Process.Start(new ProcessStartInfo(Setup.Window,check<0?"":"--check "+check) { UseShellExecute=false })) { }
+            if(!MainWindow.ShowOther(where))
+                using(Process.Start(new ProcessStartInfo(Setup.Window,MainWindow.Argument(where)) { UseShellExecute=false })) { }
         } catch(Exception) { } // the file is being replaced by an update
     }
     protected override void Dispose(bool disposing) {

@@ -149,7 +149,7 @@ def running(image):
 
 
 def kept_closed(token):
-    """The helper beside the clock closes an application opened during an outage, and opens it afterwards."""
+    """A blocked launch stays closed across recovery until the user launches the app again."""
     window, image, other = INSTALLED / "AI-Latch.exe", APP / "Gemini.exe", ROOT / "Gemini.exe"
     shutil.copyfile("AI-Latch.exe", window)
     for path in (image, other):
@@ -172,7 +172,8 @@ def kept_closed(token):
             time.sleep(7)
             cut()
             state("waiting", "outage for the helper", 15)
-            time.sleep(3)
+            expect(status().get("blockedSince", 0) > 0, True)
+            time.sleep(1)
             expect(before.poll(), None)  # open before the outage: never touched
             before.kill()
             before.wait(timeout=5)
@@ -185,16 +186,19 @@ def kept_closed(token):
             expect((running(image), same_name.poll()), ([], None))
             back()
             state("protected", "outage over for the helper", 40, observed=True, direct=False)
-            until(lambda: running(image), "opened again after the outage", 15)
+            time.sleep(5)  # allow multiple scans after the service has confirmed recovery
+            expect((running(image), helper.poll()), ([], None))
+            manual = launch(image)
             time.sleep(2)
-            expect(len(running(image)), 1)
-            for number in running(image):
-                subprocess.run(["taskkill", "/F", "/PID", str(number)], check=True, timeout=10, capture_output=True)
+            expect((manual.poll(), running(image)), (None, [manual.pid]))
+            manual.kill()
+            manual.wait(timeout=5)
             same_name.kill()
             time.sleep(6)  # the regular look notices that it is closed
         notes = "".join(p.read_text("utf8") for p in folder.glob("notices-*.log"))
         print("\n".join("TIMING " + line for line in notes.splitlines()), flush=True)
-        expect([notes.count(word) for word in (" kept-closed Gemini ", " reopened Gemini ", "failed")], [2, 2, 0])
+        expect([notes.count(word) for word in (" kept-closed Gemini ", " reopened Gemini ", " offered Gemini ", "failed")], [2, 0, 0, 0])
+        expect(notes.count("shown Blocked Gemini closed"), 1)
         expect("shown Halted" in notes and "seen-after=" in notes, True)
     finally:
         subprocess.run(["reg", "delete", key[2], "/v", "AI Latch", "/f"], capture_output=True, timeout=10)
@@ -357,7 +361,7 @@ def main():
         case("after the changes: proxy", retry, CLIENT)
         case("after the changes: physical address refused", denied, wire, CLIENT, "tcp-bound")
         case("five timed switches to Direct", paced, token)
-        case("opened during an outage: closed at once and opened afterwards", kept_closed, token)
+        case("opened during an outage: stays closed until a new launch", kept_closed, token)
         case("20 programs from unknown places", copies, 20)
         case("every rule is in place", until, lambda: rules() == status().get("filters"), "all rules")
         case("notifications still active", lambda: expect((status().get("watching"), status().get("watchError")), (True, 0)))

@@ -20,9 +20,27 @@ struct Way {
     bool direct=false;         // the protected applications must be offline
     bool rule=false;           // a matching direct connection needs explicit acknowledgement
     bool inspected=false;      // a readable connections snapshot or a whole-core decision
+    bool withdrawn=false;      // the last active owner switched off TUN before Windows noticed
     bool rules=false;          // answered in Rule mode. Not a change by itself
-    std::vector<UINT16> ports; // the local proxy ports, which lead the same way. Only while direct
-    bool operator==(const Way &o) const { return observed==o.observed && direct==o.direct && rule==o.rule && inspected==o.inspected && ports==o.ports; }
+    std::vector<UINT16> listeners; // last reported local proxy ports, kept in memory
+    std::vector<UINT16> ports;     // ports to block, while offline or direct
+    bool operator==(const Way &o) const {
+        return observed==o.observed && direct==o.direct && rule==o.rule && inspected==o.inspected &&
+               withdrawn==o.withdrawn && ports==o.ports;
+    }
+    // The interface table and the owner can change in either order. Neither a
+    // missing adapter nor a disabled owner can release a previously confirmed block.
+    void settle(const Way &previous,bool present,bool evidence) {
+        if(!present) withdrawn=false;
+        if(!present || withdrawn || !observed) {
+            direct|=previous.direct;
+            rule|=previous.rule;
+        }
+        if(evidence) direct=rule=true;
+        if(!direct && present && !withdrawn) ports.clear();
+        else if(!listeners.empty()) ports=listeners;
+        else if(!observed || !inspected) ports=previous.ports.empty()?previous.listeners:previous.ports;
+    }
 };
 
 inline std::string escape(const std::string &name) {
@@ -68,7 +86,10 @@ inline int connections(const std::string &body) {
         for(const auto &value:list) try {
             const auto row=value.GetObject();
             const auto chain=row.GetNamedArray(L"chains");
-            if(!chain.Size() || chain.GetStringAt(0)!=L"DIRECT") continue;
+            if(!chain.Size()) { invalid=true; continue; }
+            const auto exit=chain.GetStringAt(0);
+            if(exit.empty()) { invalid=true; continue; }
+            if(exit!=L"DIRECT") continue;
             const auto meta=row.GetNamedObject(L"metadata");
             std::wstring process(meta.GetNamedString(L"process",L"").c_str());
             if(process.empty()) {
@@ -86,6 +107,7 @@ inline int connections(const std::string &body) {
 }
 
 // ask(path) returns the body of a successful answer, or nothing. False: no usable answer.
+// way.direct on entry is the previous decision. A Rule answer alone cannot clear it.
 template<class Ask> bool read(Ask ask,Way &way,bool &adapter,bool inspect=false,bool held=false,bool confirm=false) {
     // The built-in JSON reader understands reordered properties, whitespace, escapes and UTF-8.
     // Missing or invalid evidence must not silently become a non-direct decision.
@@ -135,15 +157,16 @@ template<class Ask> bool read(Ask ask,Way &way,bool &adapter,bool inspect=false,
             // Never release merely because blocking made the connections disappear.
             if(confirm && evidence==0) now.rule=false;
         }
-        now.direct|=now.rule;
-        if(now.direct) for(const wchar_t *key:{L"port",L"socks-port",L"mixed-port"}) {
+        now.direct|=now.rule || (way.direct && !now.inspected);
+        for(const wchar_t *key:{L"port",L"socks-port",L"mixed-port"}) {
             if(!settings.HasKey(key)) continue;
             const double port=settings.GetNamedNumber(key);
             if(!(port>=0 && port<=65535) || port!=static_cast<UINT16>(port)) return false;
-            if(port!=0) now.ports.push_back(static_cast<UINT16>(port));
+            if(port!=0) now.listeners.push_back(static_cast<UINT16>(port));
         }
-        std::sort(now.ports.begin(),now.ports.end());
-        now.ports.erase(std::unique(now.ports.begin(),now.ports.end()),now.ports.end());
+        std::sort(now.listeners.begin(),now.listeners.end());
+        now.listeners.erase(std::unique(now.listeners.begin(),now.listeners.end()),now.listeners.end());
+        if(now.direct || !adapter) now.ports=now.listeners;
         way=now;
         return true;
     } catch(const winrt::hresult_error &) { return false; }
@@ -340,9 +363,10 @@ class Core {
     ULONGLONG nextInspect=0;
     // The list of connections is by far the largest answer. While the core reports every new
     // connection by itself, the list only confirms that nothing was missed.
-    bool ask(const std::wstring &name,Way &answer,bool &adapter,ULONGLONG end,bool confirm,bool evidence) {
-        const bool inspect=!pushed || confirm || evidence || !way.observed || !way.inspected || !way.rules || GetTickCount64()>=nextInspect;
-        if(!read([&](const std::string &what) { return request(name,what,end); },answer,adapter,inspect,way.rule || evidence,confirm && !evidence)) return false;
+    template<class Query> bool ask(Query &query,const std::wstring &name,Way &answer,bool &adapter,ULONGLONG end,bool confirm,bool evidence) {
+        answer.direct=way.direct;
+        const bool inspect=name!=known || !pushed || confirm || evidence || (way.direct && !way.rule) || !way.observed || !way.inspected || !way.rules || GetTickCount64()>=nextInspect;
+        if(!read([&](const std::string &what) { return query(name,what,end); },answer,adapter,inspect,way.rule || evidence,confirm && !evidence)) return false;
         if(!answer.rules) return true;
         if(inspect) nextInspect=GetTickCount64()+Inspect;
         else if(adapter) answer.inspected=true; // by the last list, and by every line since
@@ -366,45 +390,60 @@ public:
         return out;
     }
     Way way;
+    // A matching rule report is already positive evidence. Do not wait for another pipe
+    // round trip before the first block. The full refresh will update the port list.
+    void latch() {
+        way.rule=way.direct=true;
+        if(!way.listeners.empty()) way.ports=way.listeners;
+    }
     // Losing a pipe is not evidence that the core stopped using Direct.
     // Only a fresh answer from the TUN owner can lift a previous Direct decision.
     // Every pipe has its own share of the time, so one that hangs cannot hide the others.
-    // present: a tunnel is up. Then a core without one has no say, however it is set itself.
+    // With a tunnel up, ignore disabled cores unless the last owner just withdrew it.
     // evidence: the core reported a direct connection of an AI application. It counts even when
     // that connection is over or the core does not answer now.
     bool refresh(bool present,bool adapterChanged=false,bool confirm=false,bool evidence=false) {
+        return refreshFrom(request,pipes,present,adapterChanged,confirm,evidence);
+    }
+    template<class Query,class List> bool refreshFrom(Query query,List list,bool present,bool adapterChanged=false,
+                                                     bool confirm=false,bool evidence=false) {
         const ULONGLONG begin=GetTickCount64(),end=begin+800;
         Way now=way,other;
         now.observed=false;
         bool adapter=false;
         const std::wstring previous=known;
-        const bool answered=!known.empty() && ask(known,other,adapter,begin+500,confirm,evidence);
+        const bool answered=!known.empty() && ask(query,known,other,adapter,begin+500,confirm,evidence);
         bool heard=answered;
         if(answered && adapter) now=other;
         else {
-            known.clear();
-            // With TUN disabled, a Direct core may still expose a local proxy.
-            // Keep its port block unless a TUN owner answers authoritatively.
-            if(answered && other.direct && !way.rule) { now=other; now.observed=false; }
-            for(const auto &name:pipes()) {
+            // Keep asking a silent owner by name. A disabled neighbour must not
+            // replace its known ports. An enabled owner always takes precedence.
+            if(adapterChanged) now.withdrawn=false;
+            const auto disabled=[&](const std::wstring &name) {
+                const bool owner=name==previous && !adapterChanged && (way.observed || way.withdrawn);
+                if((present && !owner) || (!known.empty() && name!=known)) return;
+                now=other;
+                now.withdrawn=present;
+                now.observed=false;
+                known=name;
+            };
+            if(answered) disabled(previous);
+            for(const auto &name:list()) {
                 if(name==previous || GetTickCount64()>=end) continue;
-                if(!ask(name,other,adapter,std::min(end,GetTickCount64()+250),confirm,evidence)) continue;
+                if(!ask(query,name,other,adapter,std::min(end,GetTickCount64()+250),confirm,evidence)) continue;
                 heard|=adapter || !present;
-                if(!adapter) {
-                    if(!present && other.direct && !now.direct) { now=other; now.observed=false; }
-                    continue;
-                }
+                if(!adapter) { disabled(name); continue; }
                 now=other;
                 known=name;
                 break;
             }
         }
+        now.settle(way,present,evidence);
         // A core that is busy for a moment is asked again before anyone is alarmed. This
         // concerns the report only: the decision itself stays as it was in either case.
         if(!now.observed) now.inspected=false;
         if(heard || adapterChanged) missed=false;
         else if(way.observed && !missed) { missed=true; now.observed=true; now.inspected=way.inspected; }
-        if(evidence) now.direct=now.rule=true;
         const bool changed=!(now==way);
         way=now;
         return changed;

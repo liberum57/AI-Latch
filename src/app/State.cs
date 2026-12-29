@@ -17,6 +17,9 @@ class State {
     public int Filters,Repairs;
     public int[] Apps=new int[4];
     public DateTime Changed;
+    DateTime? blockedSince;
+    // Older reports only know the second. Never close a process from that ambiguous interval.
+    public DateTime OutageStart { get { return blockedSince ?? Changed.ToUniversalTime().AddSeconds(1); } }
     public bool Running,Limited,Modern;
     public bool Direct,RuleBlock;
     public bool Held { get { return Kind==Kind.Waiting && Direct; } }
@@ -47,7 +50,7 @@ class State {
            Families!=null && !Families.SetEquals(other.Families) ||
            ranges!=other.ranges || Filters!=other.Filters || Repairs!=other.Repairs ||
            Observed!=other.Observed || Incomplete!=other.Incomplete || NotificationsMissing!=other.NotificationsMissing ||
-            Direct!=other.Direct || RuleBlock!=other.RuleBlock || Inspected!=other.Inspected || Changed!=other.Changed || Apps.Length!=other.Apps.Length) return false;
+            Direct!=other.Direct || RuleBlock!=other.RuleBlock || Inspected!=other.Inspected || Changed!=other.Changed || blockedSince!=other.blockedSince || Apps.Length!=other.Apps.Length) return false;
         for(int i=0;i<Apps.Length;i++) if(Apps[i]!=other.Apps[i]) return false;
         return true;
     }
@@ -148,7 +151,12 @@ class State {
             s.Kind=state=="protected"?Kind.Protected:state=="waiting"?Kind.Waiting:Kind.Fault;
             if(s.Active) {
                 if(s.Apps.Length!=4 || !String.IsNullOrEmpty(s.Problem)) throw new InvalidDataException();
-                object extra,limited,direct,ports;
+                object extra,limited,direct,ports,stamp;
+                if(s.Kind==Kind.Waiting && d.TryGetValue("blockedSince",out stamp)) {
+                    var start=DateTime.FromFileTimeUtc(Convert.ToInt64(stamp,CultureInfo.InvariantCulture));
+                    var reported=s.Changed.ToUniversalTime();
+                    if(start<=reported.AddSeconds(1) && start>=reported.AddMinutes(-1)) s.blockedSince=start;
+                }
                 if(d.ContainsKey("observed") || d.ContainsKey("watching") || d.ContainsKey("incomplete")) {
                     s.Observed=(bool)d["observed"];
                     s.Incomplete=(bool)d["incomplete"];
@@ -161,7 +169,7 @@ class State {
                     if(s.RuleBlock && !s.Direct || s.Direct && s.Kind!=Kind.Waiting) throw new InvalidDataException();
                 }
                 int closed=d.TryGetValue("ports",out ports)?(int)ports:0;
-                if(closed<0 || closed>3 || !s.Direct && closed>0) throw new InvalidDataException();
+                if(closed<0 || closed>3 || s.Kind!=Kind.Waiting && closed>0) throw new InvalidDataException();
                 if(d.TryGetValue("unassigned",out extra)) s.Unassigned=(int)extra;
                 if(d.TryGetValue("limited",out limited)) s.Limited=(bool)limited;
                 if(s.Unassigned<0) throw new InvalidDataException();

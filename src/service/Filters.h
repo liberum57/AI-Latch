@@ -199,7 +199,7 @@ class Engine {
     // Fence: everything except the tunnel adapter and loopback. Path repeats it for the
     // real next hop, because "local interface" only means the owner of the source
     // address: the core enables forwarding on its adapter, which can then send elsewhere.
-    // Port: a local proxy port of the core. Closed only while the core itself uses no node.
+    // Port: a known local proxy port of the core while TUN is unavailable or routing is direct.
     enum Kind { Fence, Path, Port };
     struct Rule { GUID layer; const catalog::Span *span; const wchar_t *family; Kind kind; UINT16 port; };
 
@@ -459,15 +459,16 @@ public:
     // first. Add only the final block rules, without withdrawing a single old
     // filter. The full transaction below reuses their keys and always follows,
     // including after a process exit, a duplicate key or an aborted early pass.
-    void closeLive(const std::set<catalog::Span> &live,const std::vector<UINT16> &ports,bool persistent) {
-        if(live.empty()) return;
+    bool closeLive(const std::set<catalog::Span> &live,const std::vector<UINT16> &ports,bool persistent) {
+        if(live.empty()) return false;
         const std::vector<catalog::Span> active(live.begin(),live.end());
         const auto priority=desired(active,0,ports,persistent,false);
         try {
             Transaction transaction(handle);
             for(const auto &item:priority) insert(item.first,item.second,0,persistent);
             transaction.commit();
-        } catch(const Failure &) { /* full pass still required */ }
+            return true;
+        } catch(const Failure &) { return false; } // full pass still required
     }
     // A rejected first package installation must not prevent the directory rules.
     // Abort the whole transaction before retrying. Never withdraw working package

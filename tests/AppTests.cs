@@ -67,7 +67,16 @@ static class AppTests {
         var open=State.Parse(live,2,identity.Replace("\"familyError\"","\"direct\":true,\"familyError\""));
         Check(open.Kind==Kind.Protected && open.Direct && !open.SameAs(both),"direct is reported while the rules stay");
         Check(Tray.Word(open,Alert.Direct,false).Contains("direct") && Tray.Of(open,Alert.Direct)==Mood.Bad,"the icon says why");
-        Check(State.Parse(live,2,halted.Replace("true,\"ports\"","false,\"ports\"")).Kind==Kind.Fault,"closed ports need a reason");
+        var offline=halted.Replace("true,\"ports\"","false,\"ports\"");
+        var legacyCut=State.Parse(live,2,offline);
+        var second=legacyCut.Changed.ToUniversalTime();
+        var instant=second.AddMilliseconds(112).AddTicks(30);
+        var stamped=offline.Replace("\"changed\":","\"blockedSince\":"+instant.ToFileTimeUtc()+",\"changed\":");
+        var exactCut=State.Parse(live,2,stamped);
+        Check(exactCut.Kind==Kind.Waiting && exactCut.OutageStart==instant && !exactCut.SameAs(legacyCut),"precise outage time survives JSON");
+        Check(legacyCut.OutageStart==second.AddSeconds(1),"leave the ambiguous second alone with an older service");
+        Check(State.Parse(live,2,offline).Kind==Kind.Waiting,"TUN off can also restrict local proxy ports");
+        Check(State.Parse(live,2,offline.Replace("waiting","protected").Replace("\"filters\":40","\"filters\":30")).Kind==Kind.Fault,"a healthy report cannot claim closed ports");
         const string clean="{\"status\":\"ok\",\"192.0.2.7\":{\"network\":{\"type\":\"Residential\"},\"detections\":{\"proxy\":false,\"vpn\":true,\"compromised\":false,\"scraper\":false,\"tor\":false,\"hosting\":false},\"attack_history\":null}}";
         var known=Registrar.Judge(clean,"192.0.2.7");
         Check(known.Type=="Residential" && known.Vpn==true && known.Tor==false && known.Abuse==false,"what the database says");
@@ -117,7 +126,7 @@ static class AppTests {
         var time=DateTime.UtcNow;
         Func<Alert,double,bool,Incident.Step> tell=(problem,seconds,all)=>eventLog.Next(problem==Alert.None?-1:1,problem,time.AddSeconds(seconds),all);
         Check(tell(Alert.Direct,0,false)==Incident.Step.Show && tell(Alert.Direct,5,false)==Incident.Step.Keep,"a direct rule is told at first sight");
-        Check(tell(Alert.None,10,false)==Incident.Step.Close && tell(Alert.Direct,15,false)==Incident.Step.Close,"but not again and again");
+        Check(tell(Alert.None,10,false)==Incident.Step.Close && tell(Alert.Direct,15,false)==Incident.Step.Show,"a fresh direct connection after recovery");
         Check(tell(Alert.Direct,20,true)==Incident.Step.Show && tell(Alert.Direct,22,true)==Incident.Step.Keep &&
             eventLog.Next(0,Alert.Direct,time.AddSeconds(24),true)==Incident.Step.Keep,"direct mode is told at once, for all applications together");
         Check(tell(Alert.None,30,false)==Incident.Step.Close && tell(Alert.Direct,31,true)==Incident.Step.Show,"and again after every switch");
@@ -160,68 +169,24 @@ static class AppTests {
         Func<int,Alert,double,Incident.Step> look=(index,problem,seconds)=>incident.Next(index,problem,now.AddSeconds(seconds));
         const Incident.Step keep=Incident.Step.Keep,close=Incident.Step.Close,show=Incident.Step.Show;
         Check(look(1,Alert.Unconfirmed,0)==keep && look(-1,Alert.None,5)==keep,"a moment after waking up stays quiet");
-        Check(look(1,Alert.Blocked,10)==show && look(1,Alert.Blocked,15)==keep && look(1,Alert.Blocked,20)==keep,"at once, and once per incident");
-        Check(look(-1,Alert.None,25)==close,"recovery closes the reminder");
-        Check(look(1,Alert.Blocked,30)==close && look(1,Alert.Blocked,35)==close,"Clash off and on again");
-        Check(look(1,Alert.Outside,45)==keep && look(1,Alert.Outside,50)==show,"a possible direct connection is never held back");
-        Check(look(-1,Alert.None,55)==close && look(1,Alert.Outside,60)==keep && look(1,Alert.Outside,65)==show,"not even repeatedly");
-        var files=new HashSet<RunningFile>();
-        var state=State.Parse(ServiceControllerStatus.Running,2,"{\"version\":\"1.2.0\",\"state\":\"protected\",\"filters\":12,\"repairs\":0,"+
-            "\"apps\":[0,1,0,1],\"changed\":1700000000,\"problem\":\"\",\"persistent\":true,\"interval\":60,\"ranges\":\""+
-            Stamp(Folder)+Stamp(@"\device\harddiskvolume3\apps\antigravity")+"\"}");
-        Check(state.Kind==Kind.Protected && !Invite.Fits(state,files),"nothing open, no offer");
-        files.Add(new RunningFile(Folder+"claude.exe"));
-        Check(Invite.Fits(state,files) && !Invite.Fits(Sample("waiting"),files) && !Invite.Fits(Sample("paused"),files),"offer behind confirmed protection only");
-        files.Add(new RunningFile(@"\device\harddiskvolume3\elsewhere\claude.exe"));
-        Check(!Invite.Fits(state,files),"no offer for an uncovered copy");
-        var opening=new Opening();
-        Func<bool,bool,bool,int> see=(chat,claude,ready)=>opening.Next(new[] { chat,claude,true,true },i=>ready);
-        Check(see(false,true,true)==-1 && see(false,true,true)==-1,"open before the first look");
-        Check(see(false,false,true)==-1 && see(false,true,true)==1 && see(false,true,true)==-1,"opened by the user");
-        Check(see(true,true,false)==-1 && see(true,true,true)==0,"waits for protection");
-        Check(see(false,true,true)==-1 && see(true,true,false)==-1 && see(false,true,true)==-1,"closed again meanwhile");
-        see(true,true,false);
-        for(int i=0;i<12;i++) see(true,true,false);
-        Check(see(true,true,true)==-1,"not much later");
-        Invite.Again();
-        Check(Invite.Due,"first time");
-        Invite.Done();
-        Check(!Invite.Due,"once");
-        Check(look(1,Alert.Blocked,600)==show && look(1,Alert.Unconfirmed,610)==keep && look(1,Alert.Unconfirmed,615)==show,"a later problem is reported again");
+        Check(look(-1,Alert.Blocked,10)==keep && look(1,Alert.Blocked,15)==keep && look(-1,Alert.None,25)==keep,"TUN changes alone are silent");
+        Check(look(0,Alert.None,30)==keep && look(1,Alert.None,35)==keep,"healthy launches are silent");
+        Check(look(1,Alert.Outside,45)==keep && look(1,Alert.Outside,50)==show,"uncovered app");
+        Check(look(-1,Alert.Blocked,55)==close && look(1,Alert.Outside,60)==keep && look(1,Alert.Outside,65)==show,"repeated risk still reported");
+        Check(look(1,Alert.Off,70)==keep && look(1,Alert.Off,75)==show,"protection off");
+        Check(look(1,Alert.Direct,80)==show && look(1,Alert.Direct,81)==keep,"direct traffic gets an immediate warning");
+        Check(look(-1,Alert.None,85)==close && look(1,Alert.Direct,90)==show && look(1,Alert.Direct,700)==keep,"each new direct incident matters");
+        Check(look(1,Alert.Unconfirmed,710)==keep && look(1,Alert.Unconfirmed,715)==show,"a later problem is reported again");
         Outage();
     }
-    // Clash is off. Order of the applications: ChatGPT and Codex, Claude, Gemini, Antigravity.
     static void Outage() {
         var time=new DateTime(2030,1,1,0,0,0,DateTimeKind.Utc);
-        Func<string,bool[]> run=apps=>Array.ConvertAll(apps.ToCharArray(),c=>c=='1');
         const Incident.Step keep=Incident.Step.Keep,show=Incident.Step.Show,close=Incident.Step.Close;
-        var arrivals=new Arrivals();
-        Func<string,bool,double,int> look=(apps,cut,seconds)=>arrivals.Next(run(apps),cut,time.AddSeconds(seconds));
-        Check(look("1000",false,0)==-1 && look("1000",true,5)==-1,"open before the outage");
-        Check(look("1001",true,6)==3 && look("1001",true,7)==-1,"opened during the outage, told at once and once");
-        Check(look("1000",true,8)==-1 && look("1001",true,30)==-1 && look("1001",true,90)==-1,"opened again within a minute");
-        Check(look("1000",true,92)==-1 && look("1001",true,94)==3,"opened again later");
-        Check(look("1111",true,96)==1 && look("1111",true,97)==2 && look("1111",true,98)==-1,"two at once, one after the other");
-        Check(look("1111",false,105)==-1 && look("1111",true,300)==-1,"off and on again is no new application");
-        arrivals=new Arrivals();
-        Check(look("0001",true,0)==-1 && look("0001",true,20)==-1,"open before the first look");
-        arrivals=new Arrivals();
-        look("0000",false,0); arrivals.Told(3,run("0001"),time.AddSeconds(4));
-        Check(look("0001",true,5)==-1,"already told by the ordinary reminder");
-        // Both parts together: one reminder for the outage, one for the application opened later.
         var incident=new Incident();
-        Func<int,double,Incident.Step> next=(index,seconds)=>incident.Next(index,Alert.Blocked,time.AddSeconds(seconds));
-        Check(next(0,0)==show && next(0,1)==keep && next(1,2)==keep,"told at first sight, and another first application is the same outage");
-        incident.Told(3,time.AddSeconds(20));
-        Check(next(0,22)==keep && next(3,24)==keep,"the reminder about the new application stays");
-        Check(incident.Next(-1,Alert.None,time.AddSeconds(30))==close && next(0,35)==close && next(0,79)==close && next(0,81)==show,"on and off within a minute stays quiet, unless it lasts");
-        incident=new Incident();
-        int shown=0;
-        for(int t=0;t<600;t++) if(incident.Next(t/5%2==1?0:-1,t/5%2==1?Alert.Blocked:Alert.None,time.AddSeconds(t))==show) shown++;
-        Check(shown>=9 && shown<=10,"switched every five seconds, once a minute");
-        // Sign-in and waking up.
-        Check(Watcher.Early(false,5,-1) && !Watcher.Early(false,31,-1) && !Watcher.Early(true,5,-1),"Clash may start after us");
-        Check(Watcher.Early(true,9999,3) && !Watcher.Early(true,9999,16),"a moment after waking up");
+        for(int t=0;t<600;t++)
+            Check(incident.Next(t%4-1,t/5%2==1?Alert.Blocked:Alert.None,time.AddSeconds(t))==keep,"ordinary outage never interrupts");
+        Check(Door.Strict(null) && Door.Strict(1) && !Door.Strict(0) && !Door.Strict("1"),"default to strict but respect explicit opt-out");
+        Check(Watcher.Outage(Sample("waiting")) && !Watcher.Outage(Sample("protected")) && !Watcher.Outage(Sample("paused")),"only close while the service still reports the outage");
         // The record of what was shown.
         string folder=Path.Combine(Path.GetTempPath(),"AILatchTest-"+Guid.NewGuid().ToString("N"));
         try {
@@ -231,22 +196,36 @@ static class AppTests {
             Check(Directory.GetFiles(folder).Length==2 && !File.ReadAllText(Path.Combine(folder,"notices-"+(time.Ticks/TimeSpan.TicksPerDay)%7+".log")).Contains("Blocked"),"a week later the file starts anew");
         } finally { if(Directory.Exists(folder)) Directory.Delete(folder,true); }
         // Why nothing was shown.
-        Check(Notices.Reason(Alert.Blocked,close,false,null)=="held limit Blocked" && Notices.Reason(Alert.Blocked,keep,false,"Claude")=="held limit Blocked Claude opened","told a moment ago");
-        Check(Notices.Reason(Alert.Unconfirmed,keep,true,null)=="held second-look Unconfirmed" && Notices.Reason(Alert.Blocked,keep,false,null)=="" &&
-            Notices.Reason(Alert.Blocked,show,false,null)=="" && Notices.Reason(Alert.None,close,false,null)=="","uncertain, already on the screen, shown now, all well");
-        // No application is open: the outage itself is told, once a minute at most, also in Direct mode.
-        foreach(var kind in new[]{Alert.Blocked,Alert.Halted}) {
-            incident=new Incident();
-            Check(incident.Next(-1,kind,time,true)==show && incident.Next(-1,kind,time.AddSeconds(1),true)==keep && incident.Next(2,kind,time.AddSeconds(2),true)==keep,"told once, and an application changes nothing");
-            shown=0;
-            for(int t=3;t<603;t++) if(incident.Next(-1,t/5%2==1?kind:Alert.None,time.AddSeconds(t),true)==show) shown++;
-            Check(shown>=9 && shown<=10,"switched every five seconds, still once a minute");
-        }
+        Check(Notices.Reason(Alert.Unconfirmed,keep,true)=="held second-look Unconfirmed","second look");
+        Check(Notices.Reason(Alert.Blocked,keep,false)=="" && Notices.Reason(Alert.Halted,show,false)=="" && Notices.Reason(Alert.None,close,false)=="","no spurious reason");
+        // Direct mode is a risk even if no application is open.
+        incident=new Incident();
+        Check(incident.Next(-1,Alert.Halted,time,true)==show && incident.Next(-1,Alert.Halted,time.AddSeconds(1),true)==keep &&
+            incident.Next(2,Alert.Halted,time.AddSeconds(2),true)==keep,"one direct warning covering all applications");
+        Check(incident.Next(-1,Alert.None,time.AddSeconds(3))==close &&
+            incident.Next(-1,Alert.Halted,time.AddSeconds(8),true)==show,"a second real direct event is never muted");
+        Check(incident.Next(-1,Alert.Halted,time.AddSeconds(9),true,true)==show,"a rule latch changes the required action");
+        var cut=Sample("waiting");
+        cut.Changed=time.AddSeconds(2);
+        Check(!Watcher.SameOutage(cut,cut.OutageStart.AddTicks(-1)) && Watcher.SameOutage(cut,cut.OutageStart) &&
+              !Watcher.SameOutage(Sample("protected"),cut.OutageStart),"a recovered or different outage invalidates an older close request");
+        Check(Watcher.Fault(new State { Kind=Kind.Missing }) && Watcher.Fault(new State { Kind=Kind.Stopped }) && Watcher.Fault(new State { Kind=Kind.Fault }) &&
+            !Watcher.Fault(Sample("paused")) && !Watcher.Fault(new State { Kind=Kind.Manual }),"unexpected service failure only");
+        incident=new Incident();
+        Check(incident.Next(-1,Alert.Unconfirmed,time)==keep && incident.Next(-1,Alert.Unconfirmed,time.AddSeconds(5))==show &&
+            incident.Next(-1,Alert.Unconfirmed,time.AddSeconds(10))==keep,"persistent service failure, no open apps, one warning");
+        var focus=new OfflineFocus();
+        Check(!focus.Due(-1) && focus.Due(3) && !focus.Due(3),"notify at the first foreground sample only");
+        Check(!focus.Due(-1) && !focus.Due(3) && focus.Due(0),"switching away and back is quiet");
+        focus.Opened(1);
+        Check(!focus.Due(-1) && focus.Due(1) && !focus.Due(1),"an opted-out launch waits for foreground");
+        focus.Opened(1,true);
+        Check(!focus.Due(1),"a failed close is already explained");
+        focus.Reset();
+        Check(focus.Due(1),"the next outage needs no waiting period");
         Doors(time);
         incident=new Incident();
         Check(incident.Next(1,Alert.Unconfirmed,time)==keep && incident.Unsure && incident.Next(1,Alert.Unconfirmed,time.AddSeconds(5))==show && !incident.Unsure,"the second look");
-        arrivals=new Arrivals();
-        Check(look("0000",true,400)==-1 && look("0001",true,401)==3 && arrivals.Skipped==-1 && look("0000",true,402)==-1 && look("0001",true,403)==-1 && arrivals.Skipped==3 && look("0001",true,404)==-1 && arrivals.Skipped==-1,"opened again too soon, said once");
         folder=Path.Combine(Path.GetTempPath(),"AILatchTest-"+Guid.NewGuid().ToString("N"));
         try {
             string file=Path.Combine(folder,"notices-"+(time.Ticks/TimeSpan.TicksPerDay)%7+".log");
@@ -256,28 +235,40 @@ static class AppTests {
             string end=File.ReadAllText(file).TrimStart('x');
             Check(new FileInfo(file).Length<=Notices.Most && end.EndsWith("full, nothing more until the next UTC day\r\n") && end.IndexOf("full")==end.LastIndexOf("full"),"a full day says so once");
         } finally { if(Directory.Exists(folder)) Directory.Delete(folder,true); }
-        // Both kinds look and read differently.
-        using(var gone=new Reminder(1,Alert.Blocked,true)) using(var opened=new Reminder(3,Alert.Blocked,true,false,true)) using(var direct=new Reminder(1,Alert.Halted,true)) {
-            Check(gone.AccessibleName.Contains("Clash 已断开") && opened.AccessibleName.Contains("没有网络") && direct.AccessibleName.Contains("检测到直连"),"three reminders");
-            string save=Environment.GetEnvironmentVariable("LATCH_REMINDERS");
-            var tones=new List<int>();
-            foreach(var card in new[]{gone,opened,direct}) using(var image=new Bitmap(card.Width,card.Height)) {
-                card.DrawToBitmap(image,new Rectangle(Point.Empty,card.Size));
-                tones.Add(image.GetPixel(card.Width/2,1).ToArgb());
-                foreach(Control button in card.Controls) button.DrawToBitmap(image,button.Bounds);
-                if(!String.IsNullOrEmpty(save)) image.Save(Path.Combine(save,"reminder"+tones.Count+".png"),ImageFormat.Png);
-            }
-            using(var kept=new Reminder(1,Alert.Blocked,true,false,false,Reminder.Kept.Closed)) using(var late=new Reminder(1,Alert.None,true,false,false,Reminder.Kept.Late)) using(var all=new Reminder(-1,Alert.Blocked,true)) {
-                Check(kept.AccessibleName.Contains("Claude 没有打开") && kept.Controls.Count==3 && late.AccessibleName.Contains("现在可以打开 Claude") && late.Controls.Count==2 && all.AccessibleName.Contains("Clash 已断开"),"not opened, offered later, nothing open");
-                foreach(var card in new[]{kept,late,all}) using(var image=new Bitmap(card.Width,card.Height)) {
-                    card.DrawToBitmap(image,new Rectangle(Point.Empty,card.Size));
-                    tones.Add(image.GetPixel(card.Width/2,1).ToArgb());
-                foreach(Control button in card.Controls) button.DrawToBitmap(image,button.Bounds);
-                    if(!String.IsNullOrEmpty(save)) image.Save(Path.Combine(save,"reminder"+tones.Count+".png"),ImageFormat.Png);
+        Reminders();
+    }
+    static void Reminders() {
+        string save=Environment.GetEnvironmentVariable("LATCH_REMINDERS");
+        foreach(bool zh in new[]{true,false}) {
+            string prefix=zh?"zh-":"en-";
+            foreach(var kind in new[]{Alert.Blocked,Alert.Halted,Alert.Direct,Alert.Outside,Alert.Off,Alert.Unconfirmed}) {
+                bool offline=kind==Alert.Blocked;
+                using(var card=new Reminder(kind==Alert.Halted?-1:3,kind,zh,false,offline)) {
+                    Check(card.Offline==offline && card.Controls.Count==1,"one action only");
+                    var button=card.Controls[0];
+                    Check(button.Text==(zh?"查看原因":"See why"),"action matches the problem");
+                    if(offline) Check(card.AccessibleName.Contains("Antigravity") && card.AccessibleName.Contains("TUN") &&
+                        card.AccessibleName.Contains(zh?"重新打开":"open the app again"),"manual retry instructions");
+                    using(var image=new Bitmap(card.Width,card.Height)) {
+                        card.DrawToBitmap(image,new Rectangle(Point.Empty,card.Size));
+                        Check(image.GetPixel(card.Width/2,1).ToArgb()==(offline?Look.Now.Card:Look.Red).ToArgb(),"neutral offline, red for risk");
+                        button.DrawToBitmap(image,button.Bounds);
+                        if(!String.IsNullOrEmpty(save)) image.Save(Path.Combine(save,prefix+kind+".png"),ImageFormat.Png);
+                    }
+                    var where=Destination.Current;
+                    card.Accepted+=value=>where=value;
+                    typeof(Button).GetMethod("OnClick",Private).Invoke(button,new object[]{EventArgs.Empty});
+                    Check(where==Destination.Protection && MainWindow.Requested(MainWindow.Argument(where))==where,"button and new window use the same local destination");
                 }
-                Check(tones[3]==Look.Amber.ToArgb() && tones[5]==tones[3],"still amber");
             }
-            Check(tones[0]==Look.Amber.ToArgb() && tones[1]==tones[0] && tones[2]==Look.Red.ToArgb(),"amber for offline, red for direct");
+            using(var stayed=new Reminder(3,Alert.Blocked,zh)) {
+                Check(stayed.AccessibleName.Contains(zh?"暂时无法联网":"is offline") && stayed.Repeat(3,false) && !stayed.Repeat(3,true),"refresh only a matching visible card");
+                if(!String.IsNullOrEmpty(save)) using(var image=new Bitmap(stayed.Width,stayed.Height)) {
+                    stayed.DrawToBitmap(image,new Rectangle(Point.Empty,stayed.Size));
+                    stayed.Controls[0].DrawToBitmap(image,stayed.Controls[0].Bounds);
+                    image.Save(Path.Combine(save,prefix+"offline.png"),ImageFormat.Png);
+                }
+            }
         }
     }
     // An application that is opened while Clash is off.
@@ -289,49 +280,76 @@ static class AppTests {
             var part=path.Split('|');
             Check(Desktops.Which(part[0])==int.Parse(part[1]),"which program: "+part[0]);
         }
-        Check(!Desktops.Open(@"C:\Windows\System32\cmd.exe") && !Desktops.Open("shell:startup") && !Desktops.Open(""),"opens nothing else");
         Func<double,DateTime> at=seconds=>time.AddSeconds(seconds);
-        Func<int,double,Desk> desk=(app,start)=>new Desk { App=app,Id=100+app,Start=at(start),Entry="entry"+app };
+        Func<int,double,Desk> desk=(app,start)=>new Desk { App=app,Id=100+app,Start=at(start) };
         Func<Desk[],List<Desk>> list=x=>new List<Desk>(x);
         var none=list(new Desk[0]);
         var door=new Door();
-        // Open before the outage, or in the second in which it began.
+        // Opposite sides of the exact cutoff within a single second.
+        var signingIn=new Door(at(1));
+        var initial=signingIn.Look(list(new[]{desk(1,0.9),desk(2,1.1)}),true,at(0.1),at(1.2),true);
+        Check(initial.Count==1 && initial[0].App==2 && initial[0].Closing && initial[0].Notify,
+              "protect the pre-tray window but act on a launch before the first sample");
+        Check(signingIn.Look(list(new[]{desk(1,0.9)}),true,at(0.1),at(1.4),true).Count==0,
+              "an existing window remains open throughout the outage");
+        var quick=new Door();
+        quick.Look(none,false,time,at(0),true);
+        var split=quick.Look(list(new[]{desk(1,1.1),desk(2,1.2),desk(3,1.3)}),true,at(1.2),at(1.4),true);
+        Check(split.Count==3 && !split[0].Closing && !split[1].Closing && split[2].Closing && split[2].Notify,
+              "close only a confirmed new launch even within the same second");
+        Check(quick.Look(list(new[]{desk(1,1.1),desk(2,1.2)}),false,time,at(2),true).Count==0,"recovery leaves existing apps untouched");
+        Check(!Watcher.SameOutage(Sample("protected"),at(1.2)),"recovery cancels a queued close");
+        // Open before the outage, or at the exact moment it began.
         Check(door.Look(list(new[]{desk(1,-50)}),false,time,at(0),true).Count==0,"open at the first look");
-        Check(door.Look(list(new[]{desk(1,-50),desk(3,9.5)}),true,at(10),at(10.2),true).TrueForAll(s=>!s.Closing) && !door.Handles(1) && !door.Handles(3),"open before the outage");
+        Check(door.Look(list(new[]{desk(1,-50),desk(3,9.5)}),true,at(10),at(10.2),true).TrueForAll(s=>!s.Closing && !s.Notify),"open before the outage");
         Check(door.Look(list(new[]{desk(1,-50),desk(1,20),desk(3,9.5)}),true,at(10),at(20.2),true).Count==0,"a further window of it");
         // Opened during the outage. What its first process left behind is the same attempt.
         var step=door.Look(list(new[]{desk(1,-50),desk(2,30),desk(2,30.1)}),true,at(10),at(30.2),true);
-        Check(step.Count==1 && step[0].App==2 && step[0].Closing && !step[0].Again && step[0].All.Count==2 && door.Waiting && door.Handles(2),"closed at once");
+        Check(step.Count==1 && step[0].App==2 && step[0].Closing && step[0].Notify && step[0].All.Count==2,"closed at once");
         step=door.Look(list(new[]{desk(2,30.3)}),true,at(10),at(30.4),true);
-        Check(step.Count==1 && step[0].Closing && step[0].Again,"its helpers too, without another reminder");
+        Check(step.Count==1 && step[0].Closing && step[0].Again && !step[0].Notify,"its helpers too, without another reminder");
         step=door.Look(list(new[]{desk(2,40)}),true,at(10),at(40.2),true);
-        Check(step.Count==1 && step[0].Closing && !step[0].Again,"opened again, told again");
-        // Back again: opened once, soon or on request.
-        var back=door.Release(at(60));
-        Check(back.Count==1 && back[0].App==2 && back[0].Name=="entry2" && !back[0].Late && !door.Waiting && door.Release(at(61)).Count==0,"opened once");
-        Check(door.Look(none,true,at(10),at(62),true).Count==0 && door.Look(list(new[]{desk(0,70)}),true,at(10),at(70.1),true)[0].Closing && door.Release(at(671))[0].Late,"after a long time it is only offered");
-        // Opened all the same, not wanted any more, opened in another way.
-        door.Look(list(new[]{desk(0,700)}),true,at(10),at(700.1),true);
-        Check(door.Allow(0)=="entry0" && !door.Waiting && door.Look(none,true,at(10),at(700.2),true).Count==0 && !door.Look(list(new[]{desk(0,701)}),true,at(10),at(701.1),true)[0].Closing,"left alone after Open anyway");
-        door.Look(none,true,at(10),at(702),true);
-        Check(!door.Look(list(new[]{desk(0,703)}),true,at(10),at(703.1),true)[0].Closing,"for the whole outage");
-        door.Look(none,false,at(10),at(704),true);
-        Check(door.Look(list(new[]{desk(0,706)}),true,at(705),at(706.1),true)[0].Closing,"the next outage starts anew");
-        door.Drop(0);
-        Check(!door.Waiting,"not wanted any more");
-        door.Look(list(new[]{desk(3,707)}),true,at(705),at(707.1),true);
-        door.Look(list(new[]{desk(3,709)}),false,at(705),at(709.1),true);
-        Check(!door.Waiting,"already opened by the user");
+        Check(step.Count==1 && step[0].Closing && !step[0].Again && step[0].Notify,"a deliberate retry has feedback");
+        step=door.Look(list(new[]{desk(2,55)}),true,at(10),at(55.2),true);
+        Check(step[0].Notify,"the card has expired after 15 seconds, never silently close");
+        step=door.Look(list(new[]{desk(2,91)}),true,at(10),at(91.2),true);
+        Check(step[0].Closing && step[0].Notify,"a new attempt a minute later");
+        step=door.Look(list(new[]{desk(3,92)}),true,at(10),at(92.2),true);
+        Check(step[0].App==3 && step[0].Closing && step[0].Notify,"Antigravity gets its own notice");
+        // Both a quick recovery and a long wait are silent. Only a fresh launch is observed.
+        Check(door.Look(none,false,at(10),at(125),true).Count==0 && door.Look(none,false,at(10),at(126),true).Count==0,"back after 33 seconds");
+        step=door.Look(list(new[]{desk(3,130)}),false,at(10),at(130.2),true);
+        Check(step.Count==1 && !step[0].Closing && !step[0].Notify,"manual launch after recovery");
+        door.Look(none,false,at(10),at(131),true);
+        step=door.Look(list(new[]{desk(3,133)}),true,at(132),at(133.2),true);
+        Check(step[0].Closing && step[0].Notify,"fresh outage has its own reminder");
+        Check(door.Look(none,false,at(132),at(800),true).Count==0,"no delayed offer");
+        step=door.Look(list(new[]{desk(0,810)}),true,at(805),at(810.1),true);
+        Check(step[0].Closing && step[0].Notify,"attempted close");
+        door.LeftOpen(0);
+        Check(door.Look(list(new[]{desk(0,810)}),true,at(805),at(811),true).Count==0,"do not keep trying a failed close");
+        door.Look(none,true,at(805),at(812),true);
+        Check(door.Look(list(new[]{desk(0,820)}),true,at(805),at(820.2),true)[0].Closing,"new instance after a failed close");
+        // Recovery can happen between the timer tick and the actual process scan.
+        int rechecks=0;
+        door.Look(none,false,time,at(821),true);
+        door.Look(none,true,at(822),at(823),true,()=> { rechecks++; return true; });
+        step=door.Look(list(new[]{desk(3,824),desk(1,824)}),true,at(822),at(824.1),true,()=> { rechecks++; return false; });
+        Check(rechecks==1 && step.Count==2 && step.TrueForAll(s=>!s.Closing && !s.Notify),"a fresh report prevents closing a manual launch after recovery");
+        var replacement=new Door();
+        replacement.Look(list(new[]{desk(3,-1)}),false,time,time,true);
+        step=replacement.Look(list(new[]{desk(3,24)}),true,at(20),at(24.1),true);
+        Check(step.Count==1 && step[0].Closing && step[0].Notify,"different process between samples, no empty frame");
         Check(!new Door().Look(list(new[]{desk(3,707)}),true,at(705),at(707.1),true).Exists(s=>s.Closing),"open when this program starts");
         door=new Door();
         door.Look(none,false,time,at(0),false);
         step=door.Look(list(new[]{desk(3,20)}),true,at(10),at(20.1),false);
-        Check(step.Count==1 && !step[0].Closing && Notices.Opened(step[0],at(20.1))=="Antigravity start=00:00:20.000Z seen-after=100ms","turned off, only recorded");
+        Check(step.Count==1 && !step[0].Closing && step[0].Notify && Notices.Opened(step[0],at(20.1))=="Antigravity start=00:00:20.000Z seen-after=100ms","closing disabled, still notified");
     }
     static void Icons() {
         var good=Sample("protected");
         Check(Tray.Of(good,Alert.None)==Mood.Good && Tray.Of(good,Alert.Unconfirmed)==Mood.Bad && Tray.Of(good,Alert.Outside)==Mood.Bad && Tray.Of(good,Alert.Direct)==Mood.Bad,"icon follows the applications");
-        Check(Tray.Of(Sample("waiting"),Alert.None)==Mood.Bad && Tray.Of(Sample("paused"),Alert.None)==Mood.Bad &&
+        Check(Tray.Of(Sample("waiting"),Alert.None)==Mood.Wait && Tray.Of(Sample("paused"),Alert.None)==Mood.Bad &&
             Tray.Of(new State { Kind=Kind.Starting },Alert.None)==Mood.Wait,"icon follows the service");
         good.Observed=false;
         Check(Tray.Of(good,Alert.None)==Mood.Bad && Programs.Problem(good,Cover.Inside)==Alert.Unconfirmed,"no green on unknown");
@@ -480,7 +498,7 @@ static class AppTests {
             foreach(var k in new[]{Kind.Missing,Kind.Stopped,Kind.Waiting,Kind.Fault,Kind.Manual,Kind.Paused}) {
                 state.Kind=k;
                 Draw(window,folder,prefix+k);
-                Check(Get<string>(window,"worn").StartsWith(k==Kind.Missing?"Wait":"Bad"),"taskbar icon follows the state");
+                Check(Get<string>(window,"worn").StartsWith(k==Kind.Missing || k==Kind.Waiting?"Wait":"Bad"),"taskbar icon follows the state");
             }
             Check(primary.Text==(chinese?"开启保护":"Turn on protection"),"one click turns it on");
             state.Kind=Kind.Waiting;
@@ -490,7 +508,12 @@ static class AppTests {
             Check(primary.Text==(chinese?"复核并重试":"Recheck rules") && !primary.Pause,"retry without pausing protection");
             state.RuleBlock=false;
             Draw(window,folder,prefix+"direct-block");
-            Check(primary.Pause && Get<string>(window,"worn").StartsWith("Bad"),"whole core recovers automatically");
+            Check(!primary.Pause && primary.Text==(chinese?"本机自检":"Local check") && Get<string>(window,"worn").StartsWith("Bad"),"direct block never suggests pausing as primary action");
+            state.Direct=false;
+            Field("adapterCount").SetValue(window,0);
+            Draw(window,folder,prefix+"offline");
+            Check(!primary.Pause && Get<string>(window,"worn").StartsWith("Wait"),"ordinary offline status is neutral");
+            Field("adapterCount").SetValue(window,1);
 
             // A running program decides about the green mark, not its name.
             state=State.Parse(ServiceControllerStatus.Running,2,Data.Replace("534","24").Replace("[39,37,5,8]","[1,1,1,1]")
@@ -575,7 +598,20 @@ static class AppTests {
             state.Startup=3;
             Draw(window,folder,prefix+"settings");
             Check(!Get<Toggle>(window,"startup").Checked,"manual startup control");
-            Field("part").SetValue(window,1);
+            // Deliver the tray navigation message to this hidden window while it is already in Settings.
+            const BindingFlags shared=BindingFlags.Static|BindingFlags.NonPublic;
+            int navigate=(int)typeof(MainWindow).GetField("Navigate",shared).GetValue(null);
+            Check(navigate!=0 && navigate!=(int)typeof(MainWindow).GetField("Asked",shared).GetValue(null),"local navigation is separate from online checks");
+            state.Kind=Kind.Waiting;
+            Field("adapterCount").SetValue(window,0);
+            typeof(MainWindow).GetMethod("SendMessageW",shared).Invoke(null,new object[]{window.Handle,navigate,new IntPtr((int)Destination.LocalCheck),IntPtr.Zero});
+            Check(Get<int>(window,"page")==2 && Get<Segment[]>(window,"parts")[1].Checked && Field("request").GetValue(window)==null,"from general settings to local check, no network request");
+            Draw(window,folder,prefix+"local-offline");
+            state.Kind=Kind.Protected;
+            Field("adapterCount").SetValue(window,1);
+            Field("page").SetValue(window,1);
+            window.GoTo(MainWindow.Requested("--local-check"));
+            Check(Get<int>(window,"page")==2 && Get<int>(window,"part")==1 && Field("request").GetValue(window)==null,"local check from another page");
             Draw(window,folder,prefix+"care");
             Check(Get<Pill>(window,"repair").Enabled && Get<Pill>(window,"update").Enabled,"maintenance");
             Field("part").SetValue(window,0);
