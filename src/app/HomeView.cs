@@ -86,6 +86,10 @@ sealed partial class MainWindow {
                     T(Called(PackageOnly)+" 仅匹配身份规则，安装目录尚未确认。请先暂停使用，等待目录复核。",
                       Called(PackageOnly)+" matches only a package rule. Pause use until its folder is confirmed."):
                 T("部分应用的运行位置无法核实，请先暂停使用这些应用。","Some app paths could not be verified. Pause use of those apps.");
+        } else if(on && state.Basic) {
+            title=T("基础保护中","Basic protection");
+            about=T("Clash 断开时，AI 应用会停网。当前客户端没有提供查询通道，\n无法识别 Clash 自己的直连，请保持 Rule（规则）模式。",
+                "AI apps go offline if Clash stops. This client offers no way to ask its core, so direct routes inside Clash go unnoticed. Stay in Rule mode.");
         } else if(on) {
             title=T("保护中","Protected");
             about=Idle?T("当前未发现运行中的 AI 应用。关闭窗口后保护仍然有效。","No AI apps detected. Protection stays on when you close this window."):
@@ -167,7 +171,7 @@ sealed partial class MainWindow {
                 !closed && state.Degraded?T("保护状态待复核","Protection needs verification"):
                 closed && !ready?T("没有可用的保护规则","No rules for this app"):
                 on && adapterCount!=1?T("虚拟网卡状态未知","Adapter state unknown"):
-                closed?T("规则已就绪，打开后自动保护","Rules ready for when it opens"):T("正在运行","Running");
+                closed?T("规则已就绪，打开后自动保护","Rules ready for when it opens"):state.Basic?T("断网保护有效，无法识别 Clash 直连","Offline protection works. Clash direct routes go unnoticed"):T("正在运行","Running");
             bool calm=busy || Checking || Off || !wrong && (closed || PlainOffline);
             var ink=calm?t.Muted:wrong || cut?t.Red:t.Muted;
             s.App(i,X+24,top+half-21,42);

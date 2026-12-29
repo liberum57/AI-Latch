@@ -26,7 +26,10 @@ class State {
     public bool? Inspected; // available with service 1.3 and later
     public bool? Observed; // null for a previous service
     public bool Incomplete,NotificationsMissing;
-    public bool Degraded { get { return Incomplete || NotificationsMissing || Kind==Kind.Protected && (Observed==false || Inspected==false); } }
+    public bool Degraded { get { return Incomplete || NotificationsMissing || Kind==Kind.Protected && !Basic && (Observed==false || Inspected==false); } }
+    // This client gives its core no local pipe. The rules hold, but a direct exit of Clash stays unseen.
+    public bool NoController;
+    public bool Basic { get { return Kind==Kind.Protected && NoController && Observed==false; } }
     public bool Former; // installed under the name used before, AI-TUN-Guard
     public int Unassigned;
     public uint FamilyError;
@@ -49,7 +52,7 @@ class State {
            FamilyError!=other.FamilyError || (Families==null)!=(other.Families==null) ||
            Families!=null && !Families.SetEquals(other.Families) ||
            ranges!=other.ranges || Filters!=other.Filters || Repairs!=other.Repairs ||
-           Observed!=other.Observed || Incomplete!=other.Incomplete || NotificationsMissing!=other.NotificationsMissing ||
+           Observed!=other.Observed || Incomplete!=other.Incomplete || NotificationsMissing!=other.NotificationsMissing || NoController!=other.NoController ||
             Direct!=other.Direct || RuleBlock!=other.RuleBlock || Inspected!=other.Inspected || Changed!=other.Changed || blockedSince!=other.blockedSince || Apps.Length!=other.Apps.Length) return false;
         for(int i=0;i<Apps.Length;i++) if(Apps[i]!=other.Apps[i]) return false;
         return true;
@@ -161,6 +164,8 @@ class State {
                     s.Observed=(bool)d["observed"];
                     s.Incomplete=(bool)d["incomplete"];
                     s.NotificationsMissing=!(bool)d["watching"];
+                    object controller;
+                    if(d.TryGetValue("controller",out controller)) s.NoController=!(bool)controller;
                 }
                 if(d.TryGetValue("direct",out direct)) s.Direct=(bool)direct;
                 if(d.ContainsKey("ruleBlock") || d.ContainsKey("inspected")) {

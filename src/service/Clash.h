@@ -10,6 +10,9 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
 #pragma comment(lib,"windowsapp.lib")
+#include <functional>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -72,9 +75,42 @@ inline bool service(int app,std::wstring host) {
     }
 }
 
+// Exits of the core that never use a node. COMPATIBLE stands in for a group without any node.
+template<class Text> bool plain(const Text &exit) { return exit==L"DIRECT" || exit==L"COMPATIBLE"; }
+// A direct exit can have any name, so the type counts. Asked only for an exit that an AI program
+// uses for its own service, and remembered for a while. Kept in memory only.
+struct Facts {
+    std::function<int(const std::wstring&)> owner; // application whose folder holds this program, or -1
+    std::map<std::wstring,std::pair<bool,ULONGLONG>,std::less<>> exits; // direct or not, valid until
+    std::set<std::wstring> custom;                 // direct exits with a name of their own
+    void forget() { exits.clear(); custom.clear(); }
+    bool node(std::wstring_view name) const { // known to use a node
+        const auto one=exits.find(name);
+        return one!=exits.end() && !one->second.first && GetTickCount64()<one->second.second;
+    }
+    template<class Ask> bool direct(const std::wstring &name,Ask &ask) {
+        const ULONGLONG now=GetTickCount64();
+        const auto one=exits.find(name);
+        if(one!=exits.end() && now<one->second.second) return one->second.first;
+        bool found=false,known=false;
+        try {
+            const auto body=ask("/proxies/"+escape(winrt::to_string(name)));
+            if(!body.empty()) {
+                const auto type=winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(body)).GetNamedString(L"type");
+                found=type==L"Direct" || type==L"Compatible";
+                known=true;
+            }
+        } catch(const winrt::hresult_error &) { } // unknown is not reported as direct
+        if(exits.size()>=256) forget();
+        exits[name]={found,now+(known && !found?60000:5000)};
+        if(found) custom.insert(name); else custom.erase(name);
+        return found;
+    }
+};
+
 // -1 means unavailable. Parsing is transient. No addresses, program names or
 // connection identifiers are copied to the report or written to disk.
-inline int connections(const std::string &body) {
+template<class Ask> int connections(const std::string &body,Ask &ask,Facts *facts) {
     using namespace winrt::Windows::Data::Json;
     if(body.empty()) return -1;
     try {
@@ -83,14 +119,22 @@ inline int connections(const std::string &body) {
         if(entries.ValueType()==JsonValueType::Null) return 0; // empty Go slice
         const auto list=entries.GetArray();
         bool invalid=false;
-        for(const auto &value:list) try {
+        for(const auto &value:list) {
+            bool certain=true; // a broken row matters unless it names another exit
+            try {
             const auto row=value.GetObject();
             const auto chain=row.GetNamedArray(L"chains");
             if(!chain.Size()) { invalid=true; continue; }
             const auto exit=chain.GetStringAt(0);
             if(exit.empty()) { invalid=true; continue; }
-            if(exit!=L"DIRECT") continue;
+            certain=plain(exit);
+            if(!certain && (!facts || facts->node(exit))) continue;
             const auto meta=row.GetNamedObject(L"metadata");
+            const std::wstring host(meta.GetNamedString(L"host",L"").c_str()),sniffed(meta.GetNamedString(L"sniffHost",L"").c_str());
+            const auto matches=[&](int app) { return service(app,host) || service(app,sniffed); };
+            bool any=false;
+            for(int i=0;i<catalog::AppCount && !any;++i) any=matches(i);
+            if(!any) continue;
             std::wstring process(meta.GetNamedString(L"process",L"").c_str());
             if(process.empty()) {
                 process=meta.GetNamedString(L"processPath",L"").c_str();
@@ -98,17 +142,20 @@ inline int connections(const std::string &body) {
             }
             int app=catalog::named(process);
             if(app<0 && !process.empty()) app=catalog::named(process+L".exe");
-            if(app<0) continue;
-            if(service(app,meta.GetNamedString(L"host",L"").c_str()) ||
-               service(app,meta.GetNamedString(L"sniffHost",L"").c_str())) return 1;
-        } catch(const winrt::hresult_error &) { invalid=true; }
+            // A helper has a name of its own, but lies in a protected folder.
+            if(app<0 && facts && facts->owner) app=facts->owner(meta.GetNamedString(L"processPath",L"").c_str());
+            if(app<0 || !matches(app)) continue;
+            if(certain || facts->direct(std::wstring(exit.c_str()),ask)) return 1;
+            } catch(const winrt::hresult_error &) { invalid|=certain; }
+        }
         return invalid?-1:0;
     } catch(const winrt::hresult_error &) { return -1; }
 }
 
 // ask(path) returns the body of a successful answer, or nothing. False: no usable answer.
 // way.direct on entry is the previous decision. A Rule answer alone cannot clear it.
-template<class Ask> bool read(Ask ask,Way &way,bool &adapter,bool inspect=false,bool held=false,bool confirm=false) {
+template<class Ask> bool read(Ask ask,Way &way,bool &adapter,bool inspect=false,bool held=false,bool confirm=false,
+                               Facts *facts=nullptr) {
     // The built-in JSON reader understands reordered properties, whitespace, escapes and UTF-8.
     // Missing or invalid evidence must not silently become a non-direct decision.
     try {
@@ -122,7 +169,12 @@ template<class Ask> bool read(Ask ask,Way &way,bool &adapter,bool inspect=false,
         const auto parse=[&](const std::string &path) {
             return JsonObject::Parse(winrt::to_hstring(ask(path)));
         };
-        const auto settings=parse("/configs");
+        // Asked ten times a second and nearly always the same: parse it only when it changed.
+        static thread_local std::string seen;
+        static thread_local JsonObject kept{nullptr};
+        const std::string body=ask("/configs");
+        if(!kept || body!=seen) { kept=JsonObject::Parse(winrt::to_hstring(body)); seen=body; }
+        const auto settings=kept;
         const auto mode=settings.GetNamedString(L"mode");
         adapter=settings.GetNamedObject(L"tun").GetNamedBoolean(L"enable");
         Way now;
@@ -144,14 +196,14 @@ template<class Ask> bool read(Ask ask,Way &way,bool &adapter,bool inspect=false,
                     continue;
                 }
                 if(type==L"Selector" || one.HasKey(L"all")) return false;
-                now.direct=type==L"Direct";
+                now.direct=type==L"Direct" || type==L"Compatible";
                 break;
             }
         } else if(!now.direct && mode!=L"rule") return false;
         now.inspected=now.direct || mode==L"global";
         now.rule=held;
         if(inspect && adapter && mode==L"rule") {
-            const int evidence=connections(ask("/connections"));
+            const int evidence=connections(ask("/connections"),ask,facts);
             now.inspected=evidence>=0;
             if(evidence>0) now.rule=true;
             // Never release merely because blocking made the connections disappear.
@@ -239,12 +291,14 @@ struct Exits {
 struct Hint {
     bool mode=false;   // no rule was used, so the mode has to be asked for
     bool direct=false; // a rule sent an AI process to its own service without a node
+    bool look=false;   // perhaps so: a helper, or an exit with a name of its own. The list decides
     Exits exits;
 };
 // One line of its log: "[TCP] address(process) --> host:port match Rule(..) using Group[Exit]".
 // Without a rule the mode decided. Nothing of the text is kept.
-inline void hear(const std::string &line,Hint &hint) {
-    if(line.find("DIRECT")==std::string::npos && line.find("GLOBAL")==std::string::npos) return; // nearly all of them
+inline void hear(const std::string &line,Hint &hint,const std::set<std::wstring> *custom=nullptr) {
+    if(line.find("DIRECT")==std::string::npos && line.find("GLOBAL")==std::string::npos && line.find("COMPATIBLE")==std::string::npos &&
+       (!custom || std::none_of(custom->begin(),custom->end(),[&](const std::wstring &name) { return line.find(winrt::to_string(name))!=std::string::npos; }))) return; // nearly all of them
     using namespace winrt::Windows::Data::Json;
     try {
         const std::wstring text(JsonObject::Parse(winrt::to_hstring(line)).GetNamedString(L"payload").c_str());
@@ -256,9 +310,12 @@ inline void hear(const std::string &line,Hint &hint) {
         const size_t space=host.find(L' ');
         const bool ruled=space!=std::wstring::npos;
         if(!ruled) hint.mode|=exit==L"DIRECT" || exit==L"GLOBAL";
-        constexpr wchar_t last[]=L"[DIRECT]";
-        constexpr size_t size=std::size(last)-1;
-        if(exit!=L"DIRECT" && (exit.size()<size || exit.compare(exit.size()-size,size,last))) return;
+        const auto ends=[&](const std::wstring &name) { // alone, or as "Group[name]"
+            const std::wstring last=L"["+name+L"]";
+            return exit==name || (exit.size()>=last.size() && !exit.compare(exit.size()-last.size(),last.size(),last));
+        };
+        const bool sure=ends(L"DIRECT") || ends(L"COMPATIBLE");
+        if(!sure && (!custom || std::none_of(custom->begin(),custom->end(),ends))) return;
         const auto from=text.substr(0,arrow);
         const size_t open=from.find(L'('),close=from.rfind(L')');
         std::wstring process;
@@ -271,12 +328,17 @@ inline void hear(const std::string &line,Hint &hint) {
         if(app>=0) {
             const bool own=service(app,host);
             ++(own?hint.exits.own:hint.exits.other);
-            hint.direct|=own && ruled;
+            hint.direct|=own && ruled && sure;
+            hint.look|=own && ruled && !sure;
             return;
         }
         // Everyone signs in to Google there, so without an AI process it says nothing.
         if(catalog::lower(host)==L"accounts.google.com") return;
-        for(int i=0;i<catalog::AppCount;++i) if(service(i,host)) { ++(process.empty()?hint.exits.unnamed:hint.exits.foreign); break; }
+        for(int i=0;i<catalog::AppCount;++i) if(service(i,host)) {
+            ++(process.empty()?hint.exits.unnamed:hint.exits.foreign);
+            hint.look|=ruled && !process.empty();
+            break;
+        }
     } catch(const winrt::hresult_error &) { } // the regular checks remain
 }
 // The log as the core sends it, whatever level it writes itself. One open pipe and no thread. It
@@ -298,6 +360,7 @@ class Feed {
     void shut() { CloseHandle(pipe); pipe=INVALID_HANDLE_VALUE; headed=false; rest.clear(); }
 public:
     unsigned long long heard=0;
+    const std::set<std::wstring> *custom=nullptr;
     Feed()=default;
     Feed(const Feed&)=delete;
     Feed &operator=(const Feed&)=delete;
@@ -349,7 +412,7 @@ public:
         }
         if(headed) {
             size_t from=0;
-            for(size_t end;(end=rest.find('\n',from))!=std::string::npos;from=end+1) { ++heard; hear(rest.substr(from,end-from),hint); }
+            for(size_t end;(end=rest.find('\n',from))!=std::string::npos;from=end+1) { ++heard; hear(rest.substr(from,end-from),hint,custom); }
             rest.erase(0,from);
         }
         if(rest.size()>(1u<<20) || !listen()) shut();
@@ -360,13 +423,14 @@ public:
 class Core {
     std::wstring known; // the pipe that answered last
     bool missed=false;   // one silent moment, not reported yet
-    ULONGLONG nextInspect=0;
+    ULONGLONG nextInspect=0,quiet=0;
+    bool spoke=false;    // a pipe of a core exists, or did since the adapter came up
     // The list of connections is by far the largest answer. While the core reports every new
     // connection by itself, the list only confirms that nothing was missed.
     template<class Query> bool ask(Query &query,const std::wstring &name,Way &answer,bool &adapter,ULONGLONG end,bool confirm,bool evidence) {
         answer.direct=way.direct;
         const bool inspect=name!=known || !pushed || confirm || evidence || (way.direct && !way.rule) || !way.observed || !way.inspected || !way.rules || GetTickCount64()>=nextInspect;
-        if(!read([&](const std::string &what) { return query(name,what,end); },answer,adapter,inspect,way.rule || evidence,confirm && !evidence)) return false;
+        if(!read([&](const std::string &what) { return query(name,what,end); },answer,adapter,inspect,way.rule || evidence,confirm && !evidence,&facts)) return false;
         if(!answer.rules) return true;
         if(inspect) nextInspect=GetTickCount64()+Inspect;
         else if(adapter) answer.inspected=true; // by the last list, and by every line since
@@ -375,6 +439,10 @@ class Core {
 public:
     static constexpr ULONGLONG Inspect=2000;
     bool pushed=false; // a feed of new connections is open
+    Facts facts;
+    // Some clients give their core no pipe. Then nobody can ask it, which is a limit and no fault.
+    bool absent=false;
+    void look() { nextInspect=0; } // read the list with the next question
     const std::wstring &name() const { return known; }
     static std::vector<std::wstring> pipes() {
         std::vector<std::wstring> out;
@@ -412,8 +480,10 @@ public:
         now.observed=false;
         bool adapter=false;
         const std::wstring previous=known;
+        if(adapterChanged || !present) { spoke=false; quiet=begin; facts.forget(); }
         const bool answered=!known.empty() && ask(query,known,other,adapter,begin+500,confirm,evidence);
         bool heard=answered;
+        spoke|=answered;
         if(answered && adapter) now=other;
         else {
             // Keep asking a silent owner by name. A disabled neighbour must not
@@ -428,7 +498,9 @@ public:
                 known=name;
             };
             if(answered) disabled(previous);
-            for(const auto &name:list()) {
+            const auto names=list();
+            spoke|=!names.empty();
+            for(const auto &name:names) {
                 if(name==previous || GetTickCount64()>=end) continue;
                 if(!ask(query,name,other,adapter,std::min(end,GetTickCount64()+250),confirm,evidence)) continue;
                 heard|=adapter || !present;
@@ -444,8 +516,10 @@ public:
         if(!now.observed) now.inspected=false;
         if(heard || adapterChanged) missed=false;
         else if(way.observed && !missed) { missed=true; now.observed=true; now.inspected=way.inspected; }
-        const bool changed=!(now==way);
+        const bool silent=present && !spoke && begin-quiet>=10000; // a pipe can come later than the adapter
+        const bool changed=!(now==way) || silent!=absent;
         way=now;
+        absent=silent;
         return changed;
     }
 };

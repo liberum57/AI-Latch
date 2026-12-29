@@ -14,7 +14,7 @@ using Timer=System.Windows.Forms.Timer;
 
 [assembly: AssemblyTitle(MainWindow.Product)]
 [assembly: AssemblyProduct(MainWindow.Product)]
-[assembly: AssemblyVersion("1.6.1.0")]
+[assembly: AssemblyVersion("1.7.0.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 enum Destination { Current, Protection, LocalCheck }
@@ -211,13 +211,13 @@ sealed partial class MainWindow : Form, IZoom {
         if(!force) outcome="";
         if(state.Kind!=last.Kind || state.Changed!=last.Changed) ClearChecks();
         else if(state.Direct!=last.Direct || state.RuleBlock!=last.RuleBlock ||
-            state.Observed!=last.Observed || state.Inspected!=last.Inspected) Outdate();
+            state.Observed!=last.Observed || state.NoController!=last.NoController || state.Inspected!=last.Inspected) Outdate();
         legacy=previous();
         Draw();
     }
     int Exposed { get { return state.Active?Array.IndexOf(coverage,Cover.Outside):-1; } }
     int PackageOnly { get { return Array.IndexOf(coverage,Cover.PackageOnly); } }
-    bool NoRoute { get { return state.Kind==Kind.Protected && state.Observed.HasValue &&
+    bool NoRoute { get { return state.Kind==Kind.Protected && state.Observed.HasValue && !state.Basic &&
         (state.Observed==false || state.Inspected==false || !Idle && route==null && !state.Inspected.HasValue); } }
     bool Uncertain { get { return state.Active && (state.Degraded || NoRoute || state.Limited || state.FamilyProblem || PackageOnly>=0 ||
         state.Gap || Array.IndexOf(coverage,Cover.Unknown)>=0 ||
@@ -323,7 +323,7 @@ sealed partial class MainWindow : Form, IZoom {
     }
     // The one colour for the state, wherever the page shows it. Grey says nothing yet.
     bool PlainOffline { get { return Cut && !state.Held && !Uncertain && Exposed<0; } }
-    Color Tone { get { return busy || Checking || !Installed || PlainOffline?Look.Gray:Fine?Look.Green:Look.Red; } }
+    Color Tone { get { return busy || Checking || !Installed || PlainOffline || Fine && state.Basic?Look.Gray:Fine?Look.Green:Look.Red; } }
     // The taskbar shows the state too. A minimized window no longer looks, so it makes no claim.
     Icon badge;
     string worn="";
@@ -352,7 +352,7 @@ sealed partial class MainWindow : Form, IZoom {
         var ink=t.Muted;
         if(busy) word=T("正在处理…","Working…");
         else if(Checking) word=T("正在检查…","Checking…");
-        else if(Fine) { word=T("保护中","Protected"); ink=t.Green; }
+        else if(Fine) { word=state.Basic?T("基础保护","Basic protection"):T("保护中","Protected"); ink=state.Basic?t.Muted:t.Green; }
         else if(Cut && Exposed<0 && !Uncertain) { word=T("AI 已断网","AI offline"); ink=PlainOffline?t.Muted:t.Red; }
         else {
             word=!Installed?T("尚未安装","Not installed"):Off?T("保护未开启","Protection is off"):T("需要处理","Needs attention");

@@ -55,7 +55,7 @@ sealed class Route {
             foreach(Dictionary<string,object> one in (object[])list) {
                 var data=(Dictionary<string,object>)one["metadata"];
                 var chain=one["chains"] as object[]; // the way out comes first
-                if(chain==null || chain.Length==0 || !Object.Equals(chain[0],"DIRECT")) continue;
+                if(chain==null || chain.Length==0 || !Object.Equals(chain[0],"DIRECT") && !Object.Equals(chain[0],"COMPATIBLE")) continue;
                 string program=Value(data,"process"),host=Value(data,"host");
                 if(program.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)) program=program.Substring(0,program.Length-4);
                 int index=Programs.Which(program);

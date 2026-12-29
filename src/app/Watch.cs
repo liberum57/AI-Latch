@@ -71,14 +71,9 @@ static class Programs {
         var now=new HashSet<RunningFile>[Count];
         for(int i=0;i<Count;i++) now[i]=new HashSet<RunningFile>();
         try {
-            var processes=Process.GetProcesses();
-            try {
-                foreach(var p in processes) {
-                    int index=Which(p.ProcessName);
-                    if(index<0) continue;
-                    now[index].Add(FileOf(p.Id));
-                }
-            } finally { foreach(var p in processes) p.Dispose(); }
+            var found=Desktops.Named(name=>Which(name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)?name.Substring(0,name.Length-4):name));
+            if(found==null) return null;
+            foreach(var one in found) now[one.Value].Add(FileOf(one.Key));
             return now;
         } catch(Exception) { return null; } // retry next tick, never report a failed scan as "closed"
     }
@@ -166,11 +161,26 @@ sealed class Incident {
 // separately explains any new launch it closed, even without a visible window.
 sealed class OfflineFocus {
     readonly bool[] told=new bool[Programs.Count];
-    public void Reset() { Array.Clear(told,0,told.Length); }
+    // Clash can go and come back several times in a row. The first time is told at once. After that,
+    // an outage within a minute of the last one has to last before it is told again.
+    static readonly TimeSpan Near=TimeSpan.FromSeconds(60),Lasting=TimeSpan.FromSeconds(10);
+    bool open,informed;
+    DateTime ended=DateTime.MinValue,quiet=DateTime.MinValue;
+    public void Begin(DateTime start) {
+        if(open) ended=start; // one outage directly after the other
+        open=true;
+        Array.Clear(told,0,told.Length);
+        if(ended==DateTime.MinValue || start-ended>Near) informed=false;
+        quiet=informed?start+Lasting:DateTime.MinValue;
+    }
+    public void End(DateTime now) {
+        Array.Clear(told,0,told.Length);
+        if(open) { open=false; ended=now; }
+    }
     public void Opened(int app,bool alreadyTold=false) { told[app]=alreadyTold; }
-    public bool Due(int app) {
-        if(app<0 || told[app]) return false;
-        told[app]=true;
+    public bool Due(int app,DateTime now) {
+        if(app<0 || told[app] || now<quiet) return false;
+        told[app]=informed=true;
         return true;
     }
 }
@@ -224,6 +234,7 @@ static class Tray {
     public static Mood Of(State state,Alert problem) {
         if(state.Kind==Kind.Starting || state.Kind==Kind.Waiting && !state.Held &&
             problem<=Alert.Blocked && !state.Limited && !state.Degraded && !state.FamilyProblem && !state.Gap) return Mood.Wait;
+        if(state.Basic && problem==Alert.None && !state.Degraded && !state.Limited && !state.FamilyProblem && !state.Gap) return Mood.Wait;
         return state.Kind==Kind.Protected && problem==Alert.None && !state.Degraded && !state.Limited && !state.FamilyProblem && !state.Gap?Mood.Good:Mood.Bad;
     }
     public static string Word(State state,Alert problem,bool zh) {
@@ -235,6 +246,7 @@ static class Tray {
             return zh?"已断网，等待核实代理":"Offline, verifying proxy";
         if(state.Held) return state.RuleBlock?(zh?"已断网，请修正分流规则":"Offline, check routing rules"):(zh?"已断网，Clash 直连":"Offline, Clash direct");
         if(state.Active && problem==Alert.Direct) return zh?"需要处理，Clash 正在直连":"Needs attention, Clash is direct";
+        if(mood==Mood.Wait && state.Basic) return zh?"基础保护，无法识别 Clash 直连":"Basic protection, direct unseen";
         if(state.Kind==Kind.Protected && state.Observed==false) return zh?"规则已就绪，出口未核实":"Rules ready, routing unverified";
         if(state.Kind==Kind.Waiting) return zh?"AI 已断网，Clash 未就绪":"AI apps offline, Clash not ready";
         if(state.Active) return zh?"需要处理，请打开查看":"Needs attention, open to see why";
@@ -270,7 +282,7 @@ sealed class Watcher : IDisposable {
     bool scanning,disposed,direct,cut;
     int turn=10; // take the first sample at the first tick
     readonly Incident incident=new Incident();
-    readonly Door door=new Door(DateTime.UtcNow);
+    readonly Door door=new Door(DateTime.UtcNow,Door.SignedIn());
     readonly Desktops desktops=new Desktops();
     readonly OfflineFocus focus=new OfflineFocus();
     bool looking,hold,rule;
@@ -327,7 +339,7 @@ sealed class Watcher : IDisposable {
                 } else focus.Opened(step.App);
             }
             if(cut && fast.Enabled && from==since && !direct && !explainedClose &&
-                (reminder==null || reminder.Offline && !reminder.ClosedLaunch) && focus.Due(front)) Offline(front,false);
+                (reminder==null || reminder.Offline && !reminder.ClosedLaunch) && focus.Due(front,DateTime.UtcNow)) Offline(front,false);
         } finally { looking=false; }
     }
     void Offline(int app,bool closed) {
@@ -352,13 +364,20 @@ sealed class Watcher : IDisposable {
         // The report of the service is read twice a second, the applications every five seconds. Once
         // Clash is gone, direct or back they are looked at right away, and more often while it lasts.
         var report=state();
+        // Removed together with its files: this helper is about to leave, and there is nothing to warn about.
+        if(!Setup.Preview && report.Kind==Kind.Missing && !File.Exists(Setup.Window)) {
+            fast.Stop();
+            if(reminder!=null) reminder.Close();
+            return;
+        }
         bool all=report.Active && report.Direct;
         bool gone=report.Kind==Kind.Waiting && !report.Held;
         bool reasonChanged=rule!=report.RuleBlock;
         rule=report.RuleBlock;
         bool closing=Outage(report);
         bool newOutage=closing && (!fast.Enabled || since!=report.OutageStart);
-        if(newOutage || !gone && cut) focus.Reset();
+        if(newOutage) focus.Begin(report.OutageStart);
+        else if(!closing || !gone && cut) focus.End(DateTime.UtcNow);
         if(closing) {
             since=report.OutageStart;
             hold=Door.Enabled;
@@ -399,7 +418,7 @@ sealed class Watcher : IDisposable {
                     " state-age="+(int)Math.Max(0,(time-report.Changed.ToUniversalTime()).TotalSeconds)+"s");
                 Show(index,problem,report.RuleBlock);
             } else {
-                if(step==Incident.Step.Close && reminder!=null && !reminder.Offline) reminder.Close();
+                if(step==Incident.Step.Close && reminder!=null && !reminder.Offline && !(report.Kind==Kind.Protected && reminder.Past())) reminder.Close();
                 string held=Notices.Reason(problem,step,incident.Unsure);
                 if(held.Length>0) Notices.Write(held);
                 else if(step==Incident.Step.Close) Notices.Write("cleared");
@@ -428,7 +447,11 @@ sealed class Reminder : Form, IZoom {
     const float W=372;
     readonly float height;
     readonly int index;
-    readonly string title,about;
+    string title,about;
+    readonly bool halted,chinese;
+    bool seen;     // someone was at the computer since it was shown
+    int left=25;   // seconds from then on
+    readonly uint input=LastInput();
     readonly Pill action=new Pill { Style=Style.Main };
     readonly Timer life=new Timer();
     readonly bool stopped;
@@ -451,13 +474,51 @@ sealed class Reminder : Form, IZoom {
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window,int attribute,ref int value,int size);
 
+    struct Input { public int Size; public uint Time; }
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref Input input);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(int flags,bool inherit,int access);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+    // When a key or the mouse was last used. Never which key.
+    static uint LastInput() {
+        var last=new Input { Size=8 };
+        return GetLastInputInfo(ref last)?last.Time:0;
+    }
+    // While the computer is locked, this program cannot open the desktop that is shown.
+    static bool Unlocked() {
+        var desktop=OpenInputDesktop(0,false,0x100);
+        if(desktop==IntPtr.Zero) return false;
+        CloseDesktop(desktop);
+        return true;
+    }
+    // A warning waits for the user. An ordinary outage explains itself and just leaves.
+    void Tick() {
+        if(!Offline && !seen) { seen=LastInput()!=input && Unlocked(); return; }
+        if(Bounds.Contains(Cursor.Position)) return;
+        if(Offline || --left<=0) Close();
+    }
+    // Over before anyone could see it. A request may have left, so it is still worth telling.
+    public bool Past() {
+        if(!halted || seen) return false;
+        title=chinese?"刚才检测到直连，现已恢复":"A direct route was found earlier";
+        about=chinese?"当时已阻断 AI 应用，现在已恢复联网。阻断前可能有请求已经发出。":
+            "AI apps were cut off and are back online now. A request may have left before the block.";
+        AccessibleName=title+(chinese?"。":". ")+about;
+        Invalidate();
+        return true;
+    }
+
     // target: an application, or -1 for all of them
     public Reminder(int target,Alert problem,bool zh,bool rule=false,bool closed=false) {
         index=target;
         stopped=closed;
         Offline=problem==Alert.Blocked;
         height=Offline?138:164;
-        life.Interval=Offline?12000:25000;
+        life.Interval=Offline?12000:1000;
+        halted=problem==Alert.Halted;
+        chinese=zh;
         string name=target<0?"":MainWindow.Called(target);
         if(Offline) {
             title=closed?(zh?"已关闭 "+name:name+" was closed"):(zh?name+" 暂时无法联网":name+" is offline");
@@ -516,7 +577,7 @@ sealed class Reminder : Form, IZoom {
             icons.SetApartmentState(ApartmentState.STA);
             Shown+=(s,e)=>icons.Start();
         }
-        life.Tick+=(s,e)=> { if(!Bounds.Contains(Cursor.Position)) Close(); };
+        life.Tick+=(s,e)=>Tick();
         life.Start();
     }
     static int Px(float size) { return (int)Math.Round(size*Look.Scale); }

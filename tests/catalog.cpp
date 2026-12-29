@@ -291,6 +291,23 @@ static void routing() {
     expect(clash::read(snapshot,way,adapter,true) && way.rule,"sniffed host and path fallback");
     expect(clash::service(Gemini,L"gemini.google.com") && clash::service(Antigravity,L"cloudcode-pa.googleapis.com") &&
            !clash::service(Claude,L"chatgpt.com"),"domains belong to the application");
+    {
+        clash::Facts facts;
+        facts.owner=[](const std::wstring &path) { return path==L"C:\\AI\\helper.exe"?static_cast<int>(Antigravity):-1; };
+        std::string type="Direct";
+        const auto named=[&](const std::string &path)->std::string { return path=="/proxies/Home"?R"({"type":")"+type+"\"}":snapshot(path); };
+        const auto trips=[&](const char *program,const char *host,const char *exit) {
+            rows=std::string(R"({"connections":[{"metadata":{)")+program+R"(,"host":")"+host+R"("},"chains":[")"+exit+"\"]}]}";
+            clash::Way fresh;
+            return clash::read(named,fresh,adapter,true,false,false,&facts) && fresh.inspected && fresh.rule;
+        };
+        const char *claude=R"("process":"claude.exe")",*helper=R"("process":"helper.exe","processPath":"C:\\AI\\helper.exe")";
+        expect(trips(claude,"claude.ai","COMPATIBLE"),"a group without nodes");
+        expect(trips(claude,"claude.ai","Home") && facts.custom.count(L"Home"),"a direct exit with a name of its own");
+        type="Trojan"; facts.forget();
+        expect(!trips(claude,"claude.ai","Home") && facts.node(L"Home") && !trips(claude,"claude.ai","Unknown"),"a node, or not known");
+        expect(trips(helper,"cloudcode-pa.googleapis.com","DIRECT") && !trips(helper,"claude.ai","DIRECT"),"a helper by its folder, only for its own service");
+    }
     now("global");
     expect(clash::read(snapshot,way,adapter,true,true,true) && way.rule,"global cannot reset a rule incident");
     now("direct");

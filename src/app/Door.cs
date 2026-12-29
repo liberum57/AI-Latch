@@ -69,12 +69,13 @@ sealed class Desktops {
     }
     // Of this Windows session. Null: the list could not be read.
     public List<Desk> Find() {
-        var ids=Brief() ?? Full();
+        var ids=Named(name=>Array.FindIndex(names,x=>String.Equals(name,x,StringComparison.OrdinalIgnoreCase)));
         if(ids==null) return null;
         int mine,session;
         if(!ProcessIdToSessionId(GetCurrentProcessId(),out mine)) return null;
         var found=new List<Desk>();
-        foreach(int id in ids) {
+        foreach(var one in ids) {
+            int id=one.Key;
             if(!ProcessIdToSessionId(id,out session) || session!=mine) continue;
             var process=OpenProcess(0x1000,false,id); // limited information only
             if(process==IntPtr.Zero) continue;
@@ -99,38 +100,39 @@ sealed class Desktops {
         return found;
     }
     // Numbers and names only, a hundred times cheaper than the full list. Current Windows 11 has it, others return null.
-    internal static List<int> Brief() {
+    // which: an index for a program name, or -1. Null: the list could not be read.
+    internal static List<KeyValuePair<int,int>> Named(Func<string,int> which) { return Brief(which) ?? Full(which); }
+    static void Add(List<KeyValuePair<int,int>> ids,int id,string name,Func<string,int> which) {
+        int index=which(name);
+        if(index>=0) ids.Add(new KeyValuePair<int,int>(id,index));
+    }
+    static List<KeyValuePair<int,int>> Brief(Func<string,int> which) {
         int size=256*1024,needed;
         var data=Marshal.AllocHGlobal(size);
         try {
             if(NtQuerySystemInformation(252,data,size,out needed)!=0) return null;
-            var ids=new List<int>();
+            var ids=new List<KeyValuePair<int,int>>();
             for(int at=0;;) {
                 // offset of the next one, number, parent, sequence, name: length in bytes and address
                 if(at<0 || at+48>size) return null;
                 int next=Marshal.ReadInt32(data,at),length=(ushort)Marshal.ReadInt16(data,at+32);
                 var name=Marshal.ReadIntPtr(data,at+40);
-                if(name!=IntPtr.Zero && length<=520 && Named(Marshal.PtrToStringUni(name,length/2))) ids.Add((int)Marshal.ReadInt64(data,at+8));
+                if(name!=IntPtr.Zero && length<=520) Add(ids,(int)Marshal.ReadInt64(data,at+8),Marshal.PtrToStringUni(name,length/2),which);
                 if(next==0) return ids;
                 at+=next;
             }
         } finally { Marshal.FreeHGlobal(data); }
     }
-    internal static List<int> Full() {
+    static List<KeyValuePair<int,int>> Full(Func<string,int> which) {
         var list=CreateToolhelp32Snapshot(2,0);
         if(list==new IntPtr(-1)) return null;
         try {
-            var ids=new List<int>();
+            var ids=new List<KeyValuePair<int,int>>();
             var entry=new Entry32 { Size=Marshal.SizeOf(typeof(Entry32)) };
             if(!Process32FirstW(list,ref entry)) return null;
-            do if(Named(entry.File)) ids.Add(entry.Id); while(Process32NextW(list,ref entry));
+            do Add(ids,entry.Id,entry.File,which); while(Process32NextW(list,ref entry));
             return ids;
         } finally { CloseHandle(list); }
-    }
-    static bool Named(string file) {
-        foreach(string name in names)
-            if(String.Equals(file,name,StringComparison.OrdinalIgnoreCase)) return true;
-        return false;
     }
     // Only the process that was looked at. Its number may belong to another one by now.
     public static bool Close(Desk desk) {
@@ -159,9 +161,30 @@ sealed class Door {
     readonly DateTime[] last=new DateTime[Programs.Count];
     readonly List<Desk>[] prior=new List<Desk>[Programs.Count];
     readonly DateTime? watchingSince;
+    readonly DateTime calm; // applications started before this stay open
     bool first=true;
 
-    public Door(DateTime? watchingSince=null) { this.watchingSince=watchingSince; }
+    public Door(DateTime? watchingSince=null,DateTime? signedIn=null) {
+        this.watchingSince=watchingSince;
+        calm=signedIn.HasValue?signedIn.Value.AddSeconds(90):DateTime.MinValue;
+    }
+    // Programs that start with Windows can be faster than Clash. They stay open right after sign-in,
+    // without network access like any other. Null: Windows does not tell, then nothing is excepted.
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("wtsapi32.dll",ExactSpelling=true)] static extern bool WTSQuerySessionInformationW(IntPtr server,int session,int kind,out IntPtr data,out int size);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr data);
+    public static DateTime? SignedIn() {
+        IntPtr data;
+        int size;
+        try {
+            if(!WTSQuerySessionInformationW(IntPtr.Zero,-1,24,out data,out size)) return null; // 24: WTSINFO of this session
+            try {
+                long time=size>=208?Marshal.ReadInt64(data,200):0; // LogonTime
+                return time>0?DateTime.FromFileTimeUtc(time):(DateTime?)null;
+            } finally { WTSFreeMemory(data); }
+        } catch(Exception) { return null; }
+    }
 
     internal static bool Strict(object choice) { return choice==null || Equals(choice,1); }
     public static bool Enabled {
@@ -188,7 +211,7 @@ sealed class Door {
                 cut=during=confirm();
                 confirm=null; // one fresh report for this batch
             }
-            bool closing=during && on;
+            bool closing=during && on && all[0].Start>calm;
             had[i]=!closing;
             if(first && !during) continue;
             // Helpers left behind by the first process belong to the same attempt.

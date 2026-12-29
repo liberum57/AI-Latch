@@ -73,6 +73,8 @@ static class Setup {
         if(!Elevated()) { // Windows Settings starts the removal without rights
             int code=Elevate(command);
             if(code==0 && (command=="--install" || command=="--install-observe")) Background.Default(); // for the user, not the administrator
+            // The tray leaves at once, before it can mistake the missing service for a fault.
+            if(code==0 && command=="--uninstall") try { Background.Set(false); } catch(Exception) { }
             return code;
         }
         // The service serializes its own changes. Also cover the earlier extraction and

@@ -325,18 +325,60 @@ inline int named(const std::wstring &file) {
 // keep it like any other range until the file is gone. A name can only add a block, so a false
 // one harms nobody but itself. True when something was added.
 constexpr size_t DiscoveryLimit=400;
-inline bool running(std::vector<Span> &spans,bool &incomplete,std::set<Span> *live=nullptr) {
-    incomplete=false;
+// Numbers and applications of the running programs with such a name. Current Windows 11 has a list
+// with little more than that, much cheaper than the full one, which remains for all others.
+inline bool processes(std::vector<std::pair<DWORD,int>> &out) {
+    using Query=LONG (NTAPI*)(int,void*,ULONG,ULONG*);
+    static const auto query=reinterpret_cast<Query>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtQuerySystemInformation")));
+    static bool brief=query!=nullptr;
+    static std::vector<BYTE> data(256*1024);
+    out.clear();
+    while(brief) {
+        ULONG needed=0;
+        const LONG status=query(252,data.data(),static_cast<ULONG>(data.size()),&needed);
+        if(status==static_cast<LONG>(0xC0000004) && data.size()<(4u<<20)) { data.resize(data.size()*2); continue; }
+        brief=status==0;
+        for(size_t at=0;brief;) {
+            // offset of the next one, number, parent, sequence, name: length in bytes and address
+            if(at+48>data.size()) { brief=false; break; }
+            const BYTE *row=data.data()+at;
+            ULONG next=0;
+            USHORT length=0;
+            UINT64 id=0;
+            const wchar_t *name=nullptr;
+            memcpy(&next,row,sizeof next);
+            memcpy(&id,row+8,sizeof id);
+            memcpy(&length,row+32,sizeof length);
+            memcpy(&name,row+40,sizeof name);
+            const auto from=reinterpret_cast<UINT_PTR>(name),begin=reinterpret_cast<UINT_PTR>(data.data());
+            if(name && length && from>=begin && from+length<=begin+data.size()) {
+                const int app=named(std::wstring(name,length/sizeof(wchar_t)));
+                if(app>=0) out.emplace_back(static_cast<DWORD>(id),app);
+            }
+            if(!next) return true;
+            at+=next;
+        }
+        out.clear(); // not the expected form: use the documented list from now on
+    }
     const HANDLE list=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
-    if(list==INVALID_HANDLE_VALUE) { incomplete=true; return false; }
-    std::set<Span> extra;
-    std::vector<wchar_t> path;
+    if(list==INVALID_HANDLE_VALUE) return false;
     PROCESSENTRY32W item={};
     item.dwSize=sizeof item;
     for(BOOL more=Process32FirstW(list,&item);more;more=Process32NextW(list,&item)) {
         const int app=named(item.szExeFile);
-        if(app<0) continue;
-        const HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,item.th32ProcessID);
+        if(app>=0) out.emplace_back(item.th32ProcessID,app);
+    }
+    CloseHandle(list);
+    return true;
+}
+inline bool running(std::vector<Span> &spans,bool &incomplete,std::set<Span> *live=nullptr) {
+    incomplete=false;
+    std::vector<std::pair<DWORD,int>> found;
+    if(!processes(found)) { incomplete=true; return false; }
+    std::set<Span> extra;
+    std::vector<wchar_t> path;
+    for(const auto &[id,app]:found) {
+        const HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,id);
         if(!process) { if(GetLastError()==ERROR_ACCESS_DENIED) incomplete=true; continue; }
         path.resize(32768);
         DWORD size=static_cast<DWORD>(path.size());
@@ -356,7 +398,6 @@ inline bool running(std::vector<Span> &spans,bool &incomplete,std::set<Span> *li
         if(spans.size()+extra.size()>=DiscoveryLimit && !extra.count(single)) incomplete=true;
         else { extra.insert(single); if(live) live->insert(single); }
     }
-    CloseHandle(list);
     if(extra.empty()) return false;
     extra.insert(spans.begin(),spans.end());
     spans=reduce(extra);

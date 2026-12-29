@@ -215,14 +215,17 @@ static class AppTests {
         Check(incident.Next(-1,Alert.Unconfirmed,time)==keep && incident.Next(-1,Alert.Unconfirmed,time.AddSeconds(5))==show &&
             incident.Next(-1,Alert.Unconfirmed,time.AddSeconds(10))==keep,"persistent service failure, no open apps, one warning");
         var focus=new OfflineFocus();
-        Check(!focus.Due(-1) && focus.Due(3) && !focus.Due(3),"notify at the first foreground sample only");
-        Check(!focus.Due(-1) && !focus.Due(3) && focus.Due(0),"switching away and back is quiet");
+        focus.Begin(time);
+        Check(!focus.Due(-1,time) && focus.Due(3,time) && !focus.Due(3,time),"notify at the first foreground sample only");
+        Check(!focus.Due(-1,time) && !focus.Due(3,time) && focus.Due(0,time),"switching away and back is quiet");
         focus.Opened(1);
-        Check(!focus.Due(-1) && focus.Due(1) && !focus.Due(1),"an opted-out launch waits for foreground");
+        Check(!focus.Due(-1,time) && focus.Due(1,time) && !focus.Due(1,time),"an opted-out launch waits for foreground");
         focus.Opened(1,true);
-        Check(!focus.Due(1),"a failed close is already explained");
-        focus.Reset();
-        Check(focus.Due(1),"the next outage needs no waiting period");
+        Check(!focus.Due(1,time),"a failed close is already explained");
+        focus.End(time.AddSeconds(5)); focus.Begin(time.AddSeconds(8));
+        Check(!focus.Due(1,time.AddSeconds(17)) && focus.Due(1,time.AddSeconds(18)),"a repeated outage is told once it lasts");
+        focus.End(time.AddSeconds(20)); focus.Begin(time.AddSeconds(90));
+        Check(focus.Due(1,time.AddSeconds(90)),"a later outage needs no waiting period");
         Doors(time);
         incident=new Incident();
         Check(incident.Next(1,Alert.Unconfirmed,time)==keep && incident.Unsure && incident.Next(1,Alert.Unconfirmed,time.AddSeconds(5))==show && !incident.Unsure,"the second look");

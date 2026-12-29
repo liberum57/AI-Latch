@@ -13,7 +13,7 @@ namespace {
 constexpr wchar_t Service[]=L"AILatch";
 constexpr wchar_t Former[]=L"AITunGuard"; // service and folder up to the first builds of 1.2.0
 constexpr wchar_t Title[]=L"AI Latch";
-constexpr char Version[]="1.6.1";
+constexpr char Version[]="1.7.0";
 SERVICE_STATUS_HANDLE registration=nullptr;
 HANDLE wake=nullptr;
 volatile LONG stopping=0;
@@ -101,6 +101,7 @@ struct Report {
     bool limited=false,incomplete=false,watching=false;
     DWORD familyError=0,watchError=0;
     clash::Way way; // of the core itself
+    bool absent=false; // the core offers no pipe
     long long changed=0;
     UINT64 blockedSince=0; // UTC FILETIME, same time base as process creation
     bool persistent=true;
@@ -156,14 +157,14 @@ bool publish(const Report &r,const std::wstring &dir=folder(self())) {
         "{\"version\":\"%s\",\"state\":\"%s\",\"filters\":%d,\"repairs\":%d,"
         "\"apps\":[%d,%d,%d,%d],\"changed\":%lld,\"blockedSince\":%llu,\"problem\":\"%s\",\"persistent\":%s,"
         "\"interval\":%d,\"unassigned\":%d,\"limited\":%s,\"families\":%s,\"familyError\":%lu,\"direct\":%s,\"ports\":%d,\"ruleBlock\":%s,\"inspected\":%s,"
-        "\"observed\":%s,\"incomplete\":%s,\"watching\":%s,\"watchError\":%lu,\"ranges\":\"",
+        "\"observed\":%s,\"incomplete\":%s,\"watching\":%s,\"controller\":%s,\"watchError\":%lu,\"ranges\":\"",
         Version,r.state.c_str(),r.filters,r.repairs,r.spans[0],r.spans[1],r.spans[2],r.spans[3],
         r.changed,r.state=="waiting"?r.blockedSince:0,r.problem.c_str(),r.persistent?"true":"false",Interval,
         r.spans[catalog::Unassigned],r.limited?"true":"false",
         active && !r.familyError?families.c_str():"[]",r.familyError,
         active && r.way.direct?"true":"false",active?static_cast<int>(r.way.ports.size()):0,
         active && r.way.rule?"true":"false",r.way.inspected?"true":"false",
-        r.way.observed?"true":"false",r.incomplete?"true":"false",r.watching?"true":"false",r.watchError);
+        r.way.observed?"true":"false",r.incomplete?"true":"false",r.watching?"true":"false",r.absent?"false":"true",r.watchError);
     if(n<=0 || n>=static_cast<int>(sizeof head)) return false;
     const std::string body=std::string(head,static_cast<size_t>(n))+r.ranges+"\"}\n";
     const std::wstring file=dir+L"status.json",fresh=file+L".new";
@@ -220,7 +221,7 @@ class Worker {
                    paths,moved,happened);
     }
     UINT64 current=0,adapter=0; // the adapter that may be used, and the one that is there
-    ULONGLONG nextScan=0,nextInstall=0,nextNetwork=0,nextGlance=0,nextProcess=0,nextSubscribe=0,nextHint=0;
+    ULONGLONG nextScan=0,nextInstall=0,nextNetwork=0,nextGlance=0,nextProcess=0,nextSubscribe=0,nextHint=0,nextLook=0;
     bool settled=false,told=false,grown=false;
     HANDLE changes[filters::Engine::Layers]={},network=nullptr;
     Report report;
@@ -355,7 +356,12 @@ class Worker {
         }
     }
 public:
-    Worker() { saved.load(core.way); about(); }
+    Worker() {
+        saved.load(core.way);
+        core.facts.owner=[this](const std::wstring &path) { return path.empty()?-1:catalog::find(spans,catalog::device(path)); };
+        feed.custom=&core.facts.custom;
+        about();
+    }
     ~Worker() { if(network) CancelMibChangeNotify2(network); }
     // Use the existing service thread. Registry bursts have a separate cooldown so
     // a change to the tunnel, a stop request or rule repair can always interrupt it.
@@ -397,6 +403,8 @@ public:
             }
             // A connection without a rule while we believe in rules: the mode has changed.
             else if(hint.mode && core.way.rules && !core.way.direct && tick>=nextHint) { nextHint=tick+HintGap; nextGlance=0; source="mode-report"; }
+            // Only the list knows the folder of that program and the type of that exit.
+            if(hint.look && core.way.rules && !core.way.direct && tick>=nextLook) { nextLook=tick+500; core.look(); nextGlance=0; source="route-report"; }
             // Many reports must not hold up what is due anyway.
             if(tick>=nextScan || (nextNetwork && tick>=nextNetwork) || (!report.watching && tick>=nextSubscribe) || (tick>=nextInstall && installs.pending())) return true;
             return tick>=std::min(nextGlance,nextProcess) && glance();
@@ -501,6 +509,7 @@ public:
                report.familyError==change.familyError && change.added) ++report.repairs;
             report.persistent=keep;
             report.way=core.way;
+            report.absent=core.absent;
             current=luid;
             settled=true;
             report.filters=change.total;
