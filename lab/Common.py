@@ -41,7 +41,12 @@ def shell(script):
 
 def rules(action="count"):
     """Filters of the product as Windows sees them, not as the product reports them."""
-    return int(subprocess.check_output([str(ROOT / "Rules.exe"), action], timeout=15, text=True))
+    # Deleting one by one competes with the service, which restores them meanwhile.
+    begun = time.monotonic()
+    count = int(subprocess.check_output([str(ROOT / "Rules.exe"), action], timeout=90 if action == "drop" else 15, text=True))
+    if action == "drop":
+        print(f"TIMING dropped {count} in {time.monotonic()-begun:.2f} s", flush=True)
+    return count
 
 
 def expect(value, wanted):

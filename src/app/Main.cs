@@ -14,7 +14,7 @@ using Timer=System.Windows.Forms.Timer;
 
 [assembly: AssemblyTitle(MainWindow.Product)]
 [assembly: AssemblyProduct(MainWindow.Product)]
-[assembly: AssemblyVersion("1.7.0.0")]
+[assembly: AssemblyVersion("1.7.1.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 enum Destination { Current, Protection, LocalCheck }

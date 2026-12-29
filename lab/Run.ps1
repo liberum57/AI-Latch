@@ -19,7 +19,7 @@ try {
     & "$PSScriptRoot\..\src\service\Build.ps1" -OutDir $work -Source "$PSScriptRoot\Broken.cpp" -Name 'Broken.exe'
     & "$PSScriptRoot\..\src\app\Build.ps1" -OutDir $work -Service AILatch.exe
     if ($Test -eq 'Setup') { & "$PSScriptRoot\..\src\app\Build.ps1" -OutDir "$work\broken" -Service Broken.exe }
-    $earlier = @{ '1.1.0' = '38fc08b'; '1.2.0' = 'ddb9cba'; '1.2.1' = 'bbcc665'; '1.2.2' = 'e70cec9'; '1.3.1' = '28b4e8d'; '1.4.0' = 'b73e052'; '1.6.1' = '586b4a0' }
+    $earlier = @{ '1.1.0' = '38fc08b'; '1.2.0' = 'ddb9cba'; '1.2.1' = 'bbcc665'; '1.2.2' = 'e70cec9'; '1.3.1' = '28b4e8d'; '1.4.0' = 'b73e052'; '1.6.1' = '586b4a0'; '1.7.0' = 'fe808fc' }
     if ($env:GUARD_UPGRADE_FROM -and $earlier.ContainsKey($env:GUARD_UPGRADE_FROM)) {
         $oldRef = $earlier[$env:GUARD_UPGRADE_FROM]
         $oldService = if ($env:GUARD_UPGRADE_FROM -eq '1.1.0') { 'AITunGuard.exe' } else { 'AILatch.exe' }

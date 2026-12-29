@@ -13,6 +13,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 
@@ -23,6 +24,9 @@ import Plain
 from Product import APP, CLIENT, CONTROL, INSTALLED, closed, guard, pid, reachable, status, until
 
 NAME = "app.guard-test.example"
+# One system plays a client whose core has no local pipe: the rules hold, but its ports stay unknown.
+ASKED = sys.getwindowsversion().build >= 26100
+PIPE = "external-controller-pipe: \\\\.\\pipe\\verge-mihomo-lab\n" if ASKED else ""
 AI, ORDINARY = 38700, 38701  # the target port tells protected and ordinary flows apart
 
 
@@ -104,7 +108,7 @@ def core(token, first=""):
     Path("config.yaml").write_text(f"""mixed-port: 38650
 allow-lan: false
 external-controller: 127.0.0.1:38653
-secret: "{token}"
+{PIPE}secret: "{token}"
 mode: rule
 ipv6: false
 log-level: warning
@@ -194,6 +198,8 @@ def main():
         until(lambda: shell(f"(Get-NetAdapter -Name {ADAPTER} -ErrorAction SilentlyContinue).Status") == "Up", "adapter", 40)
         guard("install")
         case("installed beside a running core", protected, "install to protected")
+        case("a core without a pipe is told apart", until,
+             lambda: (status().get("controller"), status().get("observed")) == (ASKED, ASKED), "pipe or none", 20)
         case("name resolved to a fake address keeps its name", once, CLIENT, NAME, AI, node, NAME)
         case("address through the proxy", once, CLIENT, ADDRESS, AI, node, ADDRESS)
         case("ordinary program through the proxy", once, CONTROL, NAME, ORDINARY, node, NAME)
@@ -230,7 +236,8 @@ def main():
         breaking("Tun Mode switched off", wire, lambda: tun(False))
         case("Tun Mode off noticed", until, lambda: status().get("state") == "waiting", "Tun Mode off to waiting")
         case("Tun Mode off: application offline", offline)
-        case("Tun Mode off: local proxy closed to protected apps", closed, CLIENT, 38650)
+        if ASKED:
+            case("Tun Mode off: local proxy closed to protected apps", closed, CLIENT, 38650)
         case("Tun Mode off: ordinary local proxy access", reachable, CONTROL, 38650)
         case("no TUN: exit probe refuses to start", exit_check, False)
         case("Tun Mode off: ordinary direct access", online)

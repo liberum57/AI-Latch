@@ -285,7 +285,8 @@ sealed class Watcher : IDisposable {
     readonly Door door=new Door(DateTime.UtcNow,Door.SignedIn());
     readonly Desktops desktops=new Desktops();
     readonly OfflineFocus focus=new OfflineFocus();
-    bool looking,hold,rule;
+    bool looking,hold,rule,owed;
+    int owedApp;
     DateTime since;
     Reminder reminder;
 
@@ -344,8 +345,14 @@ sealed class Watcher : IDisposable {
     }
     void Offline(int app,bool closed) {
         if(reminder!=null) {
-            if(!reminder.Offline) return;
             if(reminder.Repeat(app,closed)) return;
+            // A warning about a direct route that is over must not hide why an application was just
+            // closed. If nobody has seen it yet, it comes back after this outage.
+            if(!reminder.Offline) {
+                if(!reminder.Over) return;
+                owed=reminder.Owed;
+                owedApp=reminder.App;
+            }
         }
         Notices.Write("shown Blocked "+MainWindow.Called(app)+(closed?" closed":" foreground"));
         Show(app,Alert.Blocked,false,closed);
@@ -385,6 +392,11 @@ sealed class Watcher : IDisposable {
             if(!fast.Enabled) fast.Start();
         } else fast.Stop();
         if((!gone || newOutage) && reminder!=null && reminder.Offline) reminder.Close();
+        if(owed && reminder==null && report.Kind==Kind.Protected) {
+            Show(owedApp,Alert.Halted,false);
+            reminder.Past();
+            Notices.Write("shown-again Halted");
+        }
         if(!newOutage && !reasonChanged && all==direct && gone==cut && ++turn<(gone?2:all?4:10)) return;
         bool justOffline=gone && !cut;
         turn=0; direct=all; cut=gone;
@@ -427,6 +439,7 @@ sealed class Watcher : IDisposable {
         } finally { scanning=false; }
     }
     void Show(int index,Alert problem,bool rule,bool closed=false) {
+        if(problem!=Alert.Blocked) owed=false; // the new warning says more
         if(reminder!=null) reminder.Close();
         var next=new Reminder(index,problem,MainWindow.Chinese(),rule,closed);
         next.Accepted+=open;
@@ -457,6 +470,9 @@ sealed class Reminder : Form, IZoom {
     readonly bool stopped;
     public bool Offline { get; private set; }
     public bool ClosedLaunch { get { return stopped; } }
+    public int App { get { return index; } }
+    public bool Over { get; private set; } // tells of something that has ended
+    public bool Owed { get { return Over && !seen; } }
     public bool Repeat(int app,bool closed) {
         if(!Offline || app!=index || closed!=stopped) return false;
         life.Stop();
@@ -502,6 +518,7 @@ sealed class Reminder : Form, IZoom {
     // Over before anyone could see it. A request may have left, so it is still worth telling.
     public bool Past() {
         if(!halted || seen) return false;
+        Over=true;
         title=chinese?"刚才检测到直连，现已恢复":"A direct route was found earlier";
         about=chinese?"当时已阻断 AI 应用，现在已恢复联网。阻断前可能有请求已经发出。":
             "AI apps were cut off and are back online now. A request may have left before the block.";

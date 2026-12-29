@@ -264,6 +264,11 @@ static class AppTests {
                     Check(where==Destination.Protection && MainWindow.Requested(MainWindow.Argument(where))==where,"button and new window use the same local destination");
                 }
             }
+            using(var past=new Reminder(3,Alert.Halted,zh)) {
+                Check(!past.Over && !past.Owed && past.Past() && past.Over && past.Owed && past.App==3 && !past.Repeat(3,true) &&
+                    past.AccessibleName.Contains(zh?"现已恢复":"found earlier"),"a direct route that is over is still told");
+            }
+            using(var other=new Reminder(3,Alert.Outside,zh)) Check(!other.Past() && !other.Over,"other warnings end with their cause");
             using(var stayed=new Reminder(3,Alert.Blocked,zh)) {
                 Check(stayed.AccessibleName.Contains(zh?"暂时无法联网":"is offline") && stayed.Repeat(3,false) && !stayed.Repeat(3,true),"refresh only a matching visible card");
                 if(!String.IsNullOrEmpty(save)) using(var image=new Bitmap(stayed.Width,stayed.Height)) {
